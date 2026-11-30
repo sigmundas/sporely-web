@@ -4,6 +4,9 @@
 //   1. Read and validate authorization_id from the URL.
 //   2. Check for an active browser session; redirect to the main login UI if absent.
 //   3. Fetch authorization details and verify the client is the first-party desktop app.
+//      If the server rejects the stored session (ended or expired), sign out locally
+//      and redirect to login once per authorization_id; a repeat asks the user to
+//      start again from Sporely Desktop.
 //   4. Show "Sporely Desktop wants to connect" consent UI.
 //   5. Approve → navigate to the redirect_url returned by Supabase.
 //   6. Deny  → navigate to the redirect_url returned by Supabase.
@@ -16,7 +19,9 @@
 //     (no tokens), is consumed immediately on first use, and carries a TTL.
 
 import {
+  hasOAuthConsentReauth,
   isValidOAuthAuthorizationId,
+  markOAuthConsentReauth,
   storePendingOAuthConsent,
 } from '../oauth-consent-return.js'
 
@@ -91,6 +96,23 @@ function _isMissingOrExpiredAuthError(error) {
   return status === 404 || status === 410
 }
 
+// The stored browser session is no longer valid on the server: it was ended
+// (e.g. by a global sign-out elsewhere), expired, or its JWT is rejected.
+// getSession() only reads local storage, so this surfaces on the first
+// authenticated request. auth-js maps `session_not_found` to
+// AuthSessionMissingError; the code check covers clients that do not.
+const _DEAD_SESSION_CODES = new Set(['session_not_found', 'session_expired', 'bad_jwt'])
+
+function _isDeadSessionError(error) {
+  if (!error) return false
+  if (error.name === 'AuthSessionMissingError') return true
+  if (_DEAD_SESSION_CODES.has(error.code)) return true
+  return Number(error.status || 0) === 401
+}
+
+const RESTART_FROM_DESKTOP_MESSAGE =
+  'Your sign-in could not be confirmed. Please close this page and sign in again from Sporely Desktop.'
+
 // ── Main consent init ─────────────────────────────────────────────────────────
 
 /**
@@ -130,10 +152,14 @@ export async function initOAuthConsent({
     session = null
   }
 
-  if (!session) {
+  function _redirectToLogin() {
     storePendingOAuthConsent(authorizationId)
     const target = loginReturnTarget || (win?.location?.origin ? `${win.location.origin}/` : '/')
     win.location.href = target
+  }
+
+  if (!session) {
+    _redirectToLogin()
     return { status: 'redirect_to_login', authorizationId }
   }
 
@@ -146,6 +172,26 @@ export async function initOAuthConsent({
     detailsError = result.error || null
   } catch (err) {
     detailsError = err
+  }
+
+  if (detailsError && _isDeadSessionError(detailsError)) {
+    // Drop the dead session locally so the login screen does not treat the
+    // user as signed in. Local scope: the server session is already gone, and
+    // a global sign-out would end the user's other sessions.
+    try {
+      await supabase.auth.signOut({ scope: 'local' })
+    } catch (_) {
+      // Best effort; the redirect below still lets the user sign in again.
+    }
+    // One re-sign-in per authorization: a second dead session for the same
+    // request (or no storage to remember the first) stops here instead of
+    // sending the user round in circles.
+    if (hasOAuthConsentReauth(authorizationId) || !markOAuthConsentReauth(authorizationId)) {
+      _showError(doc, RESTART_FROM_DESKTOP_MESSAGE)
+      return { status: 'reauth_exhausted' }
+    }
+    _redirectToLogin()
+    return { status: 'redirect_to_login', authorizationId, reason: 'dead_session' }
   }
 
   if (detailsError) {
