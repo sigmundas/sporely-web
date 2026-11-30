@@ -892,8 +892,8 @@ failures as on main), §K fixture (42 cases), REST and concurrency (46 races) pa
       'swept' with objects left, the budget bypass on a failed delete, and the forever-deferred
       large prefix. Rejected: same-UID account recovery racing the sweep (no recovery flow exists)
       and the Worker sweep's weaker owner rule (it only deletes the caller's own prefix with the
-      caller's token). Pre-existing, not fixed here: admin-ops checks only `is_admin`, so a banned
-      admin keeps every admin action (`index.ts`; needs a separate auth change).
+      caller's token). Pre-existing: admin-ops checked only `is_admin`, so a banned admin kept every
+      admin action. Fixed in 4778154 (user decision 2026-11-30); see "Banned admins" below.
     - Codex review of the fixes (2026-11-26, sol), fixed: the environment check now runs per
       bucket; the approval is bound to explicit `user_ids` instead of a count; `after` paging so
       review items do not block later prefixes; alias key forms in the foreign check; a missing
@@ -903,6 +903,30 @@ failures as on main), §K fixture (42 cases), REST and concurrency (46 races) pa
     - Rollout: deploy with this branch, then run a dry run and review `needs_review`,
       `buckets_without_live` and `would_delete` before any real run. A real run deletes production
       data and needs the user's approval of the specific run and its `user_ids`.
+  - Banned admins (user decision 2026-11-30).
+    - 4778154: the admin-ops gate (`index.ts`) reads `is_banned` and allows only
+      `is_admin = true AND is_banned = false` (`isAdminAccessAllowed`; both columns are NOT NULL),
+      for the dashboard and every action, before the service-role client is created. Users cannot
+      change either flag themselves (`protect_profile_privileged_fields`).
+    - 721f7b6: `ban_profile` refuses the caller's own id (`cannot_ban_self`); with the new gate a
+      self-ban would lock that admin out of admin-ops.
+    - Codex challenge of 4778154 (2026-11-30, astra), not fixed here:
+      - The read-only SQL admin reports `admin_sync_health`, `admin_sync_health_detail` and
+        `admin_client_activity_summary` are executable by `authenticated` and still check only
+        `is_admin`, so a banned admin can still read them (usernames, user and observation ids,
+        app versions, activity times). Fixing them needs a new migration that replaces the three
+        functions; follow-up. Curation writes are already refused for banned users by main's
+        `20261125233000` trigger and the curation RPCs' own checks.
+      - A ban lands only on new requests: an admin action already past the gate finishes (writes
+        run as service role, so the banned-writer trigger does not apply), and a running orphan
+        sweep does not re-check its actor between deletes. Accepted; admins are few and trusted.
+      - Two admins can still ban each other at the same time (no last-active-admin check), and
+        `ban_profile`/`unban_profile` have no request id, so a retried unban after a lost response
+        can undo a later ban. Pre-existing; follow-up.
+      - Pre-existing: a ban's cascade trigger updates all of the target's observations and images
+        in one statement; for a very large account it can time out and roll the ban back.
+      - Rolling admin-ops back to a build before 4778154 lets banned admins in again (their
+        `is_admin` stays true).
 - Rollout rule: delete-account with this branch's stages needs main's Worker at or after 92eb862
   (post-write profile fence) and f7f3a4d (refuse uploads without the profile lookup) live. Check
   the deployed Worker version before deploying delete-account. `sweep_preflight` only proves the
