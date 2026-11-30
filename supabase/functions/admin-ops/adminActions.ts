@@ -29,6 +29,15 @@ type ActionFailure = {
   details?: Record<string, unknown> | null
 }
 
+// The admin-ops gate (index.ts), before the service-role client exists: only
+// an admin who is not banned. Banning sets is_banned and keeps is_admin, so
+// is_admin alone would let a suspended admin keep every action, including
+// the destructive purges and sweeps. Both columns are NOT NULL; anything but
+// exactly is_admin = true and is_banned = false is refused.
+export function isAdminAccessAllowed(profile: { is_admin?: unknown; is_banned?: unknown } | null | undefined): boolean {
+  return profile?.is_admin === true && profile?.is_banned === false
+}
+
 export async function handleAdminAction(context: AdminActionContext): Promise<AdminActionResponse> {
   const action = normalizeText(context.requestBody?.action)
   if (!action) {

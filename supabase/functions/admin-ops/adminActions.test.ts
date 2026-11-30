@@ -17,6 +17,7 @@ import {
   purgeSingleTombstoneRow,
   runRetiredKeySweep,
   runOrphanPrefixSweep,
+  isAdminAccessAllowed,
   createOrphanSweepR2Client,
   TOMBSTONE_PURGE_DISABLED,
   MediaStorageBreakdown,
@@ -1284,4 +1285,31 @@ Deno.test('orphan sweep client: fails closed without R2_PRIVATE_BUCKET_NAME and 
   const client = createOrphanSweepR2Client({ ...creds, R2_PRIVATE_BUCKET_NAME: 'none' })
   await assertRejects(() => client.listObjects(''), 'not <user_id>/')
   await assertRejects(() => client.listObjects('artsorakel/'), 'not <user_id>/')
+})
+
+// ── Admin gate ───────────────────────────────────────────────────────
+
+Deno.test('admin gate: only an admin who is not banned', () => {
+  assertEquals(isAdminAccessAllowed({ is_admin: true, is_banned: false }), true)
+  for (const profile of [
+    { is_admin: true, is_banned: true },
+    { is_admin: false, is_banned: false },
+    { is_admin: true },
+    { is_admin: true, is_banned: null },
+    { is_admin: 'true', is_banned: false },
+    { is_admin: true, is_banned: 'false' },
+    null,
+    undefined,
+  ]) {
+    assertEquals(isAdminAccessAllowed(profile as any), false)
+  }
+})
+
+Deno.test('admin gate: index.ts reads is_banned and checks the gate before the service-role client', async () => {
+  const source = await Deno.readTextFile(new URL('./index.ts', import.meta.url))
+  const select = source.indexOf(".select('id, is_admin, is_banned')")
+  const gate = source.indexOf('if (!isAdminAccessAllowed(profile)) {')
+  const adminClient = source.indexOf('const adminClient = getAdminClient()')
+  assertEquals(select > 0 && gate > select && adminClient > gate, true)
+  assertEquals(source.includes('profile?.is_admin'), false)
 })
