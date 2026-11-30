@@ -19,6 +19,7 @@
 //     (no tokens), is consumed immediately on first use, and carries a TTL.
 
 import {
+  consumePendingOAuthConsentReturn,
   hasOAuthConsentReauth,
   isValidOAuthAuthorizationId,
   markOAuthConsentReauth,
@@ -144,34 +145,48 @@ export async function initOAuthConsent({
   }
 
   // 2. Check session
-  let session = null
-  try {
-    const { data, error: sessionError } = await supabase.auth.getSession()
-    if (!sessionError) session = data?.session || null
-  } catch (_) {
-    session = null
+  async function _readSession() {
+    try {
+      const { data, error: sessionError } = await supabase.auth.getSession()
+      return sessionError ? null : (data?.session || null)
+    } catch (_) {
+      return null
+    }
   }
 
-  function _redirectToLogin() {
-    storePendingOAuthConsent(authorizationId)
-    const target = loginReturnTarget || (win?.location?.origin ? `${win.location.origin}/` : '/')
-    win.location.href = target
+  let session = await _readSession()
+
+  function _loginTarget() {
+    return loginReturnTarget || (win?.location?.origin ? `${win.location.origin}/` : '/')
   }
 
   if (!session) {
-    _redirectToLogin()
+    storePendingOAuthConsent(authorizationId)
+    win.location.href = _loginTarget()
     return { status: 'redirect_to_login', authorizationId }
   }
 
   // 3. Fetch authorization details (requires active session)
-  let authDetails = null
-  let detailsError = null
-  try {
-    const result = await supabase.auth.oauth.getAuthorizationDetails(authorizationId)
-    authDetails  = result.data  || null
-    detailsError = result.error || null
-  } catch (err) {
-    detailsError = err
+  async function _fetchDetails() {
+    try {
+      const result = await supabase.auth.oauth.getAuthorizationDetails(authorizationId)
+      return { details: result.data || null, error: result.error || null }
+    } catch (err) {
+      return { details: null, error: err }
+    }
+  }
+
+  let { details: authDetails, error: detailsError } = await _fetchDetails()
+
+  if (detailsError && _isDeadSessionError(detailsError)) {
+    // Another tab may have signed in while the request was in flight. Then
+    // the rejection belongs to the old session: retry once with the new one
+    // rather than signing out (signOut acts on the CURRENT stored session).
+    const current = await _readSession()
+    if (current?.access_token && current.access_token !== session.access_token) {
+      session = current
+      ;({ details: authDetails, error: detailsError } = await _fetchDetails())
+    }
   }
 
   if (detailsError && _isDeadSessionError(detailsError)) {
@@ -184,13 +199,23 @@ export async function initOAuthConsent({
       // Best effort; the redirect below still lets the user sign in again.
     }
     // One re-sign-in per authorization: a second dead session for the same
-    // request (or no storage to remember the first) stops here instead of
-    // sending the user round in circles.
-    if (hasOAuthConsentReauth(authorizationId) || !markOAuthConsentReauth(authorizationId)) {
+    // request, or storage that cannot remember the request or the attempt,
+    // stops here instead of sending the user round in circles or to a login
+    // that cannot return to consent.
+    if (hasOAuthConsentReauth(authorizationId)) {
       _showError(doc, RESTART_FROM_DESKTOP_MESSAGE)
       return { status: 'reauth_exhausted' }
     }
-    _redirectToLogin()
+    if (!storePendingOAuthConsent(authorizationId)) {
+      _showError(doc, RESTART_FROM_DESKTOP_MESSAGE)
+      return { status: 'reauth_exhausted' }
+    }
+    if (!markOAuthConsentReauth(authorizationId)) {
+      consumePendingOAuthConsentReturn()  // drop the half-written handoff
+      _showError(doc, RESTART_FROM_DESKTOP_MESSAGE)
+      return { status: 'reauth_exhausted' }
+    }
+    win.location.href = _loginTarget()
     return { status: 'redirect_to_login', authorizationId, reason: 'dead_session' }
   }
 

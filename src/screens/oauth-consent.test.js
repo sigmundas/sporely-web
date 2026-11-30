@@ -848,3 +848,78 @@ test('404 details error keeps the expired message and does not sign out', async 
     assert.deepEqual(sb.signOutCalls, [])
   })
 })
+
+test('dead session but another tab signed in meanwhile: retries with the new session, never signs it out', async () => {
+  await withSessionStorage(async store => {
+    const { doc, els } = makeDom()
+    const win = makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`)
+    const sb = makeSupabase({ session: makeSession({ access_token: 'old-token' }) })
+    const sessions = [makeSession({ access_token: 'old-token' }), makeSession({ access_token: 'new-token' })]
+    sb.auth.getSession = async () => ({ data: { session: sessions.shift() ?? null }, error: null })
+    const detailResults = [
+      { data: null, error: sessionMissingError() },
+      { data: makeAuthDetails(), error: null },
+    ]
+    sb.auth.oauth.getAuthorizationDetails = async () => detailResults.shift()
+
+    const result = await initOAuthConsent({ supabase: sb, document: doc, window: win })
+
+    assert.equal(result.status, 'ready')
+    assert.deepEqual(sb.signOutCalls, [])
+    assert.equal(win._navHref.href, '')
+    assert.equal(store['sporely-oauth-consent-reauth'], undefined)
+    assert.equal(els['consent-ui'].style.display, 'block')
+  })
+})
+
+test('dead session, unchanged session on re-read: no retry, signs out and redirects', async () => {
+  await withSessionStorage(async () => {
+    const win = makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`)
+    const sb = makeSupabase({ session: makeSession({ access_token: 'same-token' }), detailsError: sessionMissingError() })
+    let detailCalls = 0
+    const original = sb.auth.oauth.getAuthorizationDetails
+    sb.auth.oauth.getAuthorizationDetails = async id => { detailCalls++; return original(id) }
+
+    const result = await initOAuthConsent({ supabase: sb, document: makeDom().doc, window: win })
+
+    assert.equal(result.status, 'redirect_to_login')
+    assert.equal(detailCalls, 1)
+    assert.deepEqual(sb.signOutCalls, [{ scope: 'local' }])
+  })
+})
+
+test('dead session when the pending-consent write fails: restart message, no redirect, no spent marker', async () => {
+  await withSessionStorage(async store => {
+    globalThis.sessionStorage.setItem = (k, v) => {
+      if (k === 'sporely-oauth-consent-pending') throw new Error('QuotaExceededError')
+      store[k] = v
+    }
+    const { doc, els } = makeDom()
+    const win = makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`)
+    const sb = makeSupabase({ session: makeSession(), detailsError: sessionMissingError() })
+
+    const result = await initOAuthConsent({ supabase: sb, document: doc, window: win })
+
+    assert.equal(result.status, 'reauth_exhausted')
+    assert.equal(win._navHref.href, '')
+    assert.equal(store['sporely-oauth-consent-reauth'], undefined)
+    assert.ok(els['consent-error'].textContent.includes('Sporely Desktop'))
+  })
+})
+
+test('dead session when the marker write fails: drops the pending consent, restart message, no redirect', async () => {
+  await withSessionStorage(async store => {
+    globalThis.sessionStorage.setItem = (k, v) => {
+      if (k === 'sporely-oauth-consent-reauth') throw new Error('QuotaExceededError')
+      store[k] = v
+    }
+    const win = makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`)
+    const sb = makeSupabase({ session: makeSession(), detailsError: sessionMissingError() })
+
+    const result = await initOAuthConsent({ supabase: sb, document: makeDom().doc, window: win })
+
+    assert.equal(result.status, 'reauth_exhausted')
+    assert.equal(win._navHref.href, '')
+    assert.equal(store['sporely-oauth-consent-pending'], undefined)
+  })
+})

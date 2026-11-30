@@ -11,7 +11,9 @@ export function isValidOAuthAuthorizationId(value) {
 export function storePendingOAuthConsent(authorizationId) {
   if (!isValidOAuthAuthorizationId(authorizationId)) return false
   try {
-    globalThis.sessionStorage?.setItem(
+    const storage = globalThis.sessionStorage
+    if (!storage) return false
+    storage.setItem(
       CONSENT_PENDING_KEY,
       JSON.stringify({ id: authorizationId, ts: Date.now() })
     )
