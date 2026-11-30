@@ -1313,3 +1313,19 @@ Deno.test('admin gate: index.ts reads is_banned and checks the gate before the s
   assertEquals(select > 0 && gate > select && adminClient > gate, true)
   assertEquals(source.includes('profile?.is_admin'), false)
 })
+
+Deno.test('admin gate: an admin cannot ban their own profile (the gate would lock them out)', async () => {
+  const admin = '00000000-0000-4000-8000-0000000000c1'
+  for (const target of [admin, admin.toUpperCase()]) {
+    const { calls, adminClient } = purgeSpyClients()
+    const response = await handleAdminAction({
+      adminClient,
+      adminUser: { id: admin, email: null },
+      authHeader: '',
+      requestBody: { action: 'ban_profile', user_id: target, reason: 'test' },
+      env: {},
+    })
+    assertEquals([response.status, (response.body as any).error?.code], [400, 'cannot_ban_self'])
+    assertEquals(calls, [])
+  }
+})

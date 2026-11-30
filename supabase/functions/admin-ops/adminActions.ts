@@ -488,6 +488,11 @@ async function setProfileBanState(context: AdminActionContext, isBanned: boolean
   if (!profileId.ok) {
     return actionFailureResponse(400, profileId.code, profileId.message)
   }
+  // The gate refuses banned admins (isAdminAccessAllowed), so a self-ban
+  // would lock the caller out with no way to undo it from admin-ops.
+  if (isBanned && profileId.value.toLowerCase() === String(context.adminUser.id || '').toLowerCase()) {
+    return actionFailureResponse(400, 'cannot_ban_self', 'An admin cannot ban their own profile')
+  }
 
   const reason = requireNonEmptyText(context.requestBody?.reason, 'Reason is required')
   if (!reason.ok) {
