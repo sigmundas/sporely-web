@@ -17,6 +17,9 @@ export function createR2S3Client(config: { endpoint: string; accessKeyId: string
     region: 'auto',
     endpoint: config.endpoint,
     credentials: { accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey },
-    requestHandler: new FetchHttpHandler(),
+    // fetch follows redirects by default (node:http did not). A redirected
+    // DELETE would come back as a GET's 200 and read as a successful delete,
+    // so a redirect is an error.
+    requestHandler: new FetchHttpHandler({ requestInit: () => ({ redirect: 'error' }) }),
   })
 }

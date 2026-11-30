@@ -33,6 +33,12 @@ function startMockS3() {
       }
       return new Response(null, { status: 200, headers: { 'Content-Length': String(size), 'Content-Type': 'image/webp' } })
     }
+    if (req.method === 'DELETE' && path.startsWith('b/redirect/')) {
+      return new Response(null, { status: 303, headers: { Location: `${url.origin}/status` } })
+    }
+    if (req.method === 'GET' && url.pathname === '/status') {
+      return new Response('ok', { status: 200 })
+    }
     if (req.method === 'DELETE') {
       objects.delete(path)
       return new Response(null, { status: 204 })
@@ -92,6 +98,15 @@ Deno.test('head, delete, list and batch delete work through the fetch handler', 
     }))
     assertEquals((deleted.Deleted ?? []).map(o => o.Key), ['u/1/thumb_6.webp'])
     assertEquals(mock.objects.size, 0)
+
+    // A redirected DELETE must fail, never read as deleted.
+    let redirectFailed = false
+    try {
+      await client.send(new DeleteObjectCommand({ Bucket: 'b', Key: 'redirect/x.webp' }))
+    } catch {
+      redirectFailed = true
+    }
+    assertEquals(redirectFailed, true)
   } finally {
     await mock.server.shutdown()
   }
