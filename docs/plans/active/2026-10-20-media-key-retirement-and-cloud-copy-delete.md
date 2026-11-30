@@ -897,9 +897,9 @@ failures as on main), §K fixture (42 cases), REST and concurrency (46 races) pa
     - Codex review of the fixes (2026-11-26, sol), fixed: the environment check now runs per
       bucket; the approval is bound to explicit `user_ids` instead of a count; `after` paging so
       review items do not block later prefixes; alias key forms in the foreign check; a missing
-      foreign-reference count is an error, not zero. Whether production rows use alias forms was
-      not checked (the read-only query was interrupted); the substring match covers them either
-      way.
+      foreign-reference count is an error, not zero. Production check (read-only, 2026-11-30): no
+      row in the eight key columns uses an alias form (0 URLs, 0 `sporely-media/` or
+      `observation-images/` prefixes, 0 leading slashes).
     - Rollout: deploy with this branch, then run a dry run and review `needs_review`,
       `buckets_without_live` and `would_delete` before any real run. A real run deletes production
       data and needs the user's approval of the specific run and its `user_ids`.
@@ -969,3 +969,53 @@ Local verification (isolated stack, Postgres 17.6.1.084):
 
 Deploy with `node scripts/supabase-deploy-tree.mjs prepare --allow 20261126120000,20261126130000 ...`
 (`20261126130000_media_prefix_owner_status.sql` needs `20261126120000`).
+
+## Deployed (2026-11-30): Stage 0a migrations and admin-ops
+
+User approval in the session of 2026-11-30 ("merge PR 44, deploy admin-ops, then push both
+migrations"). PR #44 merged as `78fa3e0`.
+
+Read-only prechecks before the deploy (production `zkpjklzfwzefhjluvhfw`):
+1. Longest key 89 bytes (cap 2704).
+2. Hard gate: keys outside their row owner's prefix: 0 in all eight columns.
+4. Table sizes at most 9.3k rows and 5 MB, so the eight non-concurrent indexes lock for well under
+   a second.
+5. Gate: unfinished purges (`purged_at IS NULL AND purge_accounting_bytes IS NOT NULL`): 0.
+- Drain: `admin_action_log` has 2 `purge_expired_tombstoned_images` runs, the last in July 2026,
+  none unfinished.
+
+Order (rollout step 0 before step 1):
+1. admin-ops deployed from `78fa3e0` (version 23 of 2026-08-09 -> version 24). Its purge and sweeps
+   check `ADMIN_TOMBSTONE_PURGE_ENABLED` on the server; that secret is not set, so they are
+   refused. The previous build had no such switch, and after the migration its purge would have
+   deleted bytes and then failed to finalize. Smoke test: OPTIONS 200, GET 405, POST without a
+   token 401.
+2. Migrations `20261126120000` and `20261126130000` through the deploy tree
+   (`prepare --allow 20261126120000,20261126130000 --ref 78fa3e0`, `check`, `supabase db push
+   --linked`, `post-verify`). Post-verify: remote matches the deploy tree exactly; the deferred
+   `20260914090000` is still absent. Note: `supabase db push --linked` ignores an answer piped to
+   its prompt and applies (the run meant as a preview pushed); the list it applied was exactly
+   the allowlist that `check` had verified.
+
+Read-only verification after the deploy:
+- `zzy_media_key_retirement_guard` is ENABLE ALWAYS on all five tables, and
+  `trg_000_writer_not_banned` sorts before it on each.
+- Every new or replaced public function is SECURITY DEFINER with an empty search_path; EXECUTE
+  is service_role only, except `release_observation_image_bytes` (authenticated only).
+- Registry empty (0 retirements, 0 roots), no claimed rows; the sync brake accepts identity 3;
+  `media_prefix_owner_status` classifies an unknown id as sweepable.
+- Precheck 3: of 206 tombstoned, unpurged images, 1 would be refused a purge claim because
+  another of the owner's `observation_images` rows references the same key family. A refusal
+  keeps the bytes (safe direction); review it before enabling the purge.
+
+Not deployed yet (each needs its own approval):
+- delete-account with this branch's stages: needs the `R2_PRIVATE_BUCKET_NAME` secret (a bucket
+  name or `none`; not set in production) and an R2 token with list and delete. Without the
+  secret its R2 check refuses every deletion before anything is removed. Production still runs
+  version 4 (main's code before this merge), which works with the new migration.
+- Enabling `ADMIN_TOMBSTONE_PURGE_ENABLED` (rollout step 4): only after a claim-aware purge and
+  sweep run is verified.
+- The orphan prefix sweep: needs `R2_PRIVATE_BUCKET_NAME` too; start with a dry run.
+- Stage 0b Worker retirement check (`media_key_is_retired`), sporely-py Stage 1, and the
+  follow-up migration requiring `is_banned = false` in the three SQL admin reports.
+
