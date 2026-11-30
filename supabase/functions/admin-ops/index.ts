@@ -3,7 +3,7 @@
 
 import { createClient } from 'jsr:@supabase/supabase-js@2'
 import { corsHeaders } from 'npm:@supabase/supabase-js/cors'
-import { attachMediaStorageBreakdown, buildImageIssueFlags, buildIssueSummary, buildMediaIssueSeverity, buildMediaRowContext, buildRestoreCutoffIso, fetchMediaStorageBreakdown, getRestoreWindowDays, getTombstonePurgeStats, handleAdminAction } from './adminActions.ts'
+import { attachMediaStorageBreakdown, buildImageIssueFlags, buildIssueSummary, buildMediaIssueSeverity, buildMediaRowContext, buildRestoreCutoffIso, fetchMediaStorageBreakdown, getRestoreWindowDays, getTombstonePurgeStats, handleAdminAction, isAdminAccessAllowed } from './adminActions.ts'
 
 const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? ''
 const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY') ?? ''
@@ -58,7 +58,7 @@ Deno.serve(async req => {
 
     const { data: profile, error: profileError } = await callerClient
       .from('profiles')
-      .select('id, is_admin')
+      .select('id, is_admin, is_banned')
       .eq('id', user.id)
       .maybeSingle()
 
@@ -66,7 +66,8 @@ Deno.serve(async req => {
       return json({ error: `Failed to verify admin profile: ${profileError.message}` }, 500)
     }
 
-    if (!profile?.is_admin) {
+    // A banned admin keeps is_admin; refuse them too.
+    if (!isAdminAccessAllowed(profile)) {
       return json({ error: 'Access denied' }, 403)
     }
 
