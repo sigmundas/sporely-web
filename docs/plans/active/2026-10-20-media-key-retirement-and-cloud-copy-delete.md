@@ -1019,3 +1019,118 @@ Not deployed yet (each needs its own approval):
 - Stage 0b Worker retirement check (`media_key_is_retired`), sporely-py Stage 1, and the
   follow-up migration requiring `is_banned = false` in the three SQL admin reports.
 
+## Stage 0b implemented (2026-12-01): Worker upload gate; NOT deployed
+
+Branch `claude/worker-media-key-retired-check-4d3dc4` off main `98897bc`. Context: the desktop
+owner chose option b on 2026-12-01; Stage 1 (sporely-py) needs this stage verified in production
+first.
+
+Read-only production checks (project `zkpjklzfwzefhjluvhfw`, `BEGIN READ ONLY`):
+- `public.media_key_is_retired(uuid,text)` and `public.media_prefix_owner_status(uuid[])` exist,
+  SECURITY DEFINER, EXECUTE for service_role only.
+- `private.media_key_is_valid` over the eight key columns: 1 invalid key in 23,000+ (image 666, a
+  URL-encoded `%20` filename from March 2026, tombstoned and purged). No live row is affected by
+  the Worker's new validity rule.
+- Existing branches: `origin/feature/worker-expose-error-code` and
+  `origin/fix/upload-worker-hardening` are merged into main; the local
+  `fix/r2-worker-expose-error-code-header` (b5107aa) is superseded by main's
+  `Access-Control-Expose-Headers`. Nothing to carry over.
+
+What the Worker does now (`cloudflare/r2-upload-worker/src/index.js`, `handleUpload`):
+- New upload keys must pass `mediaKeyIsValid`, the JS twin of `private.media_key_is_valid`,
+  judged on the decoded path before normalisation (400 `media_key_invalid`). Reads and deletes
+  still accept historical keys. `supabase/tests/js/media-key-fixture.test.js` checks it against
+  every `valid` case of the §K fixture. The Worker keeps no JS root/family: the RPC computes the
+  root.
+- Upload gate, twice: check 1 after the JWT, profile, ban and quota checks and before any R2 write
+  (every upload type, with or without image/mosaic id, legacy and private); check 2 after the
+  storage tally and the tally's profile check, before the `canonical_bucket` PATCH and the
+  temp→final promotion. Each check runs `media_key_is_retired` and `media_prefix_owner_status`
+  in parallel, 5 s deadline each.
+  - Retired → 409 `media_key_released`. Deletion marker → 403 `account_deletion_in_progress`.
+    No profile or no auth user (a fully deleted account; its marker cascaded away) → 403
+    `profile_missing`.
+    Anything but the expected shape (HTTP error, wrong body, timeout, network) → 503
+    `upload_gate_unavailable` (fail closed).
+  - A refusal at check 2 deletes the written bytes (`rollbackWrittenBytesOnly`) and reverses the
+    tally (`applyStorageDelta(-delta, -imageDelta)`), as a failed commit does.
+- `obsolete-desktop-guard.js` accepts sync identity '2' and '3' exactly (like the database's
+  `IN ('2','3')`).
+- `/healthz`: `workerVersion` `sporely-r2-upload-worker@media-key-retirement-1`,
+  `syncIdentity3Accepted: true`, `mediaKeyRetirementCheck: true`. README deploy step 9.
+
+Verification (all local; nothing deployed, no production writes):
+- Node: `node --test $(git ls-files '*.test.js' '*.test.mjs')` 1915 pass / 0 fail. New Worker
+  tests: each of nine modes refused at check 1 (no R2 write, no tally) and compensated at check 2
+  (the `applyStorageDelta` calls net to zero, canonical_bucket untouched); an overwrite keeps its
+  previous bytes; RPC error, bad body and network failure fail closed at both checks, for both
+  RPCs; identity 2 and 3 accepted, '4', '23', '3.0', '02' refused; invalid keys refused before any
+  RPC; deletion marker at both checks.
+- Break-checks (each makes tests fail, then restored): guard back to identity 2 only; check 1
+  removed; check-2 compensation removed; fail-open on a non-boolean answer; validity call dropped;
+  the case rule dropped; marker ignored; owner-status shape check dropped; the
+  missing-profile/auth-user rule dropped.
+- Real REST check against the local stack with the service key,
+  `supabase/tests/worker_media_key_retirement_rest_check.mjs` (runs the Worker's own code, R2 in
+  memory, refuses a non-local URL, erases its fixture user and registry rows):
+  a key released through the real release RPC (identity-3 desktop) and its thumb variant → 409 at
+  check 1; a live key → both checks false, 201, tally +1234; a release between the two checks →
+  409 at check 2, bytes removed, tally and image count restored; `SMALL_` key → 400 before any
+  RPC; deletion marker → 403, no write.
+
+Codex challenge (gpt-6.2-astra, HEAD 9421ed9), each finding verified:
+- 3 (no RPC deadline) confirmed: fixed (5 s). Its other parts (refund lost when Supabase fails
+  right after the charge; a swallowed R2 delete leaving a `.pending-` temp) are the existing
+  compensation pattern on main (tally and PATCH failures), unchanged here.
+- 4 (Worker does not apply `media_key_is_valid`) confirmed, and a plan item (L524, L776): fixed.
+- 7 (no deletion-marker check) confirmed, and a plan item (L667-671): fixed.
+- 8 (`/healthz` cannot tell builds apart) confirmed: fixed.
+- 1 (two concurrent first writes of one key; one's rollback deletes the other's acknowledged
+  bytes) plausible, pre-existing: every rollback path on main deletes `key` on a first write.
+  This change adds one more trigger (check 2). Fix needs conditional R2 writes; follow-up.
+- 2 (double refund when a release plus Worker DELETE debits the object between the upload's write
+  and check 2) plausible, needs a same-key upload and delete within milliseconds; under-charges
+  (safe direction). The plan's finding-6 notes already list this race class. Follow-up.
+- 5 (a valid but odd variant such as `thumb_thumb_f.webp` written just before the release is not
+  in the release's `delete_keys`, so the sweep never deletes it) plausible: the accepted no-lease
+  residual, plus the family's finite variant set. Follow-up: have the sweep match object names
+  under the directory by root.
+- 6 (`canonical_bucket` PATCH by id after a release, `[]` counted as success, a thrown PATCH
+  skips compensation) pre-existing on main; follow-up.
+
+Second Codex pass (HEAD b5a56e3), each finding verified:
+- Owner-status row of a fully deleted account (no marker, no profile, no auth user) was accepted:
+  confirmed, fixed (403 `profile_missing`, test and break-check).
+- README allowed a rollback to an identity-2-only build until an identity-3 desktop ships, but the
+  release RPC is live since 0a: confirmed, fixed (rule applies from the first 0b deploy, plus the
+  plan's full-sweep instruction).
+- `/healthz` flags are constants, so they cannot prove the RPCs are callable: confirmed, fixed
+  with the write-free probe below (tested).
+- A legacy first write is public (`immutable` cache) between the write and check 2: pre-existing
+  for every legacy first write and its rollbacks; the bytes are the uploader's own and the upload
+  was meant to be public. Not changed; the conditional-write follow-up for finding 1 would close it.
+- `new URL()` resolves dot segments before the Worker sees the path, so a key with `..` lands on
+  the resolved, same-owner key: pre-existing, ownership and the gate apply to the real target.
+- Reversing a clamped negative delta can raise an undercounted tally: pre-existing in every
+  compensation path (`apply_profile_storage_delta` clamps at 0); follow-up.
+- A check-2 timeout awaits an unbounded refund; a confirmed retirement (409) wins over an unusable
+  owner-status answer: noted (documented in the code), not changed.
+- The REST check's fixed fixture user collides with a concurrent run on the same local stack:
+  rejected, local only, same pattern as `media_key_retirement_rest_test.sh`.
+
+Deploy step (needs the owner's explicit approval; not done):
+1. From this branch's reviewed commit (or main after merge), in `cloudflare/r2-upload-worker`:
+   `npx wrangler deploy`.
+2. Verify (README steps 8 and 9): `curl -s https://upload.sporely.no/healthz` shows the new
+   `workerVersion`, `syncIdentity3Accepted: true`, `mediaKeyRetirementCheck: true`,
+   `obsoleteDesktopBrake: true`; the 426 probe still returns 426; the write-free authenticated
+   probe (a PUT from the owner's test account to an owned, unused key with
+   `X-Sporely-Upload-Type: bogus`) returns 400 `invalid_upload_type`, which proves both gate RPCs
+   answered (a 503 `upload_gate_unavailable` means they did not). The probe runs one rate-limited
+   request, two read-only RPCs and an R2 HEAD; nothing is written.
+3. Retired-key refusal in production needs a retired key. The registry is empty today, so the
+   first real check comes with Stage 1's canary release: re-uploading the released key must get
+   409 `media_key_released`. Doing it earlier needs a release on a test account (a production
+   write, separate approval).
+Rollback: from this deploy on, only to a build with the three `/healthz` fields above (the
+release RPC is already live, so a retired key may exist before Stage 1 ships).
