@@ -3388,6 +3388,13 @@ function installRetirementFetchMock({ retired = [false], marked = [false] } = {}
       if (answer === 'throw') throw new TypeError('network down')
       if (answer === 'error') return new Response('{"message":"boom"}', { status: 500 })
       if (answer === 'garbage') return json([])
+      if (answer === 'gone') {
+        // Fully deleted account: the marker cascaded with the auth user.
+        return json([{
+          user_id: payload.p_user_ids?.[0], has_profile: false, has_auth_user: false,
+          deletion_marked: false, sweepable: true,
+        }])
+      }
       return json([{
         user_id: payload.p_user_ids?.[0], has_profile: true, has_auth_user: true,
         deletion_marked: answer === true, sweepable: false,
@@ -3700,4 +3707,36 @@ test('/healthz tells this build apart: identity 3 accepted, retirement check pre
   assert.equal(payload.syncIdentity3Accepted, true)
   assert.equal(payload.mediaKeyRetirementCheck, true)
   assert.equal(payload.obsoleteDesktopBrake, true)
+})
+
+test('fully deleted account (no marker, no profile, no auth user) at check 2: refused and compensated', async () => {
+  const { jwtSecret, token } = createWorkerAuthToken()
+  const mode = RETIREMENT_MODES.find(m => m.name === 'legacy full, no image id')
+  const buckets = { legacy: makeMockBucketStage2(), priv: makeMockBucketStage2() }
+  const mock = installRetirementFetchMock({ marked: [false, 'gone'] })
+  try {
+    const res = await worker.fetch(retirementUpload(mode, token),
+      retirementEnv(mode, jwtSecret, buckets), {})
+    assert.equal(res.status, 403)
+    assert.equal(res.headers.get('X-Sporely-Error-Code'), 'profile_missing')
+    assert.equal(buckets.legacy._has(mode.key), false, 'written bytes removed')
+    assert.deepEqual(sumDeltas(mock.calls.deltas), { storage: 0, images: 0 }, 'quota restored')
+  } finally { mock.restore() }
+})
+
+test('README deploy probe: an unknown upload type is refused after both gate RPCs and before any write', async () => {
+  const { jwtSecret, token } = createWorkerAuthToken()
+  const mode = { ...RETIREMENT_MODES[0], type: 'bogus' }
+  const buckets = { legacy: makeMockBucketStage2(), priv: makeMockBucketStage2() }
+  const mock = installRetirementFetchMock()
+  try {
+    const res = await worker.fetch(retirementUpload(mode, token),
+      retirementEnv(mode, jwtSecret, buckets), {})
+    assert.equal(res.status, 400)
+    assert.equal(res.headers.get('X-Sporely-Error-Code'), 'invalid_upload_type')
+    assert.equal(mock.calls.retired.length, 1)
+    assert.equal(mock.calls.owner.length, 1)
+    assert.deepEqual(bucketPuts(buckets.legacy, buckets.priv), [])
+    assert.deepEqual(mock.calls.deltas, [])
+  } finally { mock.restore() }
 })

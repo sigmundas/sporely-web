@@ -100,9 +100,18 @@ route while such a function is live: every account deletion then stops at
    (migrations `20261126120000`, `20261126130000`) before the R2 write and
    again before the commit, and fails closed (503 `upload_gate_unavailable`)
    when they are missing or unreachable, so deploy it only against a
-   database that has both. Never roll back to a build without these fields
-   once a desktop that sends sync identity 3 has shipped: identity 3 would
-   get 426, and retired keys could be written again.
+   database that has both. From the first deploy of this build on, roll back
+   only to a build that reports all three fields (identity 2 and 3 accepted
+   and retired keys refused): the release RPC is already live, so a retired
+   key may exist before any identity-3 desktop ships. If retired-key
+   refusal was ever off in production, run a full retired-key sweep
+   afterwards.
+   The fields are constants, so also prove the live RPC calls with a
+   write-free authenticated probe: a PUT from your own test account to an
+   owned, never-used key with `X-Sporely-Upload-Type: bogus` must return
+   **400 `invalid_upload_type`**. That refusal comes after both gate RPCs
+   and before any R2 write; a 503 `upload_gate_unavailable` means the
+   Worker cannot call them.
 
 ## Request Format
 

@@ -1293,7 +1293,8 @@ async function applyStorageDelta(env, userId, storageDelta, imageDelta) {
 //   every variant of a retired key is retired too;
 // - public.media_prefix_owner_status (20261126130000) reports the
 //   account-deletion marker.
-// Anything but the expected shape fails closed (503).
+// Anything but the expected shape fails closed (503). A confirmed
+// retirement (409) takes precedence over an unusable owner-status answer.
 export const MEDIA_KEY_RELEASED_CODE = 'media_key_released'
 export const MEDIA_KEY_INVALID_CODE = 'media_key_invalid'
 export const ACCOUNT_DELETION_CODE = 'account_deletion_in_progress'
@@ -1334,12 +1335,19 @@ async function assertUploadGateOpen(env, userId, key) {
   const row = owner.ok && Array.isArray(owner.value) && owner.value.length === 1
     ? owner.value[0] : null
   if (!row || String(row.user_id) !== String(userId)
-      || typeof row.deletion_marked !== 'boolean') {
+      || typeof row.deletion_marked !== 'boolean'
+      || typeof row.has_profile !== 'boolean'
+      || typeof row.has_auth_user !== 'boolean') {
     throw unavailable()
   }
   if (row.deletion_marked) {
     throw httpError(403, ACCOUNT_DELETION_CODE,
       'This account is being deleted; uploads are refused')
+  }
+  // A fully deleted account has no marker (it cascades with the auth user),
+  // so the missing profile or auth user must refuse too.
+  if (!row.has_profile || !row.has_auth_user) {
+    throw httpError(403, 'profile_missing', 'This account has no profile; uploads are refused')
   }
 }
 
