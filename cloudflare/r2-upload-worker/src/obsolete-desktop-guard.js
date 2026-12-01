@@ -84,3 +84,15 @@ export function isObsoleteDesktopBrakeActive() {
   })
   return obsoleteDesktopRefusal(probe, null)?.status === 426
 }
+
+// Self-check for /healthz (`syncIdentity3Accepted`): a shipped-desktop upload
+// that sends sync identity 3 passes the guard. Distinguishes this build from
+// the identity-2-only one that must never be deployed after the desktop
+// release that sends 3 (plan 2026-10-20, rollback table step 2).
+export function isSyncIdentity3Accepted() {
+  const probe = new Request(BRAKE_SELF_CHECK_URL, {
+    method: 'PUT',
+    headers: { 'User-Agent': 'python-requests/2.32.3', 'x-sporely-sync-identity': '3' },
+  })
+  return obsoleteDesktopRefusal(probe, null) === null
+}

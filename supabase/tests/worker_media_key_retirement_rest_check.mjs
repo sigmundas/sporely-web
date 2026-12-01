@@ -1,5 +1,6 @@
 // Stage 0b acceptance (plan 2026-10-20): the upload Worker's real calls to
-// public.media_key_is_retired, profiles and apply_profile_storage_delta
+// public.media_key_is_retired, public.media_prefix_owner_status, profiles and
+// apply_profile_storage_delta
 // against the LOCAL Supabase REST API with the service key. R2 is an
 // in-memory bucket; everything else is the Worker's own code.
 //
@@ -190,6 +191,31 @@ SELECT (SELECT id FROM a) || ' ' || (SELECT id FROM b);`).split(/\s+/).map(Numbe
     assert.equal(tally(), before, 'storage tally restored')
     assert.equal(imageCount(), imagesBefore, 'image count restored')
     ok('retired between the checks: 409 at check 2, bytes removed, tally and image count restored')
+  }
+  // A key private.media_key_is_valid refuses never reaches the RPCs.
+  {
+    const bucket = makeBucket()
+    const n = rpcLog.length
+    const res = await upload(bucket, `${U}/wk/SMALL_live.webp`)
+    assert.equal(res.status, 400)
+    assert.equal(res.headers.get('X-Sporely-Error-Code'), 'media_key_invalid')
+    assert.equal(rpcLog.length, n)
+    assert.deepEqual(bucket.events, [])
+    ok('invalid key (SMALL_ prefix) refused with 400 media_key_invalid before any RPC')
+  }
+
+  // The account-deletion marker (read through media_prefix_owner_status)
+  // refuses a live key before any write.
+  {
+    psql(`INSERT INTO private.reference_account_deletions(user_id) VALUES ('${U}') ON CONFLICT DO NOTHING;`)
+    const bucket = makeBucket()
+    const before = tally()
+    const res = await upload(bucket, `${U}/wk/after-marker.webp`)
+    assert.equal(res.status, 403, await res.clone().text())
+    assert.equal(res.headers.get('X-Sporely-Error-Code'), 'account_deletion_in_progress')
+    assert.deepEqual(bucket.events, [])
+    assert.equal(tally(), before)
+    ok('deletion marker set: 403 account_deletion_in_progress, no write, tally unchanged')
   }
   console.log('all worker retirement REST checks passed')
 } finally {

@@ -90,6 +90,19 @@ route while such a function is live: every account deletion then stops at
    did not commit and cannot commit. Once the
    migration has committed, the rule above is absolute: never deploy or roll
    back to a worker without the guard.
+9. **Mandatory after every worker deploy from media-key retirement Stage 0b
+   on** (plan `docs/plans/active/2026-10-20-media-key-retirement-and-cloud-copy-delete.md`):
+   `curl -s https://upload.sporely.no/healthz` must report
+   `"workerVersion": "sporely-r2-upload-worker@media-key-retirement-1"` (or a
+   later marker), `"syncIdentity3Accepted": true` and
+   `"mediaKeyRetirementCheck": true`. Every upload calls the service-role RPCs
+   `public.media_key_is_retired` and `public.media_prefix_owner_status`
+   (migrations `20261126120000`, `20261126130000`) before the R2 write and
+   again before the commit, and fails closed (503 `upload_gate_unavailable`)
+   when they are missing or unreachable, so deploy it only against a
+   database that has both. Never roll back to a build without these fields
+   once a desktop that sends sync identity 3 has shipped: identity 3 would
+   get 426, and retired keys could be written again.
 
 ## Request Format
 

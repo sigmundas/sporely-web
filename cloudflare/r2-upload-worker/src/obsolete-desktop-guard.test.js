@@ -95,6 +95,9 @@ function installSupabaseMock() {
       }])
     }
     if (url.includes('/rest/v1/rpc/media_key_is_retired')) return json(false)
+    if (url.includes('/rest/v1/rpc/media_prefix_owner_status')) {
+      return json([{ user_id: 'user-123', has_profile: true, has_auth_user: true, deletion_marked: false, sweepable: false }])
+    }
     if (url.includes('/rest/v1/rpc/apply_profile_storage_delta')) return json(storage)
     if (url.includes('/rest/v1/rpc/prepare_media_object_deletion')) return json(null)
     if (url.includes('/rest/v1/rpc/finalize_media_object_deletion')) return json(storage)
@@ -403,6 +406,6 @@ test('worker: /healthz reports obsoleteDesktopBrake: true, also to an old deskto
     const payload = await response.json()
     assert.equal(response.status, 200)
     assert.equal(payload.obsoleteDesktopBrake, true)
-    assert.equal(payload.workerVersion, 'sporely-r2-upload-worker@obsolete-desktop-brake-1')
+    assert.equal(payload.workerVersion, 'sporely-r2-upload-worker@media-key-retirement-1')
   }
 })
