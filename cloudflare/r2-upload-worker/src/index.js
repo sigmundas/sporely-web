@@ -535,6 +535,10 @@ async function handleUpload(request, env, ctx, url) {
   }
   const profile = normalizeCloudPlanProfile(rawProfile)
   assertStorageQuotaAllowsUpload(profile, storageDelta, env)
+  // Media-key retirement, check 1 of 2: before any R2 write, for every upload
+  // type and with or without an image/mosaic id. A released or purge-claimed
+  // key root (and every variant of it) is never written again.
+  await assertMediaKeyNotRetired(env, claims.sub, key)
 
   const uploadModeHeader = String(request.headers.get('X-Sporely-Upload-Mode') || '').trim().toLowerCase()
   const uploadMode = uploadModeHeader === 'full' ? 'full' : 'reduced'
@@ -745,6 +749,23 @@ async function handleUpload(request, env, ctx, url) {
       && (accountingStorageDelta || imageDelta)) {
     await rollbackWrittenBytesOnly()
     throw httpError(403, 'profile_missing', 'This account has no profile; uploads are refused')
+  }
+
+  // Media-key retirement, check 2 of 2: the key may have been retired after
+  // check 1. Undo the write and the tally exactly as a failed commit does.
+  // There is no lease: a retirement after this check leaves an orphan for
+  // the retired-key sweep.
+  try {
+    await assertMediaKeyNotRetired(env, claims.sub, key)
+  } catch (error) {
+    await rollbackWrittenBytesOnly()
+    try {
+      await applyStorageDelta(env, claims.sub, -accountingStorageDelta, -imageDelta)
+    } catch (rollbackError) {
+      console.error('Failed to roll back quota after media-key retirement check',
+        safeOperationError(rollbackError))
+    }
+    throw error
   }
 
   if (canonicalBucket === 'private'
@@ -1243,6 +1264,38 @@ async function applyStorageDelta(env, userId, storageDelta, imageDelta) {
     storage_used_bytes: Number(profile.storage_used_bytes || 0),
     image_count: Number(profile.image_count || 0),
   } : null
+}
+
+// public.media_key_is_retired (20261126120000; service_role only) matches
+// the key's root, so every variant of a retired key is retired too. Anything
+// but a JSON boolean fails closed.
+export const MEDIA_KEY_RELEASED_CODE = 'media_key_released'
+
+async function assertMediaKeyNotRetired(env, userId, key) {
+  let response
+  try {
+    response = await supabaseRestFetch(env, '/rest/v1/rpc/media_key_is_retired', {
+      method: 'POST',
+      body: JSON.stringify({ p_user: userId, p_key: key }),
+    })
+  } catch (error) {
+    console.error('media_key_is_retired request failed', safeOperationError(error))
+    throw httpError(503, 'media_key_check_unavailable', 'Could not check the media key')
+  }
+  let retired
+  try {
+    retired = response.ok ? await response.json() : undefined
+  } catch (_) {
+    retired = undefined
+  }
+  if (retired === true) {
+    throw httpError(409, MEDIA_KEY_RELEASED_CODE,
+      'This media key was released and cannot be uploaded again')
+  }
+  if (retired !== false) {
+    console.error('media_key_is_retired returned an unusable response', response.status)
+    throw httpError(503, 'media_key_check_unavailable', 'Could not check the media key')
+  }
 }
 
 async function prepareMediaDeleteAccounting(env, userId, key, storageBytes, imageCount) {
