@@ -13,8 +13,9 @@
 // The token needs List, Read and Delete on both buckets. Without the
 // required values this returns undefined and the plan fails closed at
 // delete_r2_prefix (the account is not deleted).
-import { DeleteObjectsCommand, ListObjectsV2Command, S3Client } from 'npm:@aws-sdk/client-s3@3.1091.0'
+import { DeleteObjectsCommand, ListObjectsV2Command } from 'npm:@aws-sdk/client-s3@3.1091.0'
 import { parsePrivateBucketSetting } from '../_shared/r2Buckets.ts'
+import { createR2S3Client } from '../_shared/r2S3Client.ts'
 
 type R2Object = { bucket: string; key: string }
 
@@ -27,7 +28,7 @@ export function createPrefixR2Client(env: Record<string, string | undefined>) {
   const privateSetting = parsePrivateBucketSetting(env.R2_PRIVATE_BUCKET_NAME)
   if (!privateSetting.configured) return undefined
   const buckets = [...new Set([legacy, privateSetting.bucket].filter((b): b is string => Boolean(b)))]
-  const client = new S3Client({ region: 'auto', endpoint, credentials: { accessKeyId, secretAccessKey } })
+  const client = createR2S3Client({ endpoint, accessKeyId, secretAccessKey })
 
   return {
     buckets,

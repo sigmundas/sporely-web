@@ -1,10 +1,10 @@
-import { DeleteObjectCommand, DeleteObjectsCommand, HeadObjectCommand, ListObjectsV2Command, S3Client } from '@aws-sdk/client-s3'
+import { DeleteObjectCommand, DeleteObjectsCommand, HeadObjectCommand, ListObjectsV2Command, type S3Client } from '@aws-sdk/client-s3'
 import { parsePrivateBucketSetting } from '../_shared/r2Buckets.ts'
+import { createR2S3Client } from '../_shared/r2S3Client.ts'
 
 const DEFAULT_TOMBSTONE_RESTORE_WINDOW_DAYS = 30
 const PURGE_CANDIDATE_LIMIT = 500
 const R2_BUCKET_NAME = 'sporely-media'
-const R2_REGION = 'auto'
 
 type AdminActionContext = {
   adminClient: any
@@ -1806,7 +1806,7 @@ export function createOrphanSweepR2Client(env: Record<string, string | undefined
   }
   const legacy = normalizeText(env.R2_BUCKET_NAME) || R2_BUCKET_NAME
   const buckets = [...new Set([legacy, privateSetting.bucket].filter((b): b is string => Boolean(b)))]
-  const s3 = new S3Client({ region: R2_REGION, endpoint, credentials: { accessKeyId, secretAccessKey } })
+  const s3 = createR2S3Client({ endpoint, accessKeyId, secretAccessKey })
 
   return {
     buckets,
@@ -2576,13 +2576,10 @@ class R2BatchClient {
   constructor(config: { accessKeyId: string; secretAccessKey: string; s3Endpoint: string; bucketName: string; role: 'legacy' | 'private' }) {
     this.role = config.role
     this.bucketName = config.bucketName
-    this.client = new S3Client({
-      region: R2_REGION,
+    this.client = createR2S3Client({
       endpoint: config.s3Endpoint,
-      credentials: {
-        accessKeyId: config.accessKeyId,
-        secretAccessKey: config.secretAccessKey,
-      },
+      accessKeyId: config.accessKeyId,
+      secretAccessKey: config.secretAccessKey,
     })
   }
 

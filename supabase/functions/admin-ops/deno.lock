@@ -3,6 +3,7 @@
   "specifiers": {
     "jsr:@supabase/supabase-js@2": "2.110.7",
     "npm:@aws-sdk/client-s3@3.1091.0": "3.1091.0",
+    "npm:@smithy/fetch-http-handler@5.6.8": "5.6.8",
     "npm:@supabase/auth-js@2.110.7": "2.110.7",
     "npm:@supabase/functions-js@2.110.7": "2.110.7",
     "npm:@supabase/postgrest-js@2.110.7": "2.110.7",
@@ -228,7 +229,8 @@
       "dependencies": [
         "@smithy/types",
         "tslib"
-      ]
+      ],
+      "deprecated": true
     },
     "@smithy/credential-provider-imds@4.4.11": {
       "integrity": "sha512-6CUvZwS0tCcVCrcvh2TpwTXxmAkuY6JGNPeKODYRLjHtUUhFLGS3dNkNdRvT/ttJyqimqnhFMTS2nqp4pDZ7oQ==",
