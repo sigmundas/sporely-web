@@ -646,10 +646,11 @@ Deno.test('sweep: deletes stored keys, finalizes purges, reports guard failures,
   })
   const r2 = fakeR2()
   const result: any = await runRetiredKeySweep({ adminClient: admin.client, env: ENABLED }, { limit: 50, batches: 1 }, async () => ({ ok: true, client: r2 as any }))
-  assertEquals(r2.deleted, [['u/a.webp', 'u/thumb_a.webp'], ['u/p.webp']])
+  // The interrupted purge (id 2) runs first; the rest keep id order.
+  assertEquals(r2.deleted, [['u/p.webp'], ['u/a.webp', 'u/thumb_a.webp']])
   assertEquals(result.counts, { swept: 2, guard_failed: 1, errors: 0, finalized: 1 })
   const recordCall = admin.calls.find(c => c.startsWith('rpc:record_retired_key_sweep'))!
-  assertEquals(JSON.parse(recordCall.split(':').slice(2).join(':')).p_retirement_ids, [1, 2, 3])
+  assertEquals(JSON.parse(recordCall.split(':').slice(2).join(':')).p_retirement_ids, [2, 1, 3])
 })
 
 Deno.test('sweep: an R2 failure leaves the record unrecorded for the next sweep', async () => {
@@ -807,6 +808,30 @@ Deno.test('sweep time budget: unstarted records are counted, not recorded, and n
   assertEquals(JSON.parse(recordCall.split(':').slice(2).join(':')).p_retirement_ids, [1])
 })
 
+Deno.test('sweep time budget: an interrupted purge is processed before repeat deletes, whatever its id', async () => {
+  const records = [
+    ...sweepRecords([1, 2, 3]).map(r => ({ ...r, reason: 'purge', image_exists: true, image_purged_at: '2026-12-02T10:08:14Z' })),
+    { retirement_id: 42, user_id: SWEEP_UID, image_id: 4897, reason: 'purge', status: 'ok', delete_keys: ['u/k42.webp'], image_exists: true, image_purged_at: null },
+  ]
+  const admin = fakeAdmin({
+    claim_retired_key_sweep: [{ data: records, error: null }],
+    finalize_observation_image_purge: [{ data: [{ quota_changed: true }], error: null }],
+    record_retired_key_sweep: [{ data: 1, error: null }],
+  })
+  const r2 = fakeR2()
+  // Reads: 0 (batch check), 10 (first record), 20 (second: past the deadline 15).
+  const result: any = await runRetiredKeySweep(
+    { adminClient: admin.client, env: ENABLED },
+    { limit: 4, batches: 1, deadline: 15, now: steppingClock(0, 10) },
+    async () => ({ ok: true, client: r2 as any }),
+  )
+  assertEquals(r2.deleted, [['u/k42.webp']])
+  assertEquals([result.counts.swept, result.counts.finalized, result.not_attempted], [1, 1, 3])
+  const recordCall = admin.calls.find(c => c.startsWith('rpc:record_retired_key_sweep'))!
+  assertEquals(JSON.parse(recordCall.split(':').slice(2).join(':')).p_retirement_ids, [42])
+  assertEquals(result.warnings.length, 1)
+})
+
 Deno.test('sweep time budget: a deadline already passed claims nothing', async () => {
   const admin = fakeAdmin({ claim_retired_key_sweep: [{ data: sweepRecords([1]), error: null }] })
   const result: any = await runRetiredKeySweep(
@@ -833,6 +858,7 @@ Deno.test('sweep without a deadline runs every batch as before', async () => {
   )
   assertEquals(result.stopped_early, false)
   assertEquals([result.counts.swept, result.not_attempted], [3, 0])
+  assertEquals(result.warnings, [])
 })
 
 Deno.test('tombstone selection: preview asks only for rows not yet purged', async () => {

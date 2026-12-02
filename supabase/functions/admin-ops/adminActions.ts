@@ -185,6 +185,8 @@ async function purgeExpiredTombstonedImages(context: AdminActionContext): Promis
         counts: summarizeTombstoneRows(previewRows),
         rows: previewRows,
         truncated: selection.truncated,
+        stopped_early: false,
+        not_attempted: 0,
         warnings,
       }),
     })
@@ -1432,7 +1434,11 @@ export async function callRpcWithRetry(
   return { data: last.data, error: last.error, attempts }
 }
 
-const SWEEP_BATCH_LIMIT_DEFAULT = 50
+// About 3 s per record, so a default batch fits the time budget with room to
+// spare. A batch larger than what is left in the queue hands out every record
+// in one claim; the database returns them in id order, so a batch cut by the
+// budget would otherwise skip the same highest ids on every run.
+const SWEEP_BATCH_LIMIT_DEFAULT = 20
 const SWEEP_BATCH_LIMIT_MAX = 500
 const SWEEP_MAX_BATCHES = 10
 
@@ -1490,8 +1496,16 @@ export async function runRetiredKeySweep(
     if (claimed.error) {
       throw actionError(500, 'sweep_claim_failed', `claim_retired_key_sweep failed: ${claimed.error.message || claimed.error.code}`)
     }
-    const records = Array.isArray(claimed.data) ? claimed.data : []
-    if (!records.length) break
+    const claimedRecords = Array.isArray(claimed.data) ? claimed.data : []
+    if (!claimedRecords.length) break
+    // Interrupted purges first: their image row still waits for finalize,
+    // while every other record is a repeat delete of keys already gone. A
+    // batch cut short by the time budget then never strands a claimed row
+    // behind records that have nothing left to do. Array sort is stable, so
+    // each group keeps the database's id order.
+    const records = [...claimedRecords].sort(
+      (a, b) => Number(isInterruptedPurgeRecord(b)) - Number(isInterruptedPurgeRecord(a)),
+    )
     const recordedIds: number[] = []
 
     for (const [recordIndex, record] of records.entries()) {
@@ -1537,7 +1551,7 @@ export async function runRetiredKeySweep(
         // purged. A row removed by account deletion or an observation hard
         // delete (ON DELETE CASCADE), or one already purged, needs no
         // finalize: its keys are deleted and the record counts as done.
-        if (record.reason === 'purge' && record.image_exists !== false && !record.image_purged_at) {
+        if (isInterruptedPurgeRecord(record)) {
           const finalized = await callRpcWithRetry(context.adminClient, 'finalize_observation_image_purge', {
             p_image_id: record.image_id,
             p_purged_at: new Date().toISOString(),
@@ -1566,7 +1580,19 @@ export async function runRetiredKeySweep(
     if (stoppedEarly || records.length < options.limit) break
   }
 
-  return { counts, rows, stopped_early: stoppedEarly, not_attempted: notAttempted }
+  const warnings: string[] = []
+  if (stoppedEarly) {
+    // not_attempted counts only records already claimed; a batch never
+    // claimed is not counted, so the warning is the signal to run again.
+    warnings.push(`time_budget_reached: ${notAttempted} claimed record(s) not attempted; run the sweep again`)
+  }
+  return { counts, rows, stopped_early: stoppedEarly, not_attempted: notAttempted, warnings }
+}
+
+// A purge claim whose image row still exists and is not yet purged: the purge
+// stopped between its claim and its finalize.
+function isInterruptedPurgeRecord(record: Record<string, unknown>) {
+  return record.reason === 'purge' && record.image_exists !== false && !record.image_purged_at
 }
 
 // ── Orphan prefix sweep ──────────────────────────────────────────────
