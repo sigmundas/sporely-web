@@ -4,6 +4,14 @@ import { createR2S3Client } from '../_shared/r2S3Client.ts'
 
 const DEFAULT_TOMBSTONE_RESTORE_WINDOW_DAYS = 30
 const PURGE_CANDIDATE_LIMIT = 500
+// Supabase stops an Edge Function at 150 s of wall-clock time (HTTP 546). One
+// tombstone or retirement record takes a few seconds (one R2 delete plus two
+// ledger RPCs per key), so a 199-row purge was killed after 40 rows and its
+// audit log never got a result. The purge and the retired-key sweep stop
+// starting new rows once this budget, measured from the start of the action,
+// is spent, and report what is left, so the operator runs them again. The
+// margin leaves room for the row in flight and the audit-log update.
+export const ADMIN_ACTION_TIME_BUDGET_MS = 90_000
 const R2_BUCKET_NAME = 'sporely-media'
 
 type AdminActionContext = {
@@ -136,6 +144,7 @@ async function previewPurgeTombstonedImages(context: AdminActionContext): Promis
 }
 
 async function purgeExpiredTombstonedImages(context: AdminActionContext): Promise<AdminActionResponse> {
+  const deadline = Date.now() + ADMIN_ACTION_TIME_BUDGET_MS
   // Step 0 (media-key retirement plan): backend-enforced purge disable. Checked
   // here before the R2 preflight, and again per row in purgeSingleTombstoneRow.
   if (!isTombstonePurgeEnabled(context.env)) {
@@ -208,10 +217,14 @@ async function purgeExpiredTombstonedImages(context: AdminActionContext): Promis
     requestPayload: context.requestBody,
     beforeSnapshot,
     run: async () => {
-      const rowResults: Array<Record<string, unknown>> = []
-      for (const row of eligibleRows) {
-        const result = await purgeSingleTombstoneRow(context, row, r2ClientResult.client)
-        rowResults.push(result)
+      const { rows: rowResults, notAttempted } = await runTombstonePurgeRows(
+        context,
+        eligibleRows,
+        r2ClientResult.client,
+        { deadline },
+      )
+      if (notAttempted > 0) {
+        warnings.push(`time_budget_reached: ${notAttempted} eligible row(s) not attempted; run the purge again`)
       }
 
       const resultCounts = summarizeTombstoneRows([
@@ -223,10 +236,33 @@ async function purgeExpiredTombstonedImages(context: AdminActionContext): Promis
         counts: resultCounts,
         rows: rowResults,
         truncated: selection.truncated,
+        stopped_early: notAttempted > 0,
+        not_attempted: notAttempted,
         warnings,
       }
     },
   })
+}
+
+// Purges eligible rows one at a time until the deadline. A row is never
+// started after the deadline; the rows not attempted are returned unchanged
+// (status 'eligible') so the result counts show what is left for the next run.
+export async function runTombstonePurgeRows(
+  context: Pick<AdminActionContext, 'adminClient' | 'env'>,
+  eligibleRows: Array<Record<string, unknown>>,
+  r2Client: Pick<R2MultiBucketClient, 'deleteObjects'>,
+  options: { deadline: number; now?: () => number },
+): Promise<{ rows: Array<Record<string, unknown>>; notAttempted: number }> {
+  const now = options.now ?? Date.now
+  const rows: Array<Record<string, unknown>> = []
+  let index = 0
+  for (; index < eligibleRows.length; index += 1) {
+    if (now() >= options.deadline) break
+    rows.push(await purgeSingleTombstoneRow(context, eligibleRows[index], r2Client))
+  }
+  const notAttempted = eligibleRows.length - index
+  rows.push(...eligibleRows.slice(index))
+  return { rows, notAttempted }
 }
 
 async function updateReportStatus(context: AdminActionContext, targetStatus: 'resolved' | 'dismissed'): Promise<AdminActionResponse> {
@@ -1402,6 +1438,7 @@ const SWEEP_MAX_BATCHES = 10
 // last_attempted_at), delete exactly their stored delete_keys, finalize
 // interrupted purges, then record the finished ones. Never computes keys.
 async function sweepRetiredMediaKeys(context: AdminActionContext): Promise<AdminActionResponse> {
+  const deadline = Date.now() + ADMIN_ACTION_TIME_BUDGET_MS
   if (!isTombstonePurgeEnabled(context.env)) {
     return actionFailureResponse(409, TOMBSTONE_PURGE_DISABLED, 'Tombstone purge (and the retired-key sweep) is disabled on the server')
   }
@@ -1421,22 +1458,30 @@ async function sweepRetiredMediaKeys(context: AdminActionContext): Promise<Admin
     reason: reason.value,
     requestPayload: context.requestBody,
     beforeSnapshot: { limit, batches },
-    run: async () => runRetiredKeySweep(context, { limit, batches }),
+    run: async () => runRetiredKeySweep(context, { limit, batches, deadline }),
   })
 }
 
 export async function runRetiredKeySweep(
   context: Pick<AdminActionContext, 'adminClient' | 'env'>,
-  options: { limit: number; batches: number },
+  options: { limit: number; batches: number; deadline?: number; now?: () => number },
   r2ClientFactory: (preflightKey: string) => Promise<{ ok: true; client: Pick<R2MultiBucketClient, 'deleteObjects'> } | { ok: false; failure: ActionFailure }> =
     key => prepareR2PurgeClient(context.env, key),
 ) {
   const rows: Array<Record<string, unknown>> = []
   const counts = { swept: 0, guard_failed: 0, errors: 0, finalized: 0 }
+  let notAttempted = 0
   let r2Client: Pick<R2MultiBucketClient, 'deleteObjects'> | null = null
+  const now = options.now ?? Date.now
+  const pastDeadline = () => options.deadline !== undefined && now() >= options.deadline
+  let stoppedEarly = false
 
   for (let batch = 0; batch < options.batches; batch += 1) {
     if (!isTombstonePurgeEnabled(context.env)) break
+    if (pastDeadline()) {
+      stoppedEarly = true
+      break
+    }
     const claimed = await callRpcWithRetry(context.adminClient, 'claim_retired_key_sweep', { p_limit: options.limit })
     if (claimed.error) {
       throw actionError(500, 'sweep_claim_failed', `claim_retired_key_sweep failed: ${claimed.error.message || claimed.error.code}`)
@@ -1445,7 +1490,14 @@ export async function runRetiredKeySweep(
     if (!records.length) break
     const recordedIds: number[] = []
 
-    for (const record of records) {
+    for (const [recordIndex, record] of records.entries()) {
+      // A record not started is left unrecorded: the claim already moved it to
+      // the back of the queue, and a later sweep hands it out again.
+      if (pastDeadline()) {
+        stoppedEarly = true
+        notAttempted += records.length - recordIndex
+        break
+      }
       const retirementId = Number(record.retirement_id)
       const { keys, rejected: rejectedKeys } = canonicalDeleteKeys(record.delete_keys)
       if (record.status !== 'ok' || rejectedKeys > 0) {
@@ -1507,10 +1559,10 @@ export async function runRetiredKeySweep(
         throw actionError(500, 'sweep_record_failed', `record_retired_key_sweep failed: ${recorded.error.message || recorded.error.code}`)
       }
     }
-    if (records.length < options.limit) break
+    if (stoppedEarly || records.length < options.limit) break
   }
 
-  return { counts, rows }
+  return { counts, rows, stopped_early: stoppedEarly, not_attempted: notAttempted }
 }
 
 // ── Orphan prefix sweep ──────────────────────────────────────────────

@@ -16,6 +16,7 @@ import {
   isTombstonePurgeEnabled,
   purgeSingleTombstoneRow,
   runRetiredKeySweep,
+  runTombstonePurgeRows,
   runOrphanPrefixSweep,
   isAdminAccessAllowed,
   createOrphanSweepR2Client,
@@ -713,6 +714,126 @@ Deno.test('sweep: always-failing records do not stop later batches (the database
   assertEquals(JSON.parse(recordCall.split(':').slice(2).join(':')).p_retirement_ids, [40])
 })
 
+
+// A clock that advances by `step` ms on every read, so "the deadline passes
+// after N rows" is deterministic.
+function steppingClock(start: number, step: number) {
+  let t = start
+  return () => {
+    const value = t
+    t += step
+    return value
+  }
+}
+
+function purgeRows(count: number) {
+  return Array.from({ length: count }, (_, i) => ({ ...PURGE_ROW, id: 100 + i }))
+}
+
+function claimingAdmin() {
+  return fakeAdmin({
+    claim_tombstoned_image_purge: [{ data: { status: 'claimed', retirement_id: 5, delete_keys: ['user/b.webp'] }, error: null }],
+    finalize_observation_image_purge: [{ data: [{ quota_changed: true }], error: null }],
+  })
+}
+
+Deno.test('purge time budget: stops starting rows at the deadline and returns the rest as eligible', async () => {
+  const admin = claimingAdmin()
+  const r2 = fakeR2()
+  // Reads at 0 and 10 are before the deadline (15); the read at 20 is past it.
+  const { rows, notAttempted } = await runTombstonePurgeRows(
+    { adminClient: admin.client, env: ENABLED },
+    purgeRows(5),
+    r2 as any,
+    { deadline: 15, now: steppingClock(0, 10) },
+  )
+  assertEquals(rows.map(row => [row.id, row.status]), [[100, 'purged'], [101, 'purged'], [102, 'eligible'], [103, 'eligible'], [104, 'eligible']])
+  assertEquals(notAttempted, 3)
+  assertEquals(r2.deleted.length, 2)
+  assertEquals(admin.calls.filter(c => c.startsWith('rpc:claim_tombstoned_image_purge')).length, 2)
+})
+
+Deno.test('purge time budget: a deadline already passed claims nothing and deletes nothing', async () => {
+  const admin = claimingAdmin()
+  const r2 = fakeR2()
+  const { rows, notAttempted } = await runTombstonePurgeRows(
+    { adminClient: admin.client, env: ENABLED },
+    purgeRows(3),
+    r2 as any,
+    { deadline: 0, now: () => 1 },
+  )
+  assertEquals(notAttempted, 3)
+  assertEquals(rows.map(row => row.status), ['eligible', 'eligible', 'eligible'])
+  assertEquals(admin.calls, [])
+  assertEquals(r2.deleted, [])
+})
+
+Deno.test('purge time budget: every row is attempted when the budget is not reached', async () => {
+  const admin = claimingAdmin()
+  const { rows, notAttempted } = await runTombstonePurgeRows(
+    { adminClient: admin.client, env: ENABLED },
+    purgeRows(3),
+    fakeR2() as any,
+    { deadline: 1_000, now: steppingClock(0, 1) },
+  )
+  assertEquals(notAttempted, 0)
+  assertEquals(rows.map(row => row.status), ['purged', 'purged', 'purged'])
+})
+
+function sweepRecords(ids: number[]) {
+  return ids.map(id => ({ retirement_id: id, user_id: SWEEP_UID, image_id: id, reason: 'release', status: 'ok', delete_keys: [`u/k${id}.webp`] }))
+}
+
+Deno.test('sweep time budget: unstarted records are counted, not recorded, and no further batch is claimed', async () => {
+  const admin = fakeAdmin({
+    claim_retired_key_sweep: [
+      { data: sweepRecords([1, 2, 3]), error: null },
+      { data: sweepRecords([4]), error: null },
+    ],
+    record_retired_key_sweep: [{ data: 1, error: null }],
+  })
+  const r2 = fakeR2()
+  // Reads: 0 (batch check), 10 (record 1), 20 (record 2: past the deadline 15).
+  const result: any = await runRetiredKeySweep(
+    { adminClient: admin.client, env: ENABLED },
+    { limit: 3, batches: 5, deadline: 15, now: steppingClock(0, 10) },
+    async () => ({ ok: true, client: r2 as any }),
+  )
+  assertEquals(result.stopped_early, true)
+  assertEquals([result.counts.swept, result.not_attempted], [1, 2])
+  assertEquals(r2.deleted, [['u/k1.webp']])
+  assertEquals(admin.calls.filter(c => c.startsWith('rpc:claim_retired_key_sweep')).length, 1)
+  const recordCall = admin.calls.find(c => c.startsWith('rpc:record_retired_key_sweep'))!
+  assertEquals(JSON.parse(recordCall.split(':').slice(2).join(':')).p_retirement_ids, [1])
+})
+
+Deno.test('sweep time budget: a deadline already passed claims nothing', async () => {
+  const admin = fakeAdmin({ claim_retired_key_sweep: [{ data: sweepRecords([1]), error: null }] })
+  const result: any = await runRetiredKeySweep(
+    { adminClient: admin.client, env: ENABLED },
+    { limit: 3, batches: 1, deadline: 0, now: () => 1 },
+    async () => ({ ok: true, client: fakeR2() as any }),
+  )
+  assertEquals(result.stopped_early, true)
+  assertEquals(admin.calls, [])
+})
+
+Deno.test('sweep without a deadline runs every batch as before', async () => {
+  const admin = fakeAdmin({
+    claim_retired_key_sweep: [
+      { data: sweepRecords([1, 2]), error: null },
+      { data: sweepRecords([3]), error: null },
+    ],
+    record_retired_key_sweep: [{ data: 1, error: null }],
+  })
+  const result: any = await runRetiredKeySweep(
+    { adminClient: admin.client, env: ENABLED },
+    { limit: 2, batches: 3 },
+    async () => ({ ok: true, client: fakeR2() as any }),
+  )
+  assertEquals(result.stopped_early, false)
+  assertEquals([result.counts.swept, result.not_attempted], [3, 0])
+})
 
 Deno.test('R2_PRIVATE_BUCKET_NAME=none means no private bucket (shared with delete-account)', () => {
   const env = { R2_ACCESS_KEY_ID: 'k', R2_SECRET_ACCESS_KEY: 's', R2_S3_ENDPOINT: 'https://r2.example.invalid', R2_BUCKET_NAME: 'legacy' }
