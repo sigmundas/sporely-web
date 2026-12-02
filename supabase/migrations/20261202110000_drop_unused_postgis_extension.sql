@@ -21,7 +21,16 @@
 -- Safety:
 --   * No CASCADE. If anything outside the extension depends on it, the DROP
 --     fails and the migration changes nothing.
---   * IF EXISTS: a no-op on databases that never had PostGIS.
+--   * IF EXISTS: a no-op on databases that never had PostGIS, and on a second
+--     run after a push that dropped the extension but failed to record the
+--     migration version.
+--   * lock_timeout: the DROP needs an exclusive lock on each PostGIS
+--     relation. If another session holds one (a running dump, for example),
+--     the migration fails after 5 seconds with nothing changed, instead of
+--     waiting. Push it again later.
+--   * public.spatial_ref_sys held exactly the stock PostGIS 3.3.7 rows on
+--     2026-12-02 (same row count and content hash as a fresh install), so no
+--     custom SRID is lost.
 --   * The name 'spatial_ref_sys' in private.admin_database_health_classify
 --     and in sporely-admin is a classification list; a missing table is fine.
 --
@@ -29,6 +38,8 @@
 --   CREATE EXTENSION postgis WITH SCHEMA extensions;
 
 BEGIN;
+
+SET LOCAL lock_timeout = '5s';
 
 DROP EXTENSION IF EXISTS postgis;
 
