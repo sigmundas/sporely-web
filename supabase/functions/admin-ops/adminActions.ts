@@ -853,6 +853,10 @@ async function loadTombstoneSelection(
       'id, observation_id, user_id, storage_path, original_storage_path, original_filename, deleted_at, purged_at, purge_attempted_at, purge_error, purge_accounting_bytes, created_at, source_width, source_height, stored_width, stored_height, stored_bytes, image_type, micro_category, upload_mode, sort_order, observation:observations!observation_images_observation_id_fkey(id, date, genus, species, common_name, species_guess, author, ai_selected_scientific_name, ai_selected_taxon_id, ai_selected_probability, created_at), owner:profiles!observation_images_user_id_fkey(id, username, display_name)',
     )
     .not('deleted_at', 'is', null)
+    // Purged rows have nothing left to do. Left in, they fill the oldest-first
+    // window, so once enough rows are purged the limit never reaches the
+    // eligible ones, and every run re-lists the same finished rows.
+    .is('purged_at', null)
     .order('deleted_at', { ascending: true })
     .limit(limit)
 

@@ -835,6 +835,31 @@ Deno.test('sweep without a deadline runs every batch as before', async () => {
   assertEquals([result.counts.swept, result.not_attempted], [3, 0])
 })
 
+Deno.test('tombstone selection: preview asks only for rows not yet purged', async () => {
+  const chain: string[] = []
+  const query: any = new Proxy({}, {
+    get(_target, prop) {
+      if (prop === 'then') {
+        return (resolve: (value: unknown) => void) => resolve({ data: [], error: null })
+      }
+      return (...args: unknown[]) => {
+        chain.push(`${String(prop)}(${args.map(a => JSON.stringify(a)).join(',')})`)
+        return query
+      }
+    },
+  })
+  const response = await handleAdminAction({
+    adminClient: { from: (table: string) => { chain.push(`from(${table})`); return query } },
+    adminUser: { id: 'admin', email: null },
+    authHeader: '',
+    requestBody: { action: 'preview_purge_tombstoned_images' },
+    env: ENABLED,
+  })
+  assertEquals(response.status, 200)
+  assertEquals(chain.includes('is("purged_at",null)'), true)
+  assertEquals(chain.includes('not("deleted_at","is",null)'), true)
+})
+
 Deno.test('R2_PRIVATE_BUCKET_NAME=none means no private bucket (shared with delete-account)', () => {
   const env = { R2_ACCESS_KEY_ID: 'k', R2_SECRET_ACCESS_KEY: 's', R2_S3_ENDPOINT: 'https://r2.example.invalid', R2_BUCKET_NAME: 'legacy' }
   const buckets = (e: Record<string, string>) => createR2Client(e).clients.map(c => `${c.role}:${c.bucketName}`)
