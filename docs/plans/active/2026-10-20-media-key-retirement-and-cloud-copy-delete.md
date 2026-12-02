@@ -1134,3 +1134,32 @@ Deploy step (needs the owner's explicit approval; not done):
    write, separate approval).
 Rollback: from this deploy on, only to a build with the three `/healthz` fields above (the
 release RPC is already live, so a retired key may exist before Stage 1 ships).
+
+## Deployed (2026-12-02): Stage 0b Worker
+
+Owner approval relayed by the coordinating session ("Yes, deploy 0b"). The owner ran the deploy
+themselves (this session's `wrangler deploy` was refused by its permission check): `npx wrangler
+deploy` in `cloudflare/r2-upload-worker` from commit `a21f3d4` (branch
+`claude/worker-media-key-retired-check-4d3dc4`, not merged to main), wrangler 4.170.0.
+- New version `69bff693-9116-4210-97d8-28d230aa332a`, 100% of traffic (`wrangler deployments
+  status`, created 2026-12-02T10:44:13Z), custom domain upload.sporely.no.
+- Rollback target: the previous version `fc0bcc1a-53a6-4992-87c4-f64a705a0799` (deployed
+  2026-11-26 from `01a28bc`). Allowed only until an identity-3 desktop ships or a key is retired
+  (README step 9); after that, roll back only to a build with the three `/healthz` fields.
+- Prechecks: no main-only deploy rule; clean tree at `a21f3d4`; the Worker diff against
+  `01a28bc` is Stage 0b only; `SUPABASE_SERVICE_ROLE_KEY` set; `--dry-run` bundled with the
+  production bindings (legacy mode, `sporely-media`).
+
+Read-only verification (2026-12-02T10:44Z, after edge propagation):
+- `/healthz`, 6 consecutive reads: `workerVersion` `sporely-r2-upload-worker@media-key-retirement-1`,
+  `syncIdentity3Accepted: true`, `mediaKeyRetirementCheck: true`, `obsoleteDesktopBrake: true`,
+  `ok: true`, `mediaStorageMode: legacy`. The coordinating session's first two reads right after
+  the deploy still showed the old marker (propagation).
+- README step 8 probe (python-requests User-Agent, no token, no identity): HTTP 426,
+  `X-Sporely-Error-Code: sporely_upgrade_required`, upgrade message in the body.
+- Same probe with `x-sporely-sync-identity: 3`: HTTP 401 `missing_token`, so identity 3 passes the
+  brake in production (refused at authentication; nothing written).
+- Not run here: README step 9's authenticated probe (unknown upload type → 400
+  `invalid_upload_type`), which proves both gate RPCs answer in production. It needs the owner's
+  access token. Retired-key refusal (409) is first observable at the Stage 1 canary; the
+  registry is still empty.
