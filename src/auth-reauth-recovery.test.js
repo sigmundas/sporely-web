@@ -155,13 +155,21 @@ test('internal-session-loss downgrade requires ALL identity markers to agree (fa
   assert.match(body, /state\.user\?\.id === snapshot\.userId/)
 })
 
+// The OAuth consent screen is the one allowed exception: it is its own page
+// entry (oauth/consent.html) that never loads main.js or its SIGNED_OUT
+// handler, and it signs out only after the server has already rejected the
+// stored session (session loss, not a user sign-out). It must stay local
+// scope so it never revokes the user's other sessions.
 test('every signOut in src/ routes through the explicit seam (a raw call would be misclassified as session loss)', async () => {
   const { execSync } = await import('node:child_process')
   const out = execSync(
     "grep -rln 'supabase\\.auth\\.signOut(' --include='*.js' . | grep -v '.test.' || true",
     { cwd: __dirname, encoding: 'utf8' },
-  ).trim().split('\n').filter(Boolean)
-  assert.deepEqual(out, ['./auth-signout.js'], `raw supabase.auth.signOut( found outside auth-signout.js: ${out.join(', ')}`)
+  ).trim().split('\n').filter(Boolean).sort()
+  assert.deepEqual(out, ['./auth-signout.js', './screens/oauth-consent.js'], `raw supabase.auth.signOut( found outside auth-signout.js: ${out.join(', ')}`)
+  const consentSource = readFileSync(path.join(__dirname, 'screens/oauth-consent.js'), 'utf8')
+  const consentCalls = consentSource.match(/supabase\.auth\.signOut\([^)]*\)/g) || []
+  assert.deepEqual(consentCalls, ["supabase.auth.signOut({ scope: 'local' })"], 'consent-screen dead-session cleanup must be local scope only')
 })
 
 test('performExplicitSignOut flags the request; the flag is one-shot and persists across a thrown signOut', async () => {
