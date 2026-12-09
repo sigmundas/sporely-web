@@ -17,12 +17,17 @@
 -- 50 stopped at retirements 35 and 37; 38-46 were never reached.
 --
 -- Fix, and the only changes:
--- 1. Selection order: records with last_swept_at IS NULL first, then the
---    already-swept ones (repeat sweeps stay: the plan makes the sweep
+-- 1. Selection order, as the plan specifies (last_swept_at NULLS FIRST):
+--    records with last_swept_at IS NULL first, then the already-swept ones
+--    oldest sweep first (repeat sweeps stay: the plan makes the sweep
 --    repeatable, a full sweep re-deletes every record's keys after any period
---    in which the Worker's retired-key rejection might have been off). Inside
---    each group the old order: last_attempted_at NULLS FIRST, then id, so a
---    record that keeps failing still rotates to the back of its group.
+--    in which the Worker's retired-key rejection might have been off). Ties
+--    keep the old order, last_attempted_at NULLS FIRST, then id, so an
+--    unswept record that keeps failing still rotates to the back of its
+--    group. Recording a record moves it to the back of the swept group, so a
+--    repeat sweep cut short by the time budget also makes progress: ordering
+--    swept records by last_attempted_at alone would hand the same ones out
+--    first on every run, since every claim restamps all it hands out.
 -- 2. Output order: the rows come back in that queue order (was id order), so
 --    a caller cut short by a time budget has done the unswept records first.
 --
@@ -39,9 +44,10 @@
 -- the ORDER BY, but the registry is small (about 46 rows on 2026-12-09) and a
 -- sort of it is negligible.
 --
--- Rollback: re-run the 20261126120000 definition of this function. It has no
--- data effect either way; only the order in which records are handed out
--- changes.
+-- Rollback: a new compensating migration with CREATE OR REPLACE FUNCTION and
+-- the 20261126120000 body of this function, deployed through the guarded
+-- path. It has no data effect either way; only the order in which records
+-- are handed out changes.
 
 BEGIN;
 
@@ -71,16 +77,18 @@ DECLARE
 BEGIN
   PERFORM private.media_key_require_read_committed();
 
-  -- Unswept records first (false sorts before true), then the already-swept
-  -- ones for a repeat sweep. Inside each group, never-attempted first, then
-  -- least recently attempted. v_ids keeps this order.
+  -- Unswept records first, then the already-swept ones for a repeat sweep,
+  -- oldest sweep first. Ties: never-attempted first, then least recently
+  -- attempted, then id. v_ids keeps this order.
   v_ids := ARRAY(
     SELECT r.id FROM private.media_key_retirements r
-     ORDER BY (r.last_swept_at IS NOT NULL), r.last_attempted_at NULLS FIRST, r.id
+     ORDER BY r.last_swept_at NULLS FIRST, r.last_attempted_at NULLS FIRST, r.id
      LIMIT v_limit
   );
-  -- Every handed-out record moves to the back of its group, whether or not
-  -- the caller finishes it, so failing records cannot starve newer ones.
+  -- Every handed-out record moves behind the records with the same
+  -- last_swept_at (for unswept ones: to the back of the unswept group),
+  -- whether or not the caller finishes it, so failing records cannot starve
+  -- newer ones.
   UPDATE private.media_key_retirements r SET last_attempted_at = pg_catalog.clock_timestamp() WHERE r.id = ANY (v_ids);
   -- One sorted acquisition over every batch root (§L.5), never per record.
   PERFORM private.lock_media_key_roots(ARRAY(
@@ -133,6 +141,6 @@ END
 $$;
 
 COMMENT ON FUNCTION private.claim_retired_key_sweep_core(integer) IS
-  'Retired-key sweep claim (20261126120000; order fixed in 20261209120000). Hands out up to p_limit records, unswept (last_swept_at IS NULL) first, then already-swept ones for a repeat sweep; inside each group by last_attempted_at NULLS FIRST, id. Stamps last_attempted_at on each, locks their roots, re-checks references, and returns them in that queue order.';
+  'Retired-key sweep claim (20261126120000; order fixed in 20261209120000). Hands out up to p_limit records ordered by last_swept_at NULLS FIRST (unswept first, then oldest sweep first), then last_attempted_at NULLS FIRST, id. Stamps last_attempted_at on each, locks their roots, re-checks references, and returns them in that queue order.';
 
 COMMIT;

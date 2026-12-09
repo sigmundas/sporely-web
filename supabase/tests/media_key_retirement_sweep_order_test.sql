@@ -13,7 +13,8 @@
 --   * unswept records that are handed out but never recorded still rotate
 --     inside their group and never yield to swept ones;
 --   * swept records are still handed out once the unswept ones are taken
---     (repeat sweeps stay);
+--     (repeat sweeps stay), oldest sweep first, so a full repeat sweep cut
+--     short by the time budget on every run still reaches every record;
 --   * the function keeps SECURITY DEFINER, search_path = '', lock_timeout
 --     and no grants on the core.
 --
@@ -203,6 +204,34 @@ BEGIN
   PERFORM pg_temp.eq(
     (SELECT count(*) FROM unnest(pg_temp.claim(500)) x WHERE x IN (SELECT fx.v FROM fx)),
     8::bigint, 'repeat sweep hands out every swept record');
+END $$;
+
+-- ---------------------------------------------------------------
+-- 6. A full repeat sweep (every record already swept, e.g. after a Worker
+--    rollback) cut short after 3 records per run still reaches every record:
+--    recording moves a record behind the ones not yet re-swept. Ordering the
+--    swept group by last_attempted_at alone handed the same records out
+--    first on every run, since each claim restamps all it hands out.
+-- ---------------------------------------------------------------
+UPDATE private.media_key_retirements
+   SET last_swept_at = now() - interval '1 day', last_attempted_at = now() - interval '1 day'
+ WHERE user_id = pg_temp.uid();
+DO $$
+DECLARE
+  v bigint[];
+  v_run int;
+  v_seen bigint[] := '{}';
+BEGIN
+  FOR v_run IN 1..3 LOOP
+    v := pg_temp.claim(500);
+    v := ARRAY(SELECT x FROM unnest(v) WITH ORDINALITY AS t(x, o) WHERE x IN (SELECT fx.v FROM fx) ORDER BY o);
+    PERFORM pg_temp.eq(v[1:3] && v_seen, cardinality(v_seen) > 5, format('run %s starts with records not re-swept yet (got %s)', v_run, pg_temp.labels(v[1:3])));
+    PERFORM public.record_retired_key_sweep(v[1:3]);
+    v_seen := v_seen || v[1:3];
+  END LOOP;
+  PERFORM pg_temp.eq((SELECT count(*) FROM private.media_key_retirements
+                       WHERE user_id = pg_temp.uid() AND last_swept_at < now() - interval '1 hour'), 0::bigint,
+                     'three truncated repeat runs re-sweep all eight records');
 END $$;
 
 ROLLBACK;
