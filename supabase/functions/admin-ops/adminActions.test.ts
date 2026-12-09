@@ -646,7 +646,7 @@ Deno.test('sweep: deletes stored keys, finalizes purges, reports guard failures,
   })
   const r2 = fakeR2()
   const result: any = await runRetiredKeySweep({ adminClient: admin.client, env: ENABLED }, { limit: 50, batches: 1 }, async () => ({ ok: true, client: r2 as any }))
-  // The interrupted purge (id 2) runs first; the rest keep id order.
+  // The interrupted purge (id 2) runs first; the rest keep the order the claim returned.
   assertEquals(r2.deleted, [['u/p.webp'], ['u/a.webp', 'u/thumb_a.webp']])
   assertEquals(result.counts, { swept: 2, guard_failed: 1, errors: 0, finalized: 1 })
   const recordCall = admin.calls.find(c => c.startsWith('rpc:record_retired_key_sweep'))!

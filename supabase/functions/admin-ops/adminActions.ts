@@ -1436,17 +1436,23 @@ export async function callRpcWithRetry(
 
 // About 3 s per record, so a default batch fits the time budget with room to
 // spare. A batch larger than what is left in the queue hands out every record
-// in one claim; the database returns them in id order, so a batch cut by the
-// budget would otherwise skip the same highest ids on every run.
+// in one claim. The database returns them in queue order, unswept records
+// first (20261209120000), so a batch cut by the budget has done the unswept
+// ones first; before that fix it returned id order and a cut batch skipped
+// the same highest ids on every run.
 const SWEEP_BATCH_LIMIT_DEFAULT = 20
 const SWEEP_BATCH_LIMIT_MAX = 500
 const SWEEP_MAX_BATCHES = 10
 
 // Repeatable sweep of retired media keys (Stage 0a item 6/8): claim a batch
-// of retirement records (the database re-checks references under the key
-// locks and moves every handed-out record to the back of the queue through
-// last_attempted_at), delete exactly their stored delete_keys, finalize
-// interrupted purges, then record the finished ones. Never computes keys.
+// of retirement records (the database hands out unswept records first,
+// re-checks references under the key locks and moves every handed-out record
+// to the back of its group through last_attempted_at), delete exactly their
+// stored delete_keys, finalize interrupted purges, then record the finished
+// ones. Already-swept records are handed out again, oldest sweep first, once
+// no unswept one is left: the sweep is repeatable by design (a full sweep after any period in
+// which the Worker's retired-key rejection might have been off). Never
+// computes keys.
 async function sweepRetiredMediaKeys(context: AdminActionContext): Promise<AdminActionResponse> {
   const deadline = Date.now() + ADMIN_ACTION_TIME_BUDGET_MS
   if (!isTombstonePurgeEnabled(context.env)) {
@@ -1498,11 +1504,10 @@ export async function runRetiredKeySweep(
     }
     const claimedRecords = Array.isArray(claimed.data) ? claimed.data : []
     if (!claimedRecords.length) break
-    // Interrupted purges first: their image row still waits for finalize,
-    // while every other record is a repeat delete of keys already gone. A
-    // batch cut short by the time budget then never strands a claimed row
-    // behind records that have nothing left to do. Array sort is stable, so
-    // each group keeps the database's id order.
+    // Interrupted purges first: their image row still waits for finalize.
+    // A batch cut short by the time budget then never strands a claimed row
+    // behind other records. Array sort is stable, so each group keeps the
+    // database's queue order (unswept records first).
     const records = [...claimedRecords].sort(
       (a, b) => Number(isInterruptedPurgeRecord(b)) - Number(isInterruptedPurgeRecord(a)),
     )
@@ -1510,7 +1515,7 @@ export async function runRetiredKeySweep(
 
     for (const [recordIndex, record] of records.entries()) {
       // A record not started is left unrecorded: the claim already moved it to
-      // the back of the queue, and a later sweep hands it out again.
+      // the back of its group, and a later sweep hands it out again.
       if (pastDeadline()) {
         stoppedEarly = true
         notAttempted += records.length - recordIndex
