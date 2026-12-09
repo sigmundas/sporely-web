@@ -1449,8 +1449,8 @@ const SWEEP_MAX_BATCHES = 10
 // re-checks references under the key locks and moves every handed-out record
 // to the back of its group through last_attempted_at), delete exactly their
 // stored delete_keys, finalize interrupted purges, then record the finished
-// ones. Already-swept records are handed out again once no unswept one is
-// left: the sweep is repeatable by design (a full sweep after any period in
+// ones. Already-swept records are handed out again, oldest sweep first, once
+// no unswept one is left: the sweep is repeatable by design (a full sweep after any period in
 // which the Worker's retired-key rejection might have been off). Never
 // computes keys.
 async function sweepRetiredMediaKeys(context: AdminActionContext): Promise<AdminActionResponse> {
