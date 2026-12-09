@@ -860,6 +860,12 @@ BEGIN
     END IF;
   END LOOP;
   -- Starvation: without recording anything, successive batches advance.
+  -- Unswept records lead the queue (20261209120000), so rotation happens
+  -- inside each group; make every record unswept to test it on one group
+  -- of at least four. The order across groups is covered by
+  -- media_key_retirement_sweep_order_test.sql.
+  UPDATE private.media_key_retirements SET last_swept_at = NULL;
+  PERFORM pg_temp.eq((SELECT count(*) >= 4 FROM private.media_key_retirements), true, 'at least two batches of records');
   v_first := ARRAY(SELECT retirement_id FROM public.claim_retired_key_sweep(2));
   v_second := ARRAY(SELECT retirement_id FROM public.claim_retired_key_sweep(2));
   PERFORM pg_temp.eq(v_first && v_second, false, 'unrecorded records rotate to the back');
