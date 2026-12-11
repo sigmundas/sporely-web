@@ -7,7 +7,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { deriveThumbKey } from '../../../cloudflare/r2-upload-worker/src/index.js'
+import { deriveThumbKey, mediaKeyIsValid } from '../../../cloudflare/r2-upload-worker/src/index.js'
 
 const fixture = JSON.parse(
   readFileSync(new URL('../fixtures/media_key_family_fixture.json', import.meta.url), 'utf8'),
@@ -35,4 +35,16 @@ test('§K fixture: covers the plan-required forms', () => {
     'u/o/thumb_small_f.webp', 'u/o/thumb_medium_f.webp', 'u/o/small_photo.webp', 'u/originals/12/IMG_1.jpg']) {
     assert.ok(keys.has(k), `fixture lacks ${k}`)
   }
+})
+
+test('§K fixture: Worker mediaKeyIsValid agrees with private.media_key_is_valid', () => {
+  let checked = 0
+  let invalid = 0
+  for (const c of fixture.cases) {
+    if (typeof c.valid !== 'boolean') continue
+    assert.equal(mediaKeyIsValid(c.key), c.valid, `mediaKeyIsValid(${JSON.stringify(c.key)})`)
+    checked += 1
+    if (!c.valid) invalid += 1
+  }
+  assert.ok(checked >= 40 && invalid >= 15, `${checked} cases, ${invalid} invalid`)
 })
