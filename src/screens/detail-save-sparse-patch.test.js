@@ -8,7 +8,7 @@ import { AUTH_STATE, setAuthState } from '../auth-state.js'
 setAuthState({ state: AUTH_STATE.AUTHENTICATED_COMPLETE, userId: 'owner-1' })
 
 import { supabase } from '../supabase.js'
-import { setLocale } from '../i18n.js'
+import { setLocale, t } from '../i18n.js'
 import { state } from '../state.js'
 import { formatDisplayName } from '../artsorakel.js'
 import { normalizeVisibility } from '../visibility.js'
@@ -18,6 +18,7 @@ import {
   __saveDetailForTests,
   __setDetailPublishTestState,
   detailSaveBaseline,
+  loadDetailObservation,
 } from './find_detail.js'
 
 setLocale('en')
@@ -43,6 +44,9 @@ function el({ name = '', value = '', checked = false } = {}) {
   }
 }
 
+// The form of the last `installDetailForm`, for assertions after a save.
+let lastForm = null
+
 // The form as `_populateDetail` would fill it from `obs`.
 function installDetailForm(obs, edits = {}) {
   const visibility = edits.visibility ?? normalizeVisibility(obs.visibility, 'public')
@@ -58,6 +62,7 @@ function installDetailForm(obs, edits = {}) {
     'detail-taxon-input': el({ value: edits.taxon ?? formatDisplayName(obs.genus || '', obs.species || '', obs.common_name).trim() }),
     toast: el(),
   }
+  lastForm = byId
   // Anything else the save path touches afterwards (privacy note, navigation)
   // gets an inert element.
   const others = {}
@@ -205,7 +210,10 @@ test('save: a column the page did not load is still written (legacy read)', asyn
   delete obs.is_draft
   delete obs.location_precision
   const db = await save(obs, { notes: 'n2' })
-  assert.deepEqual(db.observationWrites()[0].patch, { notes: 'n2', is_draft: true, location_precision: 'exact' })
+  // The unloaded privacy columns carry the rest of the privacy group.
+  assert.deepEqual(db.observationWrites()[0].patch, {
+    notes: 'n2', visibility: 'private', is_draft: true, location_precision: 'exact',
+  })
   __setDetailPublishTestState()
 })
 
@@ -238,25 +246,56 @@ test('save: column-missing retries still work with the smaller patch', async () 
   const db = await save(obs, { notes: 'n4' }, { updateErrors: [missing, null] })
   // The retry drops the column the error names and sends the rest again.
   assert.deepEqual(db.observationWrites().map(w => w.patch), [
-    { notes: 'n4', is_draft: true, location_precision: 'exact' },
-    { notes: 'n4', location_precision: 'exact' },
+    { notes: 'n4', visibility: 'private', is_draft: true, location_precision: 'exact' },
+    { notes: 'n4', visibility: 'private', location_precision: 'exact' },
   ])
+  assert.equal(lastForm.toast.textContent, t('detail.saved'))
   __setDetailPublishTestState()
 })
 
-test('save: a retry that empties the patch sends nothing more', async () => {
+test('save: two missing columns of one group are both dropped and the save succeeds', async () => {
   const obs = loadedObservation()
   delete obs.is_draft
   delete obs.location_precision
   const missingDraft = { code: '42703', message: 'column observations.is_draft does not exist' }
   const missingPrecision = { code: '42703', message: 'column observations.location_precision does not exist' }
-  // Only the legacy-unloaded columns are proposed; once both are dropped the
-  // patch is empty and no further request is made.
-  const db = await save(obs, {}, { updateErrors: [missingDraft, missingPrecision] })
+  const db = await save(obs, { notes: 'n5' }, { updateErrors: [missingDraft, missingPrecision, null] })
   assert.deepEqual(db.observationWrites().map(w => w.patch), [
-    { is_draft: true, location_precision: 'exact' },
-    { location_precision: 'exact' },
+    { notes: 'n5', visibility: 'private', is_draft: true, location_precision: 'exact' },
+    { notes: 'n5', visibility: 'private', location_precision: 'exact' },
+    { notes: 'n5', visibility: 'private' },
   ])
+  assert.equal(lastForm.toast.textContent, t('detail.saved'))
+  __setDetailPublishTestState()
+})
+
+test('save: a privacy change sends the whole privacy triple', async () => {
+  // Unchecking Draft alone must not publish under a visibility the publish
+  // notice did not evaluate: visibility and precision go with it.
+  const db = await save(loadedObservation(), { is_draft: false })
+  assert.deepEqual(db.observationWrites().map(w => w.patch), [
+    { visibility: 'private', is_draft: false, location_precision: 'exact' },
+  ])
+  __setDetailPublishTestState()
+})
+
+test('save: a typed name clears an orphaned AI timestamp', async () => {
+  const obs = loadedObservation({
+    ai_selected_service: null, ai_selected_taxon_id: null,
+    ai_selected_scientific_name: null, ai_selected_probability: null,
+  })
+  const db = await save(obs, { taxon: 'Mystery fungus' })
+  const [write] = db.observationWrites()
+  assert.equal(write.patch.ai_selected_at, null)
+  assert.equal('ai_selected_at' in write.patch, true)
+  __setDetailPublishTestState()
+})
+
+test('save: a stored CRLF note is not echoed', async () => {
+  const db = await save(loadedObservation({ notes: 'line one\r\nline two' }), {
+    notes: 'line one\nline two', habitat: 'pine',
+  })
+  assert.deepEqual(db.observationWrites().map(w => w.patch), [{ habitat: 'pine' }])
   __setDetailPublishTestState()
 })
 
@@ -337,6 +376,24 @@ test('AI selection: a changed Red List assessment is sent, an unchanged one is n
   assert.equal('ai_selected_taxon_id' in write.patch, false, 'unchanged AI group stays out')
 })
 
+test('AI selection: a patch emptied by retries sends nothing more', async () => {
+  const obs = loadedObservation({ red_list_category: 'VU', red_list_categories_json: { NO: 'VU' } })
+  const { db, result } = await persistAi(obs, {
+    ...SAME_CANDIDATE,
+    selectedPrediction: { ...SAME_CANDIDATE.selectedPrediction, redlistCategory: 'EN', redListCategories: { NO: 'EN' } },
+  }, {
+    updateErrors: [
+      { code: '42703', message: 'column observations.red_list_category does not exist' },
+      { code: '42703', message: 'column observations.red_list_categories_json does not exist' },
+    ],
+  })
+  assert.equal(result, null)
+  assert.deepEqual(db.observationWrites().map(w => Object.keys(w.patch).sort()), [
+    ['red_list_categories_json', 'red_list_category'],
+    ['red_list_categories_json'],
+  ])
+})
+
 test('AI selection: column-missing retries still work with the smaller patch', async () => {
   const obs = loadedObservation({ red_list_category: 'VU', red_list_categories_json: { NO: 'VU' } })
   const missing = { code: '42703', message: 'column observations.red_list_category does not exist' }
@@ -354,4 +411,32 @@ test('AI selection: column-missing retries still work with the smaller patch', a
   // patch is sent again.
   assert.equal('red_list_category' in writes[1], false)
   assert.equal(writes[1].ai_selected_taxon_id, 'NBIC:2')
+})
+
+// ── owner read ────────────────────────────────────────────────────────────
+
+test('owner read loads the Red List pair, and drops only it when absent', async () => {
+  const calls = []
+  const responses = [
+    { data: null, error: { code: '42703', message: 'column observations.red_list_category does not exist' } },
+    { data: { id: 5, user_id: OWNER }, error: null },
+  ]
+  const client = {
+    from: table => ({
+      select: columns => {
+        calls.push({ table, columns })
+        return { eq: () => ({ maybeSingle: async () => responses.shift() }) }
+      },
+    }),
+  }
+  const result = await loadDetailObservation(5, { client })
+  assert.equal(result.outcome, 'observation')
+  const fields = call => call.columns.split(',').map(field => field.trim())
+  assert.ok(fields(calls[0]).includes('red_list_category'))
+  assert.ok(fields(calls[0]).includes('red_list_categories_json'))
+  assert.equal(fields(calls[1]).includes('red_list_category'), false)
+  assert.equal(fields(calls[1]).includes('red_list_categories_json'), false)
+  for (const field of ['ai_selected_service', 'is_draft', 'location_precision', 'taxon_identity_state']) {
+    assert.ok(fields(calls[1]).includes(field), `retry keeps ${field}`)
+  }
 })

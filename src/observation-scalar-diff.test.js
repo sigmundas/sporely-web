@@ -57,6 +57,29 @@ test('a fresh ai_selected_at alone is not a change', () => {
   assert.deepEqual(diffObservationScalars(LOADED, proposed), {})
 })
 
+test('clearing the stamp is a change', () => {
+  const orphaned = { ai_selected_service: null, ai_selected_taxon_id: null, ai_selected_at: '2026-12-01T10:00:00Z' }
+  assert.deepEqual(
+    diffObservationScalars(orphaned, { ai_selected_service: null, ai_selected_taxon_id: null, ai_selected_at: null }),
+    { ai_selected_service: null, ai_selected_taxon_id: null, ai_selected_at: null },
+  )
+})
+
+test('one privacy change sends visibility, draft and precision together', () => {
+  const base = { visibility: 'private', is_draft: true, location_precision: 'exact' }
+  assert.deepEqual(
+    diffObservationScalars(base, { visibility: 'private', is_draft: false, location_precision: 'exact' }),
+    { visibility: 'private', is_draft: false, location_precision: 'exact' },
+  )
+  assert.deepEqual(diffObservationScalars(base, { ...base }), {})
+})
+
+test('CRLF and LF line endings are the same text', () => {
+  assert.equal(observationScalarValuesEqual('a\r\nb', 'a\nb'), true)
+  assert.equal(observationScalarValuesEqual('a\rb', 'a\nb'), true)
+  assert.equal(observationScalarValuesEqual('a\nb', 'a b'), false)
+})
+
 test('a changed AI selection sends the whole group, stamp included', () => {
   const proposed = {
     ...Object.fromEntries(OBSERVATION_AI_SELECTION_GROUP.map(k => [k, LOADED[k]])),

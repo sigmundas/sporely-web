@@ -538,7 +538,7 @@ export function getDetailDraftExplanationLines(obs = currentObs, now = Date.now(
   return lines
 }
 
-const DETAIL_SELECT = 'id, user_id, date, created_at, captured_at, genus, species, common_name, ai_selected_service, ai_selected_taxon_id, ai_selected_scientific_name, ai_selected_probability, ai_selected_at, location, habitat, notes, uncertain, gps_latitude, gps_longitude, gps_altitude, gps_accuracy, visibility, is_draft, location_precision, selected_sporely_taxon_id, taxon_identity_state, taxon_identity_source_system, taxon_identity_namespace, taxon_identity_external_id, taxon_identity_raw_external_id'
+const DETAIL_SELECT = 'id, user_id, date, created_at, captured_at, genus, species, common_name, ai_selected_service, ai_selected_taxon_id, ai_selected_scientific_name, ai_selected_probability, ai_selected_at, red_list_category, red_list_categories_json, location, habitat, notes, uncertain, gps_latitude, gps_longitude, gps_altitude, gps_accuracy, visibility, is_draft, location_precision, selected_sporely_taxon_id, taxon_identity_state, taxon_identity_source_system, taxon_identity_namespace, taxon_identity_external_id, taxon_identity_raw_external_id'
 const DETAIL_SELECT_LEGACY = 'id, user_id, date, created_at, captured_at, genus, species, common_name, location, habitat, notes, uncertain, gps_latitude, gps_longitude, gps_altitude, gps_accuracy, visibility'
 const DETAIL_VIEW_SELECT = 'id, user_id, date, created_at, captured_at, genus, species, common_name, ai_selected_service, ai_selected_taxon_id, ai_selected_scientific_name, ai_selected_probability, ai_selected_at, red_list_category, red_list_categories_json, location, habitat, notes, uncertain, gps_latitude, gps_longitude, visibility, is_draft, location_precision, selected_sporely_taxon_id, taxon_identity_state, taxon_identity_source_system, taxon_identity_namespace, taxon_identity_external_id, taxon_identity_raw_external_id'
 const DETAIL_VIEW_SELECT_LEGACY = 'id, user_id, date, created_at, captured_at, genus, species, common_name, location, habitat, notes, uncertain, gps_latitude, gps_longitude, visibility'
@@ -700,6 +700,15 @@ async function _withPhase7Fallback(makeQuery, columns, legacyColumns) {
     const withoutIdentity = _stripTaxonIdentityFieldsFromSelect(columns)
     if (withoutIdentity && withoutIdentity !== columns) {
       return _withPhase7Fallback(makeQuery, withoutIdentity, legacyColumns)
+    }
+  }
+  // Sync-integrity B1: the owner read carries the Red List pair so a save can
+  // tell an unchanged assessment from a changed one. Without those columns,
+  // drop only them.
+  if (_isMissingRedListColumnError(result.error)) {
+    const withoutRedList = _stripRedListFieldsFromViewSelect(columns)
+    if (withoutRedList && withoutRedList !== columns) {
+      return _withPhase7Fallback(makeQuery, withoutRedList, legacyColumns)
     }
   }
   if (_isPhase7ColumnError(result.error) || _isMissingObservationColumnError(result.error, DETAIL_AI_SELECTION_FIELDS)) {
@@ -1590,23 +1599,13 @@ async function _persistDetailAiSelection(selectionState = {}) {
     .eq('id', currentObs.id)
     .eq('user_id', state.user.id)
 
-  if (error) {
-    const redlistFallback = _removeMissingObservationColumnsFromPatch(updatePatch, error, DETAIL_AI_SELECTION_REDLIST_FIELDS)
-    if (redlistFallback.removed) {
-      updatePatch = redlistFallback.patch
-      if (!Object.keys(updatePatch).length) return null
-      ;({ error } = await supabase
-        .from('observations')
-        .update(updatePatch)
-        .eq('id', currentObs.id)
-        .eq('user_id', state.user.id))
-    }
-  }
-
-  if (error) {
-    const aiFallback = _removeMissingObservationColumnsFromPatch(updatePatch, error, DETAIL_AI_SELECTION_FIELDS)
-    if (aiFallback.removed) {
-      updatePatch = aiFallback.patch
+  // PostgREST names one missing column per error, so a group retries until
+  // the error names none of its columns.
+  for (const fields of [DETAIL_AI_SELECTION_REDLIST_FIELDS, DETAIL_AI_SELECTION_FIELDS]) {
+    while (error) {
+      const fallback = _removeMissingObservationColumnsFromPatch(updatePatch, error, fields)
+      if (!fallback.removed) break
+      updatePatch = fallback.patch
       if (!Object.keys(updatePatch).length) return null
       ;({ error } = await supabase
         .from('observations')
@@ -4604,8 +4603,9 @@ export function detailLocationPrecisionForSave(storedPrecision, obscuredChecked)
 // compares equal to its stored value, even where the control cannot represent
 // it (a null `uncertain`, a cloud `draft` visibility, a null precision).
 const DETAIL_FORM_SCALARS_FROM_OBSERVATION = {
-  location: obs => String(obs.location || '').trim() || null,
-  habitat: obs => String(obs.habitat || '').trim() || null,
+  // Single-line inputs drop line breaks from the value they are given.
+  location: obs => String(obs.location || '').replace(/[\r\n]/g, '').trim() || null,
+  habitat: obs => String(obs.habitat || '').replace(/[\r\n]/g, '').trim() || null,
   notes: obs => String(obs.notes || '').trim() || null,
   uncertain: obs => !!obs.uncertain,
   visibility: obs => toCloudVisibility(normalizeVisibility(obs.visibility, 'public')),
@@ -4808,24 +4808,27 @@ async function _save() {
       .update(updatePatch)
       .eq('id', currentObs.id)
       .eq('user_id', state.user.id)
-    for (const fields of [
+    // PostgREST names one missing column per error, so a group retries until
+    // the error names none of its columns.
+    retries: for (const fields of [
       DETAIL_AI_SELECTION_REDLIST_FIELDS,
       DETAIL_AI_SELECTION_FIELDS,
       ['is_draft', 'location_precision'],
     ]) {
-      if (!result.error) break
-      const fallback = _removeMissingObservationColumnsFromPatch(updatePatch, result.error, fields)
-      if (!fallback.removed) continue
-      updatePatch = fallback.patch
-      if (!Object.keys(updatePatch).length) {
-        result = { error: null }
-        break
+      while (result.error) {
+        const fallback = _removeMissingObservationColumnsFromPatch(updatePatch, result.error, fields)
+        if (!fallback.removed) break
+        updatePatch = fallback.patch
+        if (!Object.keys(updatePatch).length) {
+          result = { error: null }
+          break retries
+        }
+        result = await supabase
+          .from('observations')
+          .update(updatePatch)
+          .eq('id', currentObs.id)
+          .eq('user_id', state.user.id)
       }
-      result = await supabase
-        .from('observations')
-        .update(updatePatch)
-        .eq('id', currentObs.id)
-        .eq('user_id', state.user.id)
     }
     error = result.error
     if (!error) currentObs = { ...currentObs, ...updatePatch }

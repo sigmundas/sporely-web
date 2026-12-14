@@ -34,14 +34,28 @@ export const OBSERVATION_RED_LIST_GROUP = Object.freeze([
 ])
 
 /**
- * Columns that record when something else changed. A stamp alone is not a
- * change: re-selecting the same AI suggestion does not rewrite the group.
+ * Columns that record when something else changed. A fresh stamp alone is not
+ * a change: re-selecting the same AI suggestion does not rewrite the group.
+ * Clearing a stamp is a change, so an explicit clear of the group still
+ * removes an orphaned timestamp.
  */
 export const OBSERVATION_SCALAR_STAMPS = Object.freeze(['ai_selected_at'])
+
+/**
+ * Who sees the observation and how exactly. The publish notice judges these
+ * three together, so they are written together: a lone `is_draft: false` could
+ * otherwise publish under a visibility the notice never evaluated.
+ */
+export const OBSERVATION_PRIVACY_GROUP = Object.freeze([
+  'visibility',
+  'is_draft',
+  'location_precision',
+])
 
 export const OBSERVATION_SCALAR_GROUPS = Object.freeze([
   OBSERVATION_AI_SELECTION_GROUP,
   OBSERVATION_RED_LIST_GROUP,
+  OBSERVATION_PRIVACY_GROUP,
 ])
 
 const NUMERIC_STRING = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?$/i
@@ -49,7 +63,7 @@ const NUMERIC_STRING = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?$/i
 function _canonical(value) {
   if (value === undefined || value === null) return null
   if (typeof value === 'string') {
-    const trimmed = value.trim()
+    const trimmed = value.replace(/\r\n?/g, '\n').trim()
     return trimmed === '' ? null : trimmed
   }
   if (Array.isArray(value)) return value.map(_canonical)
@@ -66,7 +80,8 @@ function _canonical(value) {
  *
  * - `undefined`, `null`, `''` and whitespace-only strings are all "empty":
  *   the form cannot tell them apart, and writing one over another is an echo.
- * - Strings compare trimmed, as the form saves them.
+ * - Strings compare trimmed, with CRLF and CR line endings read as LF (a
+ *   browser textarea returns LF).
  * - A number and a numeric string compare as numbers (PostgREST may return
  *   `numeric` either way).
  * - Objects and arrays (jsonb) compare structurally, ignoring key order.
@@ -94,10 +109,11 @@ export function observationScalarValuesEqual(a, b) {
  *   `proposed` is never written.
  * - A key absent from `baseline` (a column the page did not load) is treated as
  *   changed: with no known value to compare, the write is kept.
- * - A group (default: the AI selection and the Red List pair) is sent whole
- *   when any non-stamp member present in `proposed` changed, so one suggestion
- *   or assessment is never mixed with another's members. Otherwise none of it
- *   is sent, stamps included.
+ * - A group (default: the AI selection, the Red List pair and the privacy
+ *   triple) is sent whole when any member present in `proposed` changed, so
+ *   one suggestion, assessment or privacy decision is never mixed with
+ *   another's members. A stamp counts only when it is cleared. Otherwise none
+ *   of the group is sent, stamps included.
  * - The returned values are the proposed values, unmodified.
  *
  * @param {object|null} baseline  the version the user edited
@@ -128,7 +144,9 @@ export function diffObservationScalars(baseline, proposed, options = {}) {
     if (decidedGroups.has(group)) continue
     decidedGroups.add(group)
     const present = group.filter(member => Object.prototype.hasOwnProperty.call(next, member))
-    const groupChanged = present.some(member => !stamps.has(member) && changed(member))
+    const groupChanged = present.some(member => changed(member) && (
+      !stamps.has(member) || _canonical(next[member]) === null
+    ))
     if (groupChanged) for (const member of present) changes[member] = next[member]
   }
   return changes
