@@ -799,8 +799,9 @@ a column the user did not change on that page:
   are sent; a save with no changed column sends no PATCH. The Save button's
   columns (`location`, `habitat`, `notes`, `uncertain`, `visibility`,
   `is_draft`, `location_precision`) are compared in the form's own
-  representation, so a control whose value is unchanged is never written, even
-  where it cannot show the stored value (a NULL `uncertain`, a cloud `draft`
+  representation, so a control whose value is unchanged is not written on its
+  own account (a group may still carry it, below), even where it cannot show
+  the stored value (a NULL `uncertain`, a cloud `draft`
   visibility, a NULL precision, a stored `hidden` or `region` precision, line
   breaks a single-line input drops). Blank text, NULL and whitespace-only text
   compare equal, and CRLF reads as LF. A place name the page fills into an
@@ -813,18 +814,25 @@ a column the user did not change on that page:
   `location_precision` are each written whole when any member changed, and not
   at all otherwise. The privacy triple goes together because the publish
   notice judges the three together: a lone `is_draft: false` could otherwise
-  publish under a visibility the notice never evaluated. A fresh
+  publish under a visibility the notice never evaluated. A save that changes
+  no privacy control writes none of the three and shows no notice; one that
+  does judges the notice against the server's current triple, read just
+  before the write (the loaded values if that read fails). A fresh
   `ai_selected_at` alone is not a change; clearing it is.
 - `ai_selected_*` and the Red List pair are never copied from the loaded row.
   They are proposed only by the AI-selection flow (a new AI comparison, or Save
-  after picking a taxon) or cleared by a typed name.
+  after picking a taxon) or cleared by a typed name. They follow the name: when
+  the save writes a different name, the values it proposes for them are sent
+  even where they equal the loaded ones, so an assessment stored since the
+  page loaded is not left beside the new name.
 - The column-missing retries for older deployments drop only the columns the
-  error names, from the smaller patch, and repeat while the error names
-  another column of the same group.
+  error names, from the smaller patch, and repeat while each error names
+  another droppable column, in any order.
 
 These PATCHes remain unconditional: a column the user did change still
 overwrites a concurrent desktop edit of that same column, and a privacy change
-still writes the whole triple as the page shows it. The planned version-checked
+still writes the whole triple as the page shows it, after a notice judged
+against the server's current values. The planned version-checked
 `save_observation` RPC closes that; the scalar diff is its `p_changes`.
 
 Open points, for the D0 decisions on taxon-dependent fields:
