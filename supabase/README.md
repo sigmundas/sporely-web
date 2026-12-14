@@ -25,11 +25,18 @@ npm run test:db -- supabase/tests/sync_key_identity_test.sql   # selected files
 `SPORELY_DBTEST_PROJECT_ID` / `SPORELY_DBTEST_PORT_BASE`), so it neither
 collides with nor resets a dev stack from `supabase start`. It runs
 `supabase db reset --local` (the full migration chain), runs each `*.sql`
-file with psql (`ON_ERROR_STOP`; pgTAP files must report every planned test
-ok), runs each `*.sh` file after its own fresh reset, stops the stack if it
-started it (`--keep-running` leaves it up), and exits non-zero on any failure.
-It never links, pushes to or reads a hosted project. It needs Docker and the
-Supabase CLI.
+file with psql (`ON_ERROR_STOP`; a file without its own top-level `BEGIN` runs
+inside `BEGIN ... ROLLBACK`; pgTAP files must print a plan and report every
+planned test ok), runs each `*.sh` file after its own fresh reset, stops the
+stack if it started it (`--keep-running` leaves it up), and exits non-zero on
+any failure. A Postgres backend crash fails the file it happened in, even a
+known failure. It never links, pushes to or reads a hosted project: the
+project id must start with `sporely-web-dbtest`, selected files must be in
+`supabase/tests/`, only one run per stack holds the lock, inherited variables
+that could redirect a connection (`SUPABASE_SERVICES_HOSTNAME`,
+`SUPABASE_*_URL`, `DATABASE_URL`, `PG*`) are cleared, a TCP `DOCKER_HOST` is
+refused, and the REST tests only get the test stack's own API URL. It needs
+Docker and the Supabase CLI.
 
 Local-only adjustments the script makes on its test stack:
 

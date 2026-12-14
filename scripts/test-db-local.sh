@@ -16,7 +16,10 @@
 #      the database (see LOCAL WORKAROUND below) and installs pgtap, as
 #      `supabase test db` does;
 #   3. runs every supabase/tests/*.sql file with psql (ON_ERROR_STOP). A file
-#      that prints a TAP plan (pgTAP) must also report every planned test ok;
+#      without its own top-level BEGIN runs inside BEGIN ... ROLLBACK, so no
+#      fixture outlives it. A file that prints TAP (pgTAP) must print a plan
+#      and report every planned test ok; a Postgres backend crash during a
+#      file fails it, even a known failure;
 #   4. runs every supabase/tests/*.sh file, each after its own fresh reset
 #      (several commit fixtures or DDL and document "reset before and after");
 #   5. stops the stack if this run started it.
@@ -36,8 +39,11 @@
 # is unchanged; only the extra HINT text is gone. No test checks that hint.
 #
 # Environment overrides:
-#   SPORELY_DBTEST_PROJECT_ID   default sporely-web-dbtest
+#   SPORELY_DBTEST_PROJECT_ID   default sporely-web-dbtest; must start with it
 #   SPORELY_DBTEST_PORT_BASE    default 55320 (uses base .. base+10)
+# Inherited variables that could point the CLI, psql or the shell tests at
+# another database or host (SUPABASE_SERVICES_HOSTNAME, SUPABASE_*_URL,
+# DATABASE_URL, PG*, a TCP DOCKER_HOST, ...) are cleared or refused.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -74,11 +80,46 @@ done
 
 die() { echo "test-db-local: $*" >&2; exit 2; }
 
-# Never reuse the production ref as the local project id: that name is the
-# default dev stack of this repository, and this script resets its database.
+# The project id names the stack this script resets and stops. It must be a
+# dedicated test id: never config.toml's id (the dev stack), never one the CLI
+# would normalize to something else (an empty id stops every local project),
+# and never a hosted project ref.
 PROD_REF="$(sed -n 's/^project_id *= *"\(.*\)"/\1/p' supabase/config.toml)"
 [ "$PROJECT_ID" != "$PROD_REF" ] || die "SPORELY_DBTEST_PROJECT_ID must differ from config.toml's project_id"
-case "$PROJECT_ID" in *[!a-zA-Z0-9_-]*|'') die "invalid project id: $PROJECT_ID" ;; esac
+case "$PROJECT_ID" in
+  sporely-web-dbtest) ;;
+  sporely-web-dbtest-*) case "${PROJECT_ID#sporely-web-dbtest-}" in *[!a-z0-9-]*|'') die "invalid project id: $PROJECT_ID" ;; esac ;;
+  *) die "SPORELY_DBTEST_PROJECT_ID must be sporely-web-dbtest or sporely-web-dbtest-<suffix>" ;;
+esac
+case "$BASE" in
+  [1-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9]) [ "$BASE" -ge 1024 ] && [ "$BASE" -le 65000 ] || die "invalid port base: $BASE" ;;
+  *) die "invalid port base: $BASE" ;;
+esac
+
+# Nothing inherited may redirect a connection away from the test stack.
+case "${DOCKER_HOST:-}" in
+  ''|unix://*) ;;
+  *) die "DOCKER_HOST=$DOCKER_HOST: the test stack must run on the local Docker socket" ;;
+esac
+unset SUPABASE_SERVICES_HOSTNAME SUPABASE_API_EXTERNAL_URL SUPABASE_DB_URL SUPABASE_ACCESS_TOKEN \
+  DATABASE_URL PGHOST PGHOSTADDR PGPORT PGUSER PGPASSWORD PGDATABASE PGSERVICE PGSERVICEFILE PGPASSFILE \
+  API_URL ANON_KEY SERVICE_ROLE_KEY JWT_SECRET
+
+SQL_FILES=(); SH_FILES=()
+if [ ${#SELECTED[@]} -gt 0 ]; then
+  for f in "${SELECTED[@]}"; do
+    f="supabase/tests/${f##*/}" # only files directly in supabase/tests
+    [ -f "$f" ] || die "no such test in supabase/tests: $f"
+    case "$f" in
+      *.sql) SQL_FILES+=("$f") ;;
+      *.sh) SH_FILES+=("$f") ;;
+      *) die "not a database test: $f" ;;
+    esac
+  done
+else
+  for f in supabase/tests/*.sql; do SQL_FILES+=("$f"); done
+  [ "$SQL_ONLY" = 1 ] || for f in supabase/tests/*.sh; do SH_FILES+=("$f"); done
+fi
 
 command -v supabase >/dev/null || die "the Supabase CLI is not installed"
 command -v docker >/dev/null || die "docker is not installed"
@@ -101,6 +142,12 @@ export SUPABASE_DB_CONTAINER="$DB"   # read by the *.sh tests
 LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sporely-dbtest.XXXXXX")"
 STARTED=0
 
+# One run per test stack at a time: a second run would reset the first's
+# database under it, and the first would stop the stack the second uses.
+LOCK="${TMPDIR:-/tmp}/sporely-dbtest-${PROJECT_ID}.lock"
+mkdir "$LOCK" 2>/dev/null || die "another run holds $LOCK (remove it if no run is active)"
+LOCKED=1
+
 running() { [ -n "$(docker ps -q --filter "name=^${DB}\$")" ]; }
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
@@ -109,6 +156,8 @@ cleanup() {
     echo "Stopping the test stack ($PROJECT_ID)..."
     supabase stop --no-backup >/dev/null 2>&1 || echo "warning: supabase stop failed" >&2
   fi
+  [ "${LOCKED:-0}" = 1 ] && rmdir "$LOCK" 2>/dev/null
+  return 0
 }
 trap cleanup EXIT
 
@@ -142,11 +191,15 @@ prepare_db() {
   wait_ready || die "database did not become ready"
   as_admin -c "ALTER SYSTEM SET supautils.hint_roles = ''" -c "SELECT pg_reload_conf()" >/dev/null \
     || die "could not apply the supautils.hint_roles workaround"
-  local i
+  local i hint applied=0
   for i in $(seq 1 10); do
-    [ -z "$(docker exec "$DB" psql -X -At -U postgres -c 'SHOW supautils.hint_roles')" ] && break
+    if hint="$(docker exec "$DB" psql -X -At -U postgres -c 'SHOW supautils.hint_roles' 2>/dev/null)" \
+        && [ -z "$hint" ]; then
+      applied=1; break
+    fi
     sleep 1
   done
+  [ "$applied" = 1 ] || die "supautils.hint_roles is still set after the reload"
   docker exec -i "$DB" psql -X -q -U postgres -d postgres -v ON_ERROR_STOP=1 \
     -c "CREATE EXTENSION IF NOT EXISTS pgtap WITH SCHEMA extensions" >/dev/null \
     || die "could not install pgtap"
@@ -156,6 +209,17 @@ reset_db() {
   supabase db reset --local > "$LOG_DIR/reset.log" 2>&1 \
     || { tail -40 "$LOG_DIR/reset.log"; die "supabase db reset --local failed"; }
   prepare_db
+  CRASH_MARK="$(crash_count)"
+}
+
+crash_count() { docker logs "$DB" 2>&1 | grep -c 'terminated by signal' || true; }
+CRASH_MARK=0
+TOTAL_CRASHES=0
+
+take_crashes() { # sets NEW_CRASHES to the crashes since the mark, moves the mark
+  local now; now="$(crash_count)"
+  NEW_CRASHES=$((now - CRASH_MARK))
+  CRASH_MARK="$now"
 }
 
 known_reason() {
@@ -169,9 +233,16 @@ known_reason() {
 PASS=0; FAIL=0; XFAIL=0; XPASS=0
 FAILED_FILES=()
 
-record() { # <file> <ok 0|1> <detail> <log>
+record() { # <file> <ok 0|1> <detail> <log> [crashes]
   local name; name="$(basename "$1")"
   local reason
+  if [ "${5:-0}" -gt 0 ]; then # a crash is never an expected failure
+    TOTAL_CRASHES=$((TOTAL_CRASHES + $5))
+    FAIL=$((FAIL + 1)); FAILED_FILES+=("$name (Postgres backend crashed)")
+    printf 'FAIL  %s  Postgres backend crashed %s time(s) during this file\n' "$name" "$5"
+    sed 's/^/      | /' "$4" | tail -15
+    return
+  fi
   if reason="$(known_reason "$name")"; then
     if [ "$2" = 1 ]; then
       XPASS=$((XPASS + 1)); FAILED_FILES+=("$name (known failure now passes: remove it from KNOWN_FAILURES)")
@@ -191,55 +262,58 @@ record() { # <file> <ok 0|1> <detail> <log>
   fi
 }
 
+has_own_transaction() { grep -qiE '^[[:space:]]*(BEGIN|START[[:space:]]+TRANSACTION)[[:space:]]*;' "$1"; }
+
 run_sql() {
-  local f="$1" log="$LOG_DIR/$(basename "$1").log" rc planned okc notok
+  local f="$1" log="$LOG_DIR/$(basename "$1").log" rc planned results distinct failing crashes
   wait_ready || die "database did not become ready"
-  docker exec -i "$DB" psql -X -q -A -t -U postgres -d postgres -v ON_ERROR_STOP=1 < "$f" > "$log" 2>&1
+  if has_own_transaction "$f"; then
+    docker exec -i "$DB" psql -X -q -A -t -U postgres -d postgres -v ON_ERROR_STOP=1 < "$f" > "$log" 2>&1
+  else # no fixture outlives the file
+    { echo 'BEGIN;'; cat "$f"; echo; echo 'ROLLBACK;'; } \
+      | docker exec -i "$DB" psql -X -q -A -t -U postgres -d postgres -v ON_ERROR_STOP=1 > "$log" 2>&1
+  fi
   rc=$?
+  take_crashes; crashes="$NEW_CRASHES"
   planned="$(sed -n 's/^1\.\.\([0-9][0-9]*\)$/\1/p' "$log" | head -1)"
-  if [ -n "$planned" ]; then
-    okc="$(grep -c '^ok [0-9]' "$log")"
-    notok="$(grep '^not ok [0-9]' "$log" | grep -vc '# TODO')"
-    if [ "$rc" = 0 ] && [ "$notok" = 0 ] && [ "$okc" = "$planned" ] && ! grep -q '^# Looks like' "$log"; then
-      record "$f" 1 "pgTAP $okc/$planned" "$log"
+  # TAP results: "ok N" / "not ok N", a "# TODO" result counts as run.
+  results="$(grep -cE '^(not )?ok [0-9]+' "$log")"
+  distinct="$(grep -E '^(not )?ok [0-9]+' "$log" | sed -E 's/^(not )?ok ([0-9]+).*/\2/' | sort -u | grep -c .)"
+  failing="$(grep -E '^not ok [0-9]+' "$log" | grep -vc '# TODO')"
+  if [ -n "$planned" ] || [ "$results" -gt 0 ]; then
+    if [ "$rc" = 0 ] && [ -n "$planned" ] && [ "$failing" = 0 ] && [ "$results" = "$planned" ] \
+        && [ "$distinct" = "$planned" ] && ! grep -q '^# Looks like' "$log"; then
+      record "$f" 1 "pgTAP $results/$planned" "$log" "$crashes"
     else
-      record "$f" 0 "psql exit $rc, pgTAP ok $okc/$planned, not ok $notok" "$log"
+      record "$f" 0 "psql exit $rc, pgTAP plan ${planned:-missing}, results $results, failing $failing" "$log" "$crashes"
     fi
   elif [ "$rc" = 0 ]; then
-    record "$f" 1 "" "$log"
+    record "$f" 1 "" "$log" "$crashes"
   else
-    record "$f" 0 "psql exit $rc" "$log"
+    record "$f" 0 "psql exit $rc" "$log" "$crashes"
   fi
 }
 
 run_sh() {
-  local f="$1" log="$LOG_DIR/$(basename "$1").log" rc
+  local f="$1" log="$LOG_DIR/$(basename "$1").log" rc crashes
   reset_db
-  # Local stack keys for the tests that call the REST API.
-  local env_out; env_out="$(supabase status -o env 2>/dev/null)"
-  API_URL="$(printf '%s\n' "$env_out" | sed -n 's/^API_URL="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p')" \
+  # Local stack keys for the tests that call the REST API. The URL must be
+  # this test stack's own API port, or the REST tests could write elsewhere.
+  local env_out api_url; env_out="$(supabase status -o env 2>/dev/null)"
+  api_url="$(printf '%s\n' "$env_out" | sed -n 's/^API_URL="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p')"
+  case "$api_url" in
+    "http://127.0.0.1:${SUPABASE_API_PORT}"|"http://localhost:${SUPABASE_API_PORT}") ;;
+    *) die "supabase status reports API_URL '$api_url', not the test stack's port $SUPABASE_API_PORT" ;;
+  esac
+  API_URL="$api_url" \
   ANON_KEY="$(printf '%s\n' "$env_out" | sed -n 's/^ANON_KEY="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p')" \
   SERVICE_ROLE_KEY="$(printf '%s\n' "$env_out" | sed -n 's/^SERVICE_ROLE_KEY="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p')" \
   JWT_SECRET="$(printf '%s\n' "$env_out" | sed -n 's/^JWT_SECRET="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p')" \
     bash "$f" > "$log" 2>&1
   rc=$?
-  if [ "$rc" = 0 ]; then record "$f" 1 "" "$log"; else record "$f" 0 "exit $rc" "$log"; fi
+  take_crashes; crashes="$NEW_CRASHES"
+  if [ "$rc" = 0 ]; then record "$f" 1 "" "$log" "$crashes"; else record "$f" 0 "exit $rc" "$log" "$crashes"; fi
 }
-
-SQL_FILES=(); SH_FILES=()
-if [ ${#SELECTED[@]} -gt 0 ]; then
-  for f in "${SELECTED[@]}"; do
-    [ -f "$f" ] || die "no such file: $f"
-    case "$f" in
-      *.sql) SQL_FILES+=("$f") ;;
-      *.sh) SH_FILES+=("$f") ;;
-      *) die "not a database test: $f" ;;
-    esac
-  done
-else
-  for f in supabase/tests/*.sql; do SQL_FILES+=("$f"); done
-  [ "$SQL_ONLY" = 1 ] || for f in supabase/tests/*.sh; do SH_FILES+=("$f"); done
-fi
 
 if [ ${#SQL_FILES[@]} -gt 0 ]; then
   echo "Resetting the local database (full migration chain)..."
@@ -254,10 +328,9 @@ if [ ${#SH_FILES[@]} -gt 0 ]; then
   for f in "${SH_FILES[@]}"; do run_sh "$f"; done
 fi
 
-CRASHES="$(docker logs "$DB" 2>&1 | grep -c 'terminated by signal' || true)"
 echo
 echo "Summary: $PASS passed, $FAIL failed, $XFAIL known failures, $XPASS known failures passed unexpectedly"
-[ "$CRASHES" = 0 ] || echo "warning: Postgres backend crashes logged by $DB: $CRASHES (see docker logs $DB)"
+[ "$TOTAL_CRASHES" = 0 ] || echo "Postgres backend crashes: $TOTAL_CRASHES (each fails its file)"
 echo "Logs: $LOG_DIR"
 if [ $((FAIL + XPASS)) -gt 0 ]; then
   printf 'Failed: %s\n' "${FAILED_FILES[@]}"
