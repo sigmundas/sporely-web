@@ -801,8 +801,8 @@ a column the user did not change on that page:
   `is_draft`, `location_precision`) are compared in the form's own
   representation, so a control whose value is unchanged is not written on its
   own account (a group may still carry it, below), even where it cannot show
-  the stored value (a NULL `uncertain`, a cloud `draft`
-  visibility, a NULL precision, a stored `hidden` or `region` precision, line
+  the stored value (a NULL `uncertain`, a cloud `draft` visibility, a NULL
+  precision, a stored `hidden` or `region` precision, line
   breaks a single-line input drops). Blank text, NULL and whitespace-only text
   compare equal, and CRLF reads as LF. A place name the page fills into an
   empty location field from the coordinates is a change and is saved. A column
@@ -839,8 +839,8 @@ Open points, for the D0 decisions on taxon-dependent fields:
 - A rejected AI candidate (an unusable name) still writes that candidate's Red
   List columns, so one taxon's assessment can sit beside another taxon's name.
 - Save after picking a taxon from the search writes the Red List of the cached
-  AI selection, which may be a different taxon, when it differs from the
-  stored pair.
+  AI selection, which may be a different taxon (with a name change it is sent
+  even when it equals the stored pair).
 - An AI comparison run that re-selects the stored candidate re-applies its
   identification, so it can restore a name the desktop has since corrected.
 
