@@ -424,7 +424,9 @@ test('edit notes on a hidden public observation keeps hidden and shows no notice
     await __saveDetailForTests()
     assert.equal(dialog.calls.length, 0)
     const write = db.writes.find(w => w.table === 'observations')
-    assert.equal(write.patch.location_precision, 'hidden')
+    // Sync-integrity B1: the untouched precision is not sent, so the stored
+    // 'hidden' stays as it is.
+    assert.equal('location_precision' in write.patch, false)
     assert.equal(write.patch.notes, 'new note')
   } finally { dom.restore(); db.restore(); __setDetailPublishTestState() }
 })

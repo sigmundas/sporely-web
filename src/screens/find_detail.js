@@ -55,6 +55,7 @@ import { focusObservationOnMapScreen, openMapLocationPickerScreen } from '../map
 import { LOCATION_SOURCE, LOCATION_STATUS, setObservationLocation } from '../location-provenance.js'
 import { buildExternalMapUrl, MAP_LINK_SERVICES } from '../map-links.js'
 import { confirmPublishIfNeeded, loadExistingObservationFacts } from '../publish-notice.js'
+import { diffObservationScalars } from '../observation-scalar-diff.js'
 import {
   TAXON_IDENTITY_COLUMNS,
   externalTaxonomySelectionForCandidate,
@@ -1524,6 +1525,9 @@ async function _persistDetailAiSelection(selectionState = {}) {
 
   const patch = buildDetailAiSelectionPatch(selectionState, currentObs)
   if (!patch) return null
+  // Sync-integrity B1: the version this selection replaces, taken before the
+  // identification RPC updates `currentObs`.
+  const editBaseline = { ...currentObs }
 
   // Taxonomy-v2 closeout Stage 2 Part B: preserve the provider's own
   // identifier. An Artsorakel candidate carries `NBIC:53482`; it is
@@ -1569,7 +1573,17 @@ async function _persistDetailAiSelection(selectionState = {}) {
   // REFUSED to write must not be written at all.
   for (const field of DETAIL_AI_SELECTION_TAXON_FIELDS) delete patch[field]
 
-  let updatePatch = { ...patch }
+  // Sync-integrity B1: send only the AI-selection and Red List columns this
+  // selection changed. An unchanged group is not rewritten, so a desktop
+  // change that landed since the page loaded is not reverted by an echo.
+  let updatePatch = diffObservationScalars(editBaseline, patch)
+  if (!Object.keys(updatePatch).length) {
+    // The identification RPC may still have changed the name the results are
+    // matched against.
+    _renderDetailAiTabs()
+    _renderDetailAiResults()
+    return null
+  }
   let { error } = await supabase
     .from('observations')
     .update(updatePatch)
@@ -4585,6 +4599,37 @@ export function detailLocationPrecisionForSave(storedPrecision, obscuredChecked)
   return detailPrecisionIsObscured(storedPrecision) ? storedPrecision : 'fuzzed'
 }
 
+// The form controls `_save` reads, each mapped from a stored value exactly as
+// the page shows it and `_save` would write it back. An untouched control then
+// compares equal to its stored value, even where the control cannot represent
+// it (a null `uncertain`, a cloud `draft` visibility, a null precision).
+const DETAIL_FORM_SCALARS_FROM_OBSERVATION = {
+  location: obs => String(obs.location || '').trim() || null,
+  habitat: obs => String(obs.habitat || '').trim() || null,
+  notes: obs => String(obs.notes || '').trim() || null,
+  uncertain: obs => !!obs.uncertain,
+  visibility: obs => toCloudVisibility(normalizeVisibility(obs.visibility, 'public')),
+  is_draft: obs => obs.is_draft !== false,
+  location_precision: obs => detailLocationPrecisionForSave(
+    obs.location_precision, detailPrecisionIsObscured(obs.location_precision),
+  ),
+}
+
+/**
+ * The baseline a detail save diffs against (sync-integrity B1): the observation
+ * as loaded or last saved on this page, with each form control's column in the
+ * form's own representation. A column the page did not load stays absent, so
+ * the diff keeps writing it as before.
+ */
+export function detailSaveBaseline(obs) {
+  const source = obs || {}
+  const baseline = { ...source }
+  for (const [column, fromObservation] of Object.entries(DETAIL_FORM_SCALARS_FROM_OBSERVATION)) {
+    if (Object.prototype.hasOwnProperty.call(source, column)) baseline[column] = fromObservation(source)
+  }
+  return baseline
+}
+
 export function __setDetailPublishTestState({ obs = null, isOwner = true, publishNoticeOptions = {} } = {}) {
   currentObs = obs
   currentObsIsOwner = isOwner
@@ -4594,6 +4639,14 @@ export function __setDetailPublishTestState({ obs = null, isOwner = true, publis
 
 export function __saveDetailForTests() {
   return _save()
+}
+
+export function __persistDetailAiSelectionForTests(selectionState) {
+  return _persistDetailAiSelection(selectionState)
+}
+
+export function __getDetailObservationForTests() {
+  return currentObs
 }
 
 function _restoreDetailPublishControls(obs) {
@@ -4619,6 +4672,10 @@ async function _save() {
   const btn = document.getElementById('detail-save-btn')
   btn.disabled = true
 
+  // Sync-integrity B1: the form's scalar values. The AI-selection and Red List
+  // columns are no longer copied in from `currentObs`: echoing the row as
+  // loaded reverted any desktop change that landed while the page was open.
+  // They are added below only by the branches that change them.
   const patch = {
     location:   document.getElementById('detail-location').value.trim()  || null,
     habitat:    document.getElementById('detail-habitat').value.trim()   || null,
@@ -4627,14 +4684,10 @@ async function _save() {
     visibility: toCloudVisibility(document.querySelector('input[name="detail-vis"]:checked')?.value || 'public'),
     is_draft: document.getElementById('detail-draft')?.checked !== false,
     location_precision: detailLocationPrecisionForSave(currentObs.location_precision, document.getElementById('detail-obscured')?.checked),
-    ai_selected_service: currentObs.ai_selected_service || null,
-    ai_selected_taxon_id: currentObs.ai_selected_taxon_id || null,
-    ai_selected_scientific_name: currentObs.ai_selected_scientific_name || null,
-    ai_selected_probability: currentObs.ai_selected_probability ?? null,
-    ai_selected_at: currentObs.ai_selected_at || null,
-    red_list_category: currentObs.red_list_category ?? null,
-    red_list_categories_json: currentObs.red_list_categories_json ?? null,
   }
+  // The version the user edited, as the form showed it. Taken before the
+  // identification RPC updates `currentObs`.
+  const editBaseline = detailSaveBaseline(currentObs)
 
   const taxonInputValue = document.getElementById('detail-taxon-input').value.trim()
   const currentDisplayName = formatDisplayName(
@@ -4743,10 +4796,13 @@ async function _save() {
     return
   }
 
-  // The remaining columns are independent of identity (location, notes, GPS,
-  // provider history, red list). Compatibility retries drop only the columns an
-  // older deployment lacks.
-  {
+  // The remaining columns are independent of identity (location, notes,
+  // provider history, red list). Sync-integrity B1: only the columns that
+  // differ from the version the user edited are sent, and a save that changed
+  // none of them sends no PATCH at all. Compatibility retries drop only the
+  // columns an older deployment lacks.
+  updatePatch = diffObservationScalars(editBaseline, updatePatch)
+  if (Object.keys(updatePatch).length) {
     let result = await supabase
       .from('observations')
       .update(updatePatch)
@@ -4761,6 +4817,10 @@ async function _save() {
       const fallback = _removeMissingObservationColumnsFromPatch(updatePatch, result.error, fields)
       if (!fallback.removed) continue
       updatePatch = fallback.patch
+      if (!Object.keys(updatePatch).length) {
+        result = { error: null }
+        break
+      }
       result = await supabase
         .from('observations')
         .update(updatePatch)
@@ -4768,6 +4828,7 @@ async function _save() {
         .eq('user_id', state.user.id)
     }
     error = result.error
+    if (!error) currentObs = { ...currentObs, ...updatePatch }
   }
 
   btn.disabled = false
