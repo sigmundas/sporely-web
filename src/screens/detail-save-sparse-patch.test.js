@@ -84,17 +84,19 @@ function installDetailForm(obs, edits = {}) {
 
 // Records every observations UPDATE and every RPC. `updateErrors` are returned
 // in order, one per UPDATE, to drive the column-missing retries.
-function recordSupabase({ updateErrors = [], stopAfterWrite = true } = {}) {
+function recordSupabase({ updateErrors = [], stopAfterWrite = true, serverRow = null } = {}) {
   const writes = []
   const rpcs = []
+  const selects = []
   const original = supabase.from
   const originalRpc = supabase.rpc
   const errors = [...updateErrors]
   supabase.from = table => {
     const chain = {
-      select: () => chain, eq: () => chain, in: () => chain, order: () => chain, limit: () => chain,
+      select: columns => { selects.push({ table, columns }); return chain },
+      eq: () => chain, in: () => chain, order: () => chain, limit: () => chain,
       is: () => Promise.resolve({ data: [], error: null }),
-      maybeSingle: () => Promise.resolve({ data: null, error: null }),
+      maybeSingle: () => Promise.resolve({ data: serverRow, error: null }),
       single: () => Promise.resolve({ data: null, error: null }),
       then: (resolve, reject) => Promise.resolve({ data: [], error: null, count: 0 }).then(resolve, reject),
       update: patch => {
@@ -112,6 +114,7 @@ function recordSupabase({ updateErrors = [], stopAfterWrite = true } = {}) {
   return {
     writes,
     rpcs,
+    selects,
     observationWrites: () => writes.filter(w => w.table === 'observations'),
     restore: () => { supabase.from = original; supabase.rpc = originalRpc },
   }
@@ -142,11 +145,15 @@ function loadedObservation(overrides = {}) {
   }
 }
 
-async function save(obs, edits = {}, recorder = {}) {
+let noticeCalls = []
+
+async function save(obs, edits = {}, recorder = {}, { answer = true } = {}) {
   state.user = { id: OWNER }
   const restoreDom = installDetailForm(obs, edits)
   const db = recordSupabase(recorder)
-  __setDetailPublishTestState({ obs, isOwner: true, publishNoticeOptions: { showDialog: async () => true } })
+  noticeCalls = []
+  const showDialog = async model => { noticeCalls.push(model); return answer }
+  __setDetailPublishTestState({ obs, isOwner: true, publishNoticeOptions: { showDialog } })
   try {
     await __saveDetailForTests()
     return db
@@ -299,6 +306,51 @@ test('save: a stored CRLF note is not echoed', async () => {
   __setDetailPublishTestState()
 })
 
+test('save: a typed name sends its Red List clear even when the loaded pair was empty', async () => {
+  // Desktop may have identified the find and stored an assessment since the
+  // page loaded; the typed name must not be left beside it.
+  const obs = loadedObservation({ red_list_category: null, red_list_categories_json: null })
+  const db = await save(obs, { taxon: 'Mystery fungus' })
+  const [write] = db.observationWrites()
+  assert.equal('red_list_category' in write.patch, true)
+  assert.equal(write.patch.red_list_category, null)
+  assert.equal('red_list_categories_json' in write.patch, true)
+  __setDetailPublishTestState()
+})
+
+test('save: no privacy change reads no privacy state and shows no notice', async () => {
+  const obs = loadedObservation({ visibility: 'public', is_draft: false })
+  const db = await save(obs, { notes: 'n6' })
+  assert.equal(noticeCalls.length, 0)
+  assert.equal(db.selects.some(sel => /\bvisibility\b/.test(sel.columns)), false)
+  __setDetailPublishTestState()
+})
+
+test('save: the publish notice judges the server privacy, not the stale page', async () => {
+  // Loaded public and exact; the desktop has since made it private. Checking
+  // Obscure writes the whole triple (public / not draft / fuzzed), which
+  // publishes, so the notice must show.
+  const obs = loadedObservation({ visibility: 'public', is_draft: false, location_precision: 'exact' })
+  const serverRow = { visibility: 'private', is_draft: false, location_precision: 'exact' }
+  const db = await save(obs, { obscured: true }, { serverRow }, { answer: false })
+  assert.equal(noticeCalls.length, 1)
+  assert.deepEqual(db.observationWrites(), [], 'Cancel writes nothing')
+  __setDetailPublishTestState()
+})
+
+test('save: retries drop missing columns in whatever order the errors name them', async () => {
+  const obs = loadedObservation({ red_list_category: 'VU', red_list_categories_json: { NO: 'VU' } })
+  const missingStamp = { code: '42703', message: 'column observations.ai_selected_at does not exist' }
+  const missingRedList = { code: '42703', message: 'column observations.red_list_category does not exist' }
+  const db = await save(obs, { taxon: 'Mystery fungus' }, { updateErrors: [missingStamp, missingRedList, null] })
+  const writes = db.observationWrites().map(w => w.patch)
+  assert.equal(writes.length, 3)
+  assert.equal('ai_selected_at' in writes[1], false)
+  assert.equal('red_list_category' in writes[2], false)
+  assert.equal(lastForm.toast.textContent, t('detail.saved'))
+  __setDetailPublishTestState()
+})
+
 test('the save baseline maps only loaded form columns', () => {
   const baseline = detailSaveBaseline({ id: 1, notes: ' x ', uncertain: null, visibility: 'draft', red_list_category: 'VU' })
   assert.equal(baseline.notes, 'x')
@@ -342,7 +394,7 @@ test('AI selection: re-selecting the stored suggestion sends no PATCH', async ()
   assert.deepEqual(db.observationWrites(), [])
 })
 
-test('AI selection: a new suggestion sends the AI group only', async () => {
+test('AI selection: a new suggestion sends its AI group and the Red List its name implies', async () => {
   const obs = loadedObservation({ red_list_category: null, red_list_categories_json: null })
   const { db, after } = await persistAi(obs, {
     selectedService: 'artsorakel',
@@ -351,9 +403,12 @@ test('AI selection: a new suggestion sends the AI group only', async () => {
     },
   })
   const [write] = db.observationWrites()
+  // The name changed, so the candidate's (empty) assessment follows it even
+  // though it equals the loaded one.
   assert.deepEqual(Object.keys(write.patch).sort(), [
     'ai_selected_at', 'ai_selected_probability', 'ai_selected_scientific_name',
     'ai_selected_service', 'ai_selected_taxon_id',
+    'red_list_categories_json', 'red_list_category',
   ])
   assert.equal(write.patch.ai_selected_taxon_id, 'NBIC:2')
   assert.equal(after.ai_selected_taxon_id, 'NBIC:2', 'currentObs becomes the last saved version')
