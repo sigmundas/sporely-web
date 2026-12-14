@@ -779,6 +779,48 @@ Canonical desktop image states are `NONE`, `UPLOADED`, `DELETE_PENDING`, and `DE
 - Show affected categories: details, images, measurements, calibrations, or deletion.
 - Offer "use this device," "use Sporely Cloud," or a future field-level merge.
 
+### Web observation writes (find detail)
+
+The web find-detail page writes an existing observation through three paths.
+Since sync-integrity package B1 (2026-12-14) none of them echoes a column the
+user did not change on that page:
+
+- **Identification** (genus, species, common name with the taxon identity) is
+  one atomic operation through `set_observation_identification_v2`. The page
+  sends it only when the user picked a taxon, accepted an AI candidate or typed
+  a different name; the name columns are then removed from the PATCH.
+- **Location** (coordinates with provenance) is one operation through
+  `set_observation_location`, from the map picker.
+- **Scalar columns** go in one owner-filtered PATCH, built by
+  `diffObservationScalars` (`src/observation-scalar-diff.js`) against the
+  observation as loaded or last saved on the page. Only the columns that differ
+  are sent; a save with no changed column sends no PATCH. The Save button's
+  columns (`location`, `habitat`, `notes`, `uncertain`, `visibility`,
+  `is_draft`, `location_precision`) are compared in the form's own
+  representation, so a control the user did not touch is never written, even
+  where it cannot show the stored value (a NULL `uncertain`, a cloud `draft`
+  visibility, a NULL precision, a stored `hidden` or `region` precision).
+  Blank text, NULL and whitespace-only text compare equal. A column the page
+  did not load is written as before, since there is no value to compare it
+  with.
+- `ai_selected_*` (five columns) and `red_list_category` /
+  `red_list_categories_json` are never copied from the loaded row. They are
+  proposed only by the AI-selection flow (a new AI comparison, or Save after
+  picking a taxon) or cleared by a typed name. Each is a group: if any member
+  other than `ai_selected_at` changed, the whole group is sent; otherwise none
+  of it is, so a fresh `ai_selected_at` alone is not a change.
+- The column-missing retries for older deployments still drop only the
+  columns the error names, from the smaller patch.
+
+These PATCHes remain unconditional: a column the user did change still
+overwrites a concurrent desktop edit of that same column. The planned
+version-checked `save_observation` RPC closes that; the scalar diff is its
+`p_changes`.
+
+Known open point: a rejected AI candidate (an unusable name) still writes that
+candidate's Red List columns, so one taxon's assessment can sit beside another
+taxon's name. The disposition is a D0 decision.
+
 ## Desired image sync
 
 ### Existing cloud-backed image
