@@ -49,13 +49,28 @@ const late = await saveObservation(client, { observationId: obs, expectedRowVers
 assert.deepEqual([late.kind, late.replayed], ['abandoned', true])
 step('settle abandons an id; its late delivery writes nothing')
 
-const bad = await saveObservation(client, { observationId: obs, expectedRowVersion: 3, changes: { no_such_column: 1 } })
+// The detail screen's map pick (find_detail.js buildDetailSetPointOperation).
+const point = await saveObservation(client, {
+  observationId: obs, expectedRowVersion: 3,
+  location: { op: 'set_point', latitude: 63.44, longitude: 10.4, altitude: null, accuracy: null, source: 'manual', status: 'acquired' },
+})
+assert.equal(point.kind, 'saved', JSON.stringify(point))
+assert.deepEqual([point.row.gps_latitude, point.row.gps_longitude, point.row.location_source, point.row.location_status],
+  [63.44, 10.4, 'manual', 'acquired'])
+// A moved point takes two UPDATEs (the coordinates, then the provenance pair
+// the invalidation trigger cleared), so the version can move by more than 1;
+// clients compare versions only for equality.
+assert.ok(point.row.row_version > 3)
+const v = point.row.row_version
+step('a hand-placed point is one set_point save with its provenance')
+
+const bad = await saveObservation(client, { observationId: obs, expectedRowVersion: v, changes: { no_such_column: 1 } })
 assert.deepEqual([bad.kind, bad.code, bad.hint], ['error', '22023', 'invalid_input'])
 step('an unknown column is invalid_input')
 
 const { execSync } = await import('node:child_process')
 execSync(FILL_BUDGET_CMD, { stdio: 'inherit' })
-const limited = await saveObservation(client, { observationId: obs, expectedRowVersion: 3, changes: { notes: 'over budget' } })
+const limited = await saveObservation(client, { observationId: obs, expectedRowVersion: v, changes: { notes: 'over budget' } })
 assert.equal(limited.kind, 'rate_limited', JSON.stringify(limited))
 assert.equal(limited.reason, 'save_budget')
 // Decoded from the RPC body: a fresh one-hour window, not a default.
