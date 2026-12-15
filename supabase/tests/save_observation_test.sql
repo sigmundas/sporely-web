@@ -363,6 +363,12 @@ SELECT ok(NOT has_table_privilege(r, t, p), t || ': ' || r || ' has no ' || p)
        unnest(ARRAY['anon', 'authenticated', 'service_role']) r,
        unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) p;
 
+-- No API role may attach a trigger to a table a save writes, directly or
+-- through a cascade (a caller-defined trigger there would run as the definer).
+SELECT ok(NOT has_table_privilege(r, t, 'TRIGGER'), t || ': ' || r || ' has no TRIGGER')
+  FROM unnest(ARRAY['public.observations', 'public.observation_images', 'public.spore_measurement_mosaics']) t,
+       unnest(ARRAY['anon', 'authenticated']) r;
+
 -- Calls the ACL refuses before the function runs.
 SELECT is(pg_temp.save(NULL, 99140001, 1, pg_temp.m(1), '{}', p_role => 'anon') ->> 'error', '42501',
           'an anonymous call is refused by the ACL');
@@ -674,6 +680,15 @@ SELECT is(pg_temp.dml('00000000-0000-4000-8000-0000000d1a05', '{"user-agent": "M
 SELECT is(pg_temp.save('00000000-0000-4000-8000-0000000d1a05', 99140151, 1, pg_temp.m(154), '{"visibility": "friends"}') ->> 'hint',
           'sporely_privacy_quota', 'the RPC answers the quota first too');
 SELECT is(current_setting('sporely.save_observation_user', true), '', 'the cascade marker does not outlive a save');
+-- Outside a save the cascades are unchanged: a trusted ownership transfer
+-- still bumps the previous owner's child image.
+SELECT pg_temp.request(NULL, NULL);
+INSERT INTO public.observations (id, user_id, date, visibility, is_draft) OVERRIDING SYSTEM VALUE VALUES
+  (99140012, pg_temp.a(), '2026-12-01', 'public', false);
+INSERT INTO public.observation_images (observation_id, user_id, image_type) VALUES (99140012, pg_temp.a(), 'microscope');
+UPDATE public.observations SET user_id = '00000000-0000-4000-8000-0000000d1a02' WHERE id = 99140012;
+SELECT is((SELECT media_version FROM public.observation_images WHERE observation_id = 99140012), 2::bigint,
+          'outside a save, a trusted ownership transfer bumps the previous owner''s child as before');
 
 -- Precedence cases that distinguish the RPC from direct DML.
 SELECT is(pg_temp.dml('00000000-0000-4000-8000-0000000d1a08', '{"user-agent": "Mozilla/5.0"}',
@@ -989,7 +1004,8 @@ SELECT is(pg_temp.save('00000000-0000-4000-8000-0000000d1a06', 99140061, 1, pg_t
 -- over the limit even if it lands in a new minute.
 INSERT INTO private.shared_reference_rate_buckets (actor_hash, window_started_at, request_count)
 SELECT encode(extensions.digest(convert_to('user:00000000-0000-4000-8000-0000000d1a06', 'UTF8'), 'sha256'), 'hex'), w, 1
-  FROM unnest(ARRAY[date_trunc('minute', clock_timestamp()), date_trunc('minute', clock_timestamp()) + interval '1 minute']) w
+  FROM (SELECT date_trunc('minute', clock_timestamp()) AS m) t,
+       unnest(ARRAY[t.m, t.m + interval '1 minute']) w
 ON CONFLICT (actor_hash, window_started_at) DO UPDATE SET request_count = GREATEST(private.shared_reference_rate_buckets.request_count, 1);
 INSERT INTO r VALUES ('rl', pg_temp.save('00000000-0000-4000-8000-0000000d1a06', 99140061, 2, pg_temp.m(81),
   '{"notes": "rate", "red_list_category": "LC", "red_list_categories_json": {}}',
