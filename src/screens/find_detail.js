@@ -56,6 +56,12 @@ import { LOCATION_SOURCE, LOCATION_STATUS, setObservationLocation } from '../loc
 import { buildExternalMapUrl, MAP_LINK_SERVICES } from '../map-links.js'
 import { confirmPublishIfNeeded, loadExistingObservationFacts } from '../publish-notice.js'
 import {
+  OBSERVATION_AI_SELECTION_GROUP,
+  OBSERVATION_PRIVACY_GROUP,
+  OBSERVATION_RED_LIST_GROUP,
+  diffObservationScalars,
+} from '../observation-scalar-diff.js'
+import {
   TAXON_IDENTITY_COLUMNS,
   externalTaxonomySelectionForCandidate,
   isProvenSporelySelection,
@@ -537,7 +543,7 @@ export function getDetailDraftExplanationLines(obs = currentObs, now = Date.now(
   return lines
 }
 
-const DETAIL_SELECT = 'id, user_id, date, created_at, captured_at, genus, species, common_name, ai_selected_service, ai_selected_taxon_id, ai_selected_scientific_name, ai_selected_probability, ai_selected_at, location, habitat, notes, uncertain, gps_latitude, gps_longitude, gps_altitude, gps_accuracy, visibility, is_draft, location_precision, selected_sporely_taxon_id, taxon_identity_state, taxon_identity_source_system, taxon_identity_namespace, taxon_identity_external_id, taxon_identity_raw_external_id'
+const DETAIL_SELECT = 'id, user_id, date, created_at, captured_at, genus, species, common_name, ai_selected_service, ai_selected_taxon_id, ai_selected_scientific_name, ai_selected_probability, ai_selected_at, red_list_category, red_list_categories_json, location, habitat, notes, uncertain, gps_latitude, gps_longitude, gps_altitude, gps_accuracy, visibility, is_draft, location_precision, selected_sporely_taxon_id, taxon_identity_state, taxon_identity_source_system, taxon_identity_namespace, taxon_identity_external_id, taxon_identity_raw_external_id'
 const DETAIL_SELECT_LEGACY = 'id, user_id, date, created_at, captured_at, genus, species, common_name, location, habitat, notes, uncertain, gps_latitude, gps_longitude, gps_altitude, gps_accuracy, visibility'
 const DETAIL_VIEW_SELECT = 'id, user_id, date, created_at, captured_at, genus, species, common_name, ai_selected_service, ai_selected_taxon_id, ai_selected_scientific_name, ai_selected_probability, ai_selected_at, red_list_category, red_list_categories_json, location, habitat, notes, uncertain, gps_latitude, gps_longitude, visibility, is_draft, location_precision, selected_sporely_taxon_id, taxon_identity_state, taxon_identity_source_system, taxon_identity_namespace, taxon_identity_external_id, taxon_identity_raw_external_id'
 const DETAIL_VIEW_SELECT_LEGACY = 'id, user_id, date, created_at, captured_at, genus, species, common_name, location, habitat, notes, uncertain, gps_latitude, gps_longitude, visibility'
@@ -699,6 +705,15 @@ async function _withPhase7Fallback(makeQuery, columns, legacyColumns) {
     const withoutIdentity = _stripTaxonIdentityFieldsFromSelect(columns)
     if (withoutIdentity && withoutIdentity !== columns) {
       return _withPhase7Fallback(makeQuery, withoutIdentity, legacyColumns)
+    }
+  }
+  // Sync-integrity B1: the owner read carries the Red List pair so a save can
+  // tell an unchanged assessment from a changed one. Without those columns,
+  // drop only them.
+  if (_isMissingRedListColumnError(result.error)) {
+    const withoutRedList = _stripRedListFieldsFromViewSelect(columns)
+    if (withoutRedList && withoutRedList !== columns) {
+      return _withPhase7Fallback(makeQuery, withoutRedList, legacyColumns)
     }
   }
   if (_isPhase7ColumnError(result.error) || _isMissingObservationColumnError(result.error, DETAIL_AI_SELECTION_FIELDS)) {
@@ -1524,6 +1539,9 @@ async function _persistDetailAiSelection(selectionState = {}) {
 
   const patch = buildDetailAiSelectionPatch(selectionState, currentObs)
   if (!patch) return null
+  // Sync-integrity B1: the version this selection replaces, taken before the
+  // identification RPC updates `currentObs`.
+  const editBaseline = { ...currentObs }
 
   // Taxonomy-v2 closeout Stage 2 Part B: preserve the provider's own
   // identifier. An Artsorakel candidate carries `NBIC:53482`; it is
@@ -1543,8 +1561,9 @@ async function _persistDetailAiSelection(selectionState = {}) {
   // write. The remaining `ai_selected_*` / red-list columns are provider
   // history and are genuinely independent, so they stay in the patch below.
   const accepted = aiSelectionWarrantsIdentityTransition(selectionState.selectedPrediction)
+  let nameChanged = false
   try {
-    await _applyDetailIdentification({
+    const identification = await _applyDetailIdentification({
       selection: accepted
         ? externalTaxonomySelectionForCandidate(selectionState.selectedPrediction)
         : null,
@@ -1555,6 +1574,8 @@ async function _persistDetailAiSelection(selectionState = {}) {
       nameColumns: patch,
       skip: !accepted,
     })
+    nameChanged = identification.nameWritten
+      && _changesAny(editBaseline, patch, DETAIL_AI_SELECTION_TAXON_FIELDS)
   } catch (identityError) {
     if (!identityError?.identificationUnavailable) throw identityError
     // Fail closed: the identification is left exactly as it was. The name
@@ -1569,37 +1590,37 @@ async function _persistDetailAiSelection(selectionState = {}) {
   // REFUSED to write must not be written at all.
   for (const field of DETAIL_AI_SELECTION_TAXON_FIELDS) delete patch[field]
 
-  let updatePatch = { ...patch }
+  // Sync-integrity B1: send only the AI-selection and Red List columns this
+  // selection changed. An unchanged group is not rewritten, so a desktop
+  // change that landed since the page loaded is not reverted by an echo.
+  let updatePatch = diffObservationScalars(editBaseline, patch)
+  if (nameChanged) updatePatch = _withTaxonDependentColumns(updatePatch, patch)
+  if (!Object.keys(updatePatch).length) {
+    // The identification RPC may still have changed the name the results are
+    // matched against.
+    _renderDetailAiTabs()
+    _renderDetailAiResults()
+    return null
+  }
   let { error } = await supabase
     .from('observations')
     .update(updatePatch)
     .eq('id', currentObs.id)
     .eq('user_id', state.user.id)
 
-  if (error) {
-    const redlistFallback = _removeMissingObservationColumnsFromPatch(updatePatch, error, DETAIL_AI_SELECTION_REDLIST_FIELDS)
-    if (redlistFallback.removed) {
-      updatePatch = redlistFallback.patch
-      if (!Object.keys(updatePatch).length) return null
-      ;({ error } = await supabase
-        .from('observations')
-        .update(updatePatch)
-        .eq('id', currentObs.id)
-        .eq('user_id', state.user.id))
-    }
-  }
-
-  if (error) {
-    const aiFallback = _removeMissingObservationColumnsFromPatch(updatePatch, error, DETAIL_AI_SELECTION_FIELDS)
-    if (aiFallback.removed) {
-      updatePatch = aiFallback.patch
-      if (!Object.keys(updatePatch).length) return null
-      ;({ error } = await supabase
-        .from('observations')
-        .update(updatePatch)
-        .eq('id', currentObs.id)
-        .eq('user_id', state.user.id))
-    }
+  // PostgREST names one missing column per error, in no fixed order, so the
+  // retry repeats until the error names none of the droppable columns.
+  const droppable = [...DETAIL_AI_SELECTION_REDLIST_FIELDS, ...DETAIL_AI_SELECTION_FIELDS]
+  while (error) {
+    const fallback = _removeMissingObservationColumnsFromPatch(updatePatch, error, droppable)
+    if (!fallback.removed) break
+    updatePatch = fallback.patch
+    if (!Object.keys(updatePatch).length) return null
+    ;({ error } = await supabase
+      .from('observations')
+      .update(updatePatch)
+      .eq('id', currentObs.id)
+      .eq('user_id', state.user.id))
   }
 
   if (error) throw error
@@ -4585,6 +4606,90 @@ export function detailLocationPrecisionForSave(storedPrecision, obscuredChecked)
   return detailPrecisionIsObscured(storedPrecision) ? storedPrecision : 'fuzzed'
 }
 
+// The form controls `_save` reads, each mapped from a stored value exactly as
+// the page shows it and `_save` would write it back. An untouched control then
+// compares equal to its stored value, even where the control cannot represent
+// it (a null `uncertain`, a cloud `draft` visibility, a null precision).
+const DETAIL_FORM_SCALARS_FROM_OBSERVATION = {
+  // Single-line inputs drop line breaks from the value they are given.
+  location: obs => String(obs.location || '').replace(/[\r\n]/g, '').trim() || null,
+  habitat: obs => String(obs.habitat || '').replace(/[\r\n]/g, '').trim() || null,
+  notes: obs => String(obs.notes || '').trim() || null,
+  uncertain: obs => !!obs.uncertain,
+  visibility: obs => toCloudVisibility(normalizeVisibility(obs.visibility, 'public')),
+  is_draft: obs => obs.is_draft !== false,
+  location_precision: obs => detailLocationPrecisionForSave(
+    obs.location_precision, detailPrecisionIsObscured(obs.location_precision),
+  ),
+}
+
+/**
+ * The baseline a detail save diffs against (sync-integrity B1): the observation
+ * as loaded or last saved on this page, with each form control's column in the
+ * form's own representation. A column the page did not load stays absent, so
+ * the diff keeps writing it as before.
+ */
+export function detailSaveBaseline(obs) {
+  const source = obs || {}
+  const baseline = { ...source }
+  for (const [column, fromObservation] of Object.entries(DETAIL_FORM_SCALARS_FROM_OBSERVATION)) {
+    if (Object.prototype.hasOwnProperty.call(source, column)) baseline[column] = fromObservation(source)
+  }
+  return baseline
+}
+
+function _pickColumns(source, columns) {
+  const picked = {}
+  for (const column of columns) {
+    if (Object.prototype.hasOwnProperty.call(source || {}, column)) picked[column] = source[column]
+  }
+  return picked
+}
+
+/** Whether `proposed` changes any of `columns` against `baseline`. */
+function _changesAny(baseline, proposed, columns) {
+  return Object.keys(diffObservationScalars(baseline, _pickColumns(proposed, columns))).length > 0
+}
+
+/**
+ * The AI-selection and Red List columns follow the name: when a save changes
+ * the name, the values it proposes for them are sent even where they equal the
+ * loaded ones, so a cleared or replaced assessment is never left beside a
+ * different name written by someone else since the page loaded.
+ */
+function _withTaxonDependentColumns(changes, proposed) {
+  const out = { ...changes }
+  for (const column of [...OBSERVATION_AI_SELECTION_GROUP, ...OBSERVATION_RED_LIST_GROUP]) {
+    if (Object.prototype.hasOwnProperty.call(proposed || {}, column)) out[column] = proposed[column]
+  }
+  return out
+}
+
+/**
+ * The privacy columns as the server holds them now, for the publish notice: a
+ * privacy change writes the whole triple, so the notice must judge the
+ * transition the server will actually make, not the one from the row as
+ * loaded. Falls back to the loaded values when the read fails.
+ */
+async function _loadDetailPrivacyState(obs) {
+  const loaded = _pickColumns(
+    { visibility: obs?.visibility, is_draft: obs?.is_draft, location_precision: obs?.location_precision },
+    OBSERVATION_PRIVACY_GROUP,
+  )
+  try {
+    const { data, error } = await supabase
+      .from('observations')
+      .select(OBSERVATION_PRIVACY_GROUP.join(', '))
+      .eq('id', obs.id)
+      .eq('user_id', state.user.id)
+      .maybeSingle()
+    if (error || !data) return loaded
+    return { ...loaded, ..._pickColumns(data, OBSERVATION_PRIVACY_GROUP) }
+  } catch {
+    return loaded
+  }
+}
+
 export function __setDetailPublishTestState({ obs = null, isOwner = true, publishNoticeOptions = {} } = {}) {
   currentObs = obs
   currentObsIsOwner = isOwner
@@ -4594,6 +4699,14 @@ export function __setDetailPublishTestState({ obs = null, isOwner = true, publis
 
 export function __saveDetailForTests() {
   return _save()
+}
+
+export function __persistDetailAiSelectionForTests(selectionState) {
+  return _persistDetailAiSelection(selectionState)
+}
+
+export function __getDetailObservationForTests() {
+  return currentObs
 }
 
 function _restoreDetailPublishControls(obs) {
@@ -4619,6 +4732,10 @@ async function _save() {
   const btn = document.getElementById('detail-save-btn')
   btn.disabled = true
 
+  // Sync-integrity B1: the form's scalar values. The AI-selection and Red List
+  // columns are no longer copied in from `currentObs`: echoing the row as
+  // loaded reverted any desktop change that landed while the page was open.
+  // They are added below only by the branches that change them.
   const patch = {
     location:   document.getElementById('detail-location').value.trim()  || null,
     habitat:    document.getElementById('detail-habitat').value.trim()   || null,
@@ -4627,14 +4744,10 @@ async function _save() {
     visibility: toCloudVisibility(document.querySelector('input[name="detail-vis"]:checked')?.value || 'public'),
     is_draft: document.getElementById('detail-draft')?.checked !== false,
     location_precision: detailLocationPrecisionForSave(currentObs.location_precision, document.getElementById('detail-obscured')?.checked),
-    ai_selected_service: currentObs.ai_selected_service || null,
-    ai_selected_taxon_id: currentObs.ai_selected_taxon_id || null,
-    ai_selected_scientific_name: currentObs.ai_selected_scientific_name || null,
-    ai_selected_probability: currentObs.ai_selected_probability ?? null,
-    ai_selected_at: currentObs.ai_selected_at || null,
-    red_list_category: currentObs.red_list_category ?? null,
-    red_list_categories_json: currentObs.red_list_categories_json ?? null,
   }
+  // The version the user edited, as the form showed it. Taken before the
+  // identification RPC updates `currentObs`.
+  const editBaseline = detailSaveBaseline(currentObs)
 
   const taxonInputValue = document.getElementById('detail-taxon-input').value.trim()
   const currentDisplayName = formatDisplayName(
@@ -4701,19 +4814,21 @@ async function _save() {
   // Publish notice: shown before anything is written whenever this save makes
   // the observation public and not a draft. Cancel writes nothing and puts
   // the draft/visibility controls back to the saved state.
-  const publishConfirmed = await confirmPublishIfNeeded(
-    {
-      visibility: currentObs.visibility,
-      is_draft: currentObs.is_draft,
-      location_precision: currentObs.location_precision,
-    },
-    patch,
-    { when: 'save', ...detailPublishNoticeOptions, loadFacts: () => loadExistingObservationFacts({
-      client: supabase,
-      observationId: currentObs.id,
-      userId: state.user.id,
-    }) },
-  )
+  // Sync-integrity B1: a save that changes no privacy control writes no
+  // privacy column, so it cannot publish. One that does writes the whole
+  // triple, judged against the server's current values.
+  let publishConfirmed = true
+  if (_changesAny(editBaseline, patch, OBSERVATION_PRIVACY_GROUP)) {
+    publishConfirmed = await confirmPublishIfNeeded(
+      await _loadDetailPrivacyState(currentObs),
+      patch,
+      { when: 'save', ...detailPublishNoticeOptions, loadFacts: () => loadExistingObservationFacts({
+        client: supabase,
+        observationId: currentObs.id,
+        userId: state.user.id,
+      }) },
+    )
+  }
   if (!publishConfirmed) {
     _restoreDetailPublishControls(currentObs)
     btn.disabled = false
@@ -4722,6 +4837,7 @@ async function _save() {
 
   let updatePatch = { ...patch }
   let error = null
+  let nameChanged = false
   try {
     if (identityWarranted) {
       const identification = await _applyDetailIdentification({
@@ -4730,6 +4846,7 @@ async function _save() {
         nameColumns: patch,
       })
       if (identification.nameWritten) {
+        nameChanged = _changesAny(editBaseline, patch, DETAIL_AI_SELECTION_TAXON_FIELDS)
         for (const field of DETAIL_AI_SELECTION_TAXON_FIELDS) delete updatePatch[field]
       }
     }
@@ -4743,24 +4860,35 @@ async function _save() {
     return
   }
 
-  // The remaining columns are independent of identity (location, notes, GPS,
-  // provider history, red list). Compatibility retries drop only the columns an
-  // older deployment lacks.
-  {
+  // The remaining columns are independent of identity (location, notes,
+  // provider history, red list). Sync-integrity B1: only the columns that
+  // differ from the version the user edited are sent, and a save that changed
+  // none of them sends no PATCH at all. Compatibility retries drop only the
+  // columns an older deployment lacks.
+  updatePatch = diffObservationScalars(editBaseline, updatePatch)
+  if (nameChanged) updatePatch = _withTaxonDependentColumns(updatePatch, patch)
+  if (Object.keys(updatePatch).length) {
     let result = await supabase
       .from('observations')
       .update(updatePatch)
       .eq('id', currentObs.id)
       .eq('user_id', state.user.id)
-    for (const fields of [
-      DETAIL_AI_SELECTION_REDLIST_FIELDS,
-      DETAIL_AI_SELECTION_FIELDS,
-      ['is_draft', 'location_precision'],
-    ]) {
-      if (!result.error) break
-      const fallback = _removeMissingObservationColumnsFromPatch(updatePatch, result.error, fields)
-      if (!fallback.removed) continue
+    // PostgREST names one missing column per error, in no fixed order, so the
+    // retry repeats until the error names none of the droppable columns.
+    const droppable = [
+      ...DETAIL_AI_SELECTION_REDLIST_FIELDS,
+      ...DETAIL_AI_SELECTION_FIELDS,
+      'is_draft',
+      'location_precision',
+    ]
+    while (result.error) {
+      const fallback = _removeMissingObservationColumnsFromPatch(updatePatch, result.error, droppable)
+      if (!fallback.removed) break
       updatePatch = fallback.patch
+      if (!Object.keys(updatePatch).length) {
+        result = { error: null }
+        break
+      }
       result = await supabase
         .from('observations')
         .update(updatePatch)
@@ -4768,6 +4896,7 @@ async function _save() {
         .eq('user_id', state.user.id)
     }
     error = result.error
+    if (!error) currentObs = { ...currentObs, ...updatePatch }
   }
 
   btn.disabled = false
