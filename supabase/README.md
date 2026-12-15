@@ -47,20 +47,28 @@ Local-only adjustments the script makes on its test stack:
   (42501) is unchanged; only the hint text is dropped. No test checks it.
 - `pgtap` is installed before the SQL files run, as `supabase test db` does.
 
-Known failures are listed in `KNOWN_FAILURES` at the top of the script with
-the reason; they still run, are reported as `XFAIL`, and the run fails if one
-starts passing so the entry gets removed. Today:
+Known failures are listed in `KNOWN_FAILURES` at the top of the script, each
+with the signature of its failure and the reason. An entry matches by file name
+and by failure: the file must fail, its log must contain the signature, and
+every failing pgTAP result must match it. A known-failing file that fails in
+any other way is an ordinary `FAIL`, so a new regression in that file is not
+hidden behind the known one. Matching files are reported as `XFAIL`, and the
+run fails if one starts passing so the entry gets removed. A file stops at its
+first failed check, so a known failure should be its file's last check (the
+checks after it do not run). Today:
 
 - `public_observation_point_prep_test.sql`: migration `20260721120000`
   re-created `get_public_observation` without the `Not_set` filter that
   `20260716140000` added for per-point `contrastMethod`, `mountReagent` and
-  `stainReagent`, so the RPC returns `"Not_set"` for those keys.
+  `stainReagent`, so the RPC returns `"Not_set"` for those keys. That check
+  is the file's last, so its other checks still run.
 - `reference_client_capability_rollback_test.sh`,
   `reference_client_devices_clear_stale_test.sh` and
   `shared_reference_backfill_migration_test.sh`: written while their stage
   was the newest migration; later migrations (`20261002150000`,
   `20261026180718`, `20261125210000`) changed the state they compare against.
-  They need rewriting, or retiring, to run at today's head.
+  They need rewriting, or retiring, to run at today's head; until then the
+  checks after their known failure do not run.
 
 The `*.test.ts` files here are Deno tests of edge-function code and
 `tests/js/*.test.js` are Node tests (`npm test`, CI); neither needs the

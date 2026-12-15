@@ -52,16 +52,26 @@ cd "$ROOT" || exit 2
 PROJECT_ID="${SPORELY_DBTEST_PROJECT_ID:-sporely-web-dbtest}"
 BASE="${SPORELY_DBTEST_PORT_BASE:-55320}"
 
-# Files that fail on a fresh reset for a reason that is not local-only. Each
-# entry is reported as XFAIL; if it passes, the run fails so the entry gets
-# removed. Format: "<file name>|<reason>".
+# Files that fail on a fresh reset for a reason that is not local-only.
+# Format: "<file name>|<signature>|<reason>". The signature is an extended
+# regular expression (grep -E, without "|") for the known failure's own
+# message. An entry matches by file name AND by failure: the file must fail,
+# its log must contain the signature, and if it prints TAP results every
+# "not ok" line must match the signature. A file that fails any other way is a plain FAIL, so a
+# new regression in a known-failing file is not reported as XFAIL. If the file
+# passes, the run fails so the entry gets removed.
+# A file stops at its first failed check (a DO block raises, a shell test
+# exits), so the checks after a known failure do not run: keep the known
+# failure the last check of its file, or isolate it in a file of its own.
 KNOWN_FAILURES=(
-  "public_observation_point_prep_test.sql|20260721120000 re-created get_public_observation without the 20260716140000 Not_set filter for per-point contrastMethod/mountReagent/stainReagent; the test still expects the keys stripped"
+  "public_observation_point_prep_test.sql|^ERROR:  image C point should have all prep keys stripped, got .*\"contrastMethod\": \"Not_set\"|20260721120000 re-created get_public_observation without the 20260716140000 Not_set filter for per-point contrastMethod/mountReagent/stainReagent; the test still expects the keys stripped (its last check)"
   # The three below were written while their stage was the newest migration
-  # and cannot pass at today's head without being rewritten.
-  "reference_client_capability_rollback_test.sh|the pre-stage fingerprint predates 20261002150000 (policy reference_curated_forks_contribution_reader_select), and reference_client_capability_test.sql now expects the 20261026180718 single-user behaviour, so it fails on a reset to 20261002120000 as well"
-  "reference_client_devices_clear_stale_test.sh|since 20261026180718 private.reference_creation_blocked_by_older_client always returns false, so the guard the operator script clears never blocks; passes on a reset to 20261002120000"
-  "shared_reference_backfill_migration_test.sh|after its reset to 20261001091940 it runs migration up to the head, and the 20261125210000 precondition refuses its fixture contributions (accounts without a finished profile); it also expects 20261001113007 to be the newest migration"
+  # and cannot pass at today's head without being rewritten. Each stops at its
+  # known failure, so the checks after it do not run (tracked for rewriting
+  # or retirement).
+  "reference_client_capability_rollback_test.sh|^FAIL: rollback state differs from pre-stage$|the pre-stage fingerprint predates 20261002150000 (policy reference_curated_forks_contribution_reader_select), and reference_client_capability_test.sql now expects the 20261026180718 single-user behaviour, so it fails on a reset to 20261002120000 as well"
+  "reference_client_devices_clear_stale_test.sh|^FAIL: guard should block$|since 20261026180718 private.reference_creation_blocked_by_older_client always returns false, so the guard the operator script clears never blocks; passes on a reset to 20261002120000"
+  "shared_reference_backfill_migration_test.sh|^FAIL: migration up failed$|after its reset to 20261001091940 it runs migration up to the head, and the 20261125210000 precondition refuses its fixture contributions (accounts without a finished profile); it also expects 20261001113007 to be the newest migration"
 )
 
 SQL_ONLY=0
@@ -222,12 +232,21 @@ take_crashes() { # sets NEW_CRASHES to the crashes since the mark, moves the mar
   CRASH_MARK="$now"
 }
 
-known_reason() {
+known_entry() { # <file name>: prints "<signature>|<reason>" of its entry
   local entry
   for entry in "${KNOWN_FAILURES[@]}"; do
     [ "${entry%%|*}" = "$1" ] && { echo "${entry#*|}"; return 0; }
   done
   return 1
+}
+
+# <log> <signature>: the failure in the log is the known one. The log holds the
+# signature, and every failing TAP result (if any) matches it.
+known_failure_matches() {
+  grep -Eq -- "$2" "$1" || return 1
+  local other
+  other="$(grep -E '^not ok [0-9]+' "$1" | grep -v '# TODO' | grep -Evc -- "$2")"
+  [ "$other" = 0 ]
 }
 
 PASS=0; FAIL=0; XFAIL=0; XPASS=0
@@ -243,13 +262,19 @@ record() { # <file> <ok 0|1> <detail> <log> [crashes]
     sed 's/^/      | /' "$4" | tail -15
     return
   fi
-  if reason="$(known_reason "$name")"; then
+  local entry signature
+  if entry="$(known_entry "$name")"; then
+    signature="${entry%%|*}"; reason="${entry#*|}"
     if [ "$2" = 1 ]; then
       XPASS=$((XPASS + 1)); FAILED_FILES+=("$name (known failure now passes: remove it from KNOWN_FAILURES)")
       printf 'XPASS %s\n' "$name"
-    else
+    elif known_failure_matches "$4" "$signature"; then
       XFAIL=$((XFAIL + 1))
       printf 'XFAIL %s  (%s)\n' "$name" "$reason"
+    else
+      FAIL=$((FAIL + 1)); FAILED_FILES+=("$name (a known-failing file failed in another way)")
+      printf 'FAIL  %s  %s; not its known failure /%s/\n' "$name" "$3" "$signature"
+      sed 's/^/      | /' "$4" | tail -15
     fi
     return
   fi
