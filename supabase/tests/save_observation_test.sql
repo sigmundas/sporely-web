@@ -351,7 +351,7 @@ SELECT is((SELECT count(*)::int FROM pg_proc p
               AND (p.proname LIKE 'save_observation%' OR p.proname LIKE 'save_writer%'
                    OR p.proname IN ('observation_column_dispositions', 'observations_row_version',
                                     'purge_observation_save_receipt_images'))),
-          26, 'the private D1 functions checked above are all there (26)');
+          27, 'the private D1 functions checked above are all there (27)');
 
 -- The two private tables: RLS on, no policy, no privilege for any API role.
 SELECT ok((SELECT relrowsecurity FROM pg_class WHERE oid = t::regclass), t || ' has RLS enabled')
@@ -368,6 +368,18 @@ SELECT ok(NOT has_table_privilege(r, t, p), t || ': ' || r || ' has no ' || p)
 SELECT ok(NOT has_table_privilege(r, t, 'TRIGGER'), t || ': ' || r || ' has no TRIGGER')
   FROM unnest(ARRAY['public.observations', 'public.observation_images', 'public.spore_measurement_mosaics']) t,
        unnest(ARRAY['anon', 'authenticated']) r;
+
+-- The complete trigger definitions on the tables a save writes are the
+-- reviewed set (the migration refuses to install otherwise). A change to a
+-- trigger on these tables must update this value and the migration's.
+SELECT is(private.save_observation_trigger_fingerprint(), 'c61e68c3201c98b4390ecb692837af57',
+          'the triggers on the tables a save writes are exactly the reviewed set');
+CREATE FUNCTION pg_temp.always_true(bigint) RETURNS boolean LANGUAGE sql AS $$ SELECT true $$;
+CREATE TRIGGER a_test_predicate BEFORE UPDATE ON public.spore_measurement_mosaics
+  FOR EACH ROW WHEN (pg_temp.always_true(NEW.id)) EXECUTE FUNCTION public.set_updated_at();
+SELECT isnt(private.save_observation_trigger_fingerprint(), 'c61e68c3201c98b4390ecb692837af57',
+            'a trusted trigger function with an unexpected WHEN predicate changes the fingerprint');
+DROP TRIGGER a_test_predicate ON public.spore_measurement_mosaics;
 
 -- Calls the ACL refuses before the function runs.
 SELECT is(pg_temp.save(NULL, 99140001, 1, pg_temp.m(1), '{}', p_role => 'anon') ->> 'error', '42501',
@@ -693,13 +705,22 @@ SELECT is((SELECT media_version FROM public.observation_images WHERE observation
 -- cascade, for images and mosaics.
 INSERT INTO public.spore_measurement_mosaics (observation_id, user_id, storage_key, width_px, height_px, tile_size_px)
 VALUES (99140012, '00000000-0000-4000-8000-0000000d1a02', '00000000-0000-4000-8000-0000000d1a02/mosaic-d1.png', 10, 10, 10);
+INSERT INTO public.observation_images (observation_id, user_id, image_type) VALUES
+  (99140012, '00000000-0000-4000-8000-0000000d1a02', 'microscope');
 SELECT set_config('sporely.save_observation_user', '00000000-0000-4000-8000-0000000d1a01', true);
 UPDATE public.observations SET user_id = pg_temp.a() WHERE id = 99140012;
 SELECT set_config('sporely.save_observation_user', '', true);
-SELECT is((SELECT media_version FROM public.observation_images WHERE observation_id = 99140012), 3::bigint,
-          'a pre-set marker does not narrow an ownership transfer: the image is bumped');
+SELECT is((SELECT string_agg(media_version::text, ',' ORDER BY user_id) FROM public.observation_images WHERE observation_id = 99140012),
+          '3,2', 'a pre-set marker does not narrow an ownership transfer: both owners'' images are bumped');
 SELECT is((SELECT media_version FROM public.spore_measurement_mosaics WHERE observation_id = 99140012), 2::bigint,
           'and the previous owner''s mosaic is bumped too');
+-- A hand-set marker naming the owner does not narrow a trusted visibility
+-- change either: only the marker a save sets for its own UPDATE does.
+SELECT set_config('sporely.save_observation_user', '00000000-0000-4000-8000-0000000d1a01', true);
+UPDATE public.observations SET visibility = 'friends' WHERE id = 99140012;
+SELECT set_config('sporely.save_observation_user', '', true);
+SELECT is((SELECT string_agg(media_version::text, ',' ORDER BY user_id) FROM public.observation_images WHERE observation_id = 99140012),
+          '4,3', 'a trusted visibility change with a hand-set marker still bumps the foreign child');
 -- Every trigger on a table a save writes runs a function owned by a trusted
 -- role (the migration refuses to install otherwise).
 SELECT is(
@@ -864,6 +885,12 @@ SELECT is(pg_temp.save(pg_temp.a(), 99140002, pg_temp.ver(99140002), pg_temp.m(5
 SELECT is((SELECT ROW(selected_sporely_taxon_id, taxon_identity_state, taxon_identity_source_system, genus, species, species_guess)::text
              FROM public.observations WHERE id = 99140002),
           '(,,,Xerula,,)', 'clear empties concept, state and tuple; species_guess is NULL without a species');
+
+-- Whitespace-only name parts give no species_guess.
+SELECT is(pg_temp.save(pg_temp.a(), 99140002, pg_temp.ver(99140002), pg_temp.m(156),
+  '{"red_list_category": null, "red_list_categories_json": null}',
+  '{"action": "clear", "genus": "\t", "species": "edulis", "common_name": null}') ->> 'status', 'updated', 'clear with a tab-only genus');
+SELECT is((SELECT species_guess FROM public.observations WHERE id = 99140002), NULL, 'gives a NULL species_guess');
 
 -- A legacy guess-only row keeps its guess when no identity operation runs.
 UPDATE public.observations SET species_guess = 'Legacy guess' WHERE id = 99140002;
