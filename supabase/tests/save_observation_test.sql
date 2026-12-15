@@ -190,6 +190,7 @@ GRANT ALL ON r TO authenticated, anon, service_role;
 
 -- Owner shorthand.
 CREATE FUNCTION pg_temp.a() RETURNS uuid LANGUAGE sql AS $$ SELECT '00000000-0000-4000-8000-0000000d1a01'::uuid $$;
+GRANT EXECUTE ON FUNCTION pg_temp.a() TO authenticated, anon, service_role;
 
 -- ===========================================================================
 -- §2. The version column and trigger.
@@ -258,11 +259,24 @@ UPDATE public.observations SET spore_statistics = '{"b": 1, "a": 2}' WHERE id = 
 UPDATE public.observations SET spore_statistics = '{"a": 2, "b": 1}' WHERE id = 99140004;
 SELECT is(pg_temp.ver(99140004), 4::bigint, 'JSON is compared by value: a reordered object does not bump');
 
+-- Native comparison: SQL NULL and JSON null differ; floats compare as floats
+-- even when they print alike.
+UPDATE public.observations SET spore_statistics = NULL WHERE id = 99140004;
+SELECT pg_temp.ver(99140004) AS before_null \gset
+UPDATE public.observations SET spore_statistics = 'null'::jsonb WHERE id = 99140004;
+SELECT is(pg_temp.ver(99140004), (:before_null + 1)::bigint, 'SQL NULL to JSON null bumps row_version');
+UPDATE public.observations SET auto_threshold = 1 WHERE id = 99140004;
+SELECT pg_temp.ver(99140004) AS before_float \gset
+SET LOCAL extra_float_digits = 0;
+UPDATE public.observations SET auto_threshold = 1.0000000000000002::double precision WHERE id = 99140004;
+SET LOCAL extra_float_digits = 1;
+SELECT is(pg_temp.ver(99140004), (:before_float + 1)::bigint, 'a float change that prints alike still bumps row_version');
+
 -- Replica mode: only ENABLE ALWAYS triggers fire, and the version still moves.
 SET LOCAL session_replication_role = replica;
 UPDATE public.observations SET notes = 'v-replica' WHERE id = 99140004;
 SET LOCAL session_replication_role = origin;
-SELECT is(pg_temp.ver(99140004), 5::bigint, 'a replica-mode UPDATE still bumps row_version');
+SELECT is(pg_temp.ver(99140004), (:before_float + 2)::bigint, 'a replica-mode UPDATE still bumps row_version');
 
 -- Column coverage (§1): every physical column has exactly one disposition.
 SELECT is(
@@ -277,11 +291,12 @@ SELECT is(
   ARRAY(SELECT DISTINCT disposition FROM private.observation_column_dispositions() ORDER BY 1),
   ARRAY['derived', 'geography', 'identity', 'outside', 'point', 'scalar', 'server'],
   'dispositions come from the fixed set');
--- The trigger's literal unversioned list equals the server/outside rows.
+-- The trigger's literal unversioned list (the columns it copies from OLD)
+-- equals the server/outside rows.
 SELECT is(
   ARRAY(SELECT m[1] FROM regexp_matches(
-          substring((SELECT prosrc FROM pg_proc WHERE oid = 'private.observations_row_version()'::regprocedure)
-                    FROM 'ARRAY\[(.*?)\]'), '''([a-z_0-9]+)''', 'g') m ORDER BY 1),
+          (SELECT prosrc FROM pg_proc WHERE oid = 'private.observations_row_version()'::regprocedure),
+          'v\.([a-z_0-9]+) := OLD\.', 'g') m ORDER BY 1),
   ARRAY(SELECT column_name FROM private.observation_column_dispositions()
          WHERE disposition IN ('server', 'outside') ORDER BY 1),
   'the version trigger skips exactly the server-owned and outside columns');
@@ -335,7 +350,7 @@ SELECT is((SELECT count(*)::int FROM pg_proc p
               AND (p.proname LIKE 'save_observation%' OR p.proname LIKE 'save_writer%'
                    OR p.proname IN ('observation_column_dispositions', 'observations_row_version',
                                     'purge_observation_save_receipt_images'))),
-          21, 'the private D1 functions checked above are all there (21)');
+          25, 'the private D1 functions checked above are all there (25)');
 
 -- The two private tables: RLS on, no policy, no privilege for any API role.
 SELECT ok((SELECT relrowsecurity FROM pg_class WHERE oid = t::regclass), t || ' has RLS enabled')
@@ -444,18 +459,43 @@ SELECT is((SELECT original_status || '/' || COALESCE(acknowledged_image::text, '
 SELECT is(pg_temp.admitted(pg_temp.a()), 2, 'no_change charges the budget');
 SELECT is(pg_temp.save(pg_temp.a(), 99140001, 2, pg_temp.m(23), '{}') ->> 'status', 'no_change', 'an empty save is no_change');
 
+-- Fingerprints compare values, not spellings; key presence still counts.
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, 2, pg_temp.m(140), '{"auto_threshold": 1, "date": "2026-12-02"}') ->> 'status', 'updated', 'a save with numbers and a date');
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, 2, pg_temp.m(140), '{"auto_threshold": 1.0, "date": "2026-12-02"}') ->> 'status', 'replay',
+          'the same request with 1.0 for 1 replays');
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, 3, pg_temp.m(141), '{"determination_method": 2.0}') ->> 'status', 'updated',
+          'an integral 2.0 is accepted for an integer column');
+SELECT is((SELECT determination_method FROM public.observations WHERE id = 99140001), 2, 'and stored as 2');
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, 4, pg_temp.m(142), '{}', NULL,
+  '{"op": "set_point", "latitude": 60.5, "longitude": 10.5, "altitude": null, "accuracy": null, "source": null, "status": null}') ->> 'status',
+  'updated', 'a set_point without country_code');
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, 4, pg_temp.m(142), '{}', NULL,
+  '{"op": "set_point", "latitude": 60.5, "longitude": 10.5, "altitude": null, "accuracy": null, "source": null, "status": null, "country_code": null}') ->> 'hint',
+  'mutation_id_reused', 'an explicit null country_code is a different request from an omitted one');
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, 5, pg_temp.m(143), '{}', NULL,
+  '{"op": "set_point", "latitude": 60.5, "longitude": 10.5, "altitude": null, "accuracy": 20000000, "source": null, "status": null}') ->> 'status',
+  'updated', 'a large accuracy that fits real is accepted');
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, 6, pg_temp.m(144), '{}', NULL,
+  '{"op": "set_point", "latitude": 60.5, "longitude": 10.5, "altitude": null, "accuracy": 1e-100, "source": null, "status": null}') ->> 'hint',
+  'invalid_input', 'an accuracy that underflows real is invalid_input');
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, 6, pg_temp.m(145), '{"spore_statistics": {"n": 1}}') ->> 'status', 'updated', 'spore_statistics set');
+UPDATE public.observations SET spore_statistics = 'null'::jsonb WHERE id = 99140001;
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, 8, pg_temp.m(146), '{"spore_statistics": null}') ->> 'status', 'updated',
+          'the RPC sees JSON null to SQL NULL as a change, not no_change');
+SELECT pg_temp.ver(99140001) AS v_core \gset
+
 -- A replay after a later edit carries the current row and the original image.
-SELECT is(pg_temp.save(pg_temp.a(), 99140001, 2, pg_temp.m(24), '{"notes": "n3"}') ->> 'status', 'updated', 'a later edit');
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, :v_core, pg_temp.m(24), '{"notes": "n3"}') ->> 'status', 'updated', 'a later edit');
 INSERT INTO r VALUES ('rp2', pg_temp.save(pg_temp.a(), 99140001, 1, pg_temp.m(20), '{"notes": "n1", "uncertain": true}'));
 SELECT is((SELECT (v #>> '{row,notes}') || '/' || (v #>> '{original,acknowledged_image,notes}') FROM r WHERE k = 'rp2'),
           'n3/n1', 'a replay shows the current row beside the original image');
 
 -- The AI selection group and the assessment pair.
-SELECT is(pg_temp.save(pg_temp.a(), 99140001, 3, pg_temp.m(25),
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, pg_temp.ver(99140001), pg_temp.m(25),
   '{"ai_selected_service": "s", "ai_selected_taxon_id": "1", "ai_selected_scientific_name": "Amanita muscaria", "ai_selected_probability": 0.5, "ai_selected_at": "2026-12-14T10:00:00Z"}') ->> 'status',
   'updated', 'the complete AI selection is accepted');
 SELECT is((SELECT genus FROM public.observations WHERE id = 99140001), NULL, 'an AI suggestion is never promoted into a name');
-SELECT is(pg_temp.save(pg_temp.a(), 99140001, 4, pg_temp.m(26),
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, pg_temp.ver(99140001), pg_temp.m(26),
   '{"red_list_category": "LC", "red_list_categories_json": {"NO": "LC"}}') ->> 'status',
   'updated', 'the complete assessment is accepted without an identity operation');
 
@@ -463,7 +503,7 @@ SELECT is(pg_temp.save(pg_temp.a(), 99140001, 4, pg_temp.m(26),
 CREATE FUNCTION pg_temp.skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
 CREATE TRIGGER a_test_skip BEFORE UPDATE ON public.observations
   FOR EACH ROW WHEN (NEW.notes = 'skip me') EXECUTE FUNCTION pg_temp.skip_row();
-SELECT is(pg_temp.save(pg_temp.a(), 99140001, 5, pg_temp.m(27), '{"notes": "skip me"}') - 'message',
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, pg_temp.ver(99140001), pg_temp.m(27), '{"notes": "skip me"}') - 'message',
           '{"error": "P0001", "hint": "sporely_save_suppressed"}', 'a row skipped by another trigger: sporely_save_suppressed');
 SELECT ok(NOT EXISTS (SELECT 1 FROM private.observation_save_receipts WHERE mutation_id = pg_temp.m(27)),
           'a suppressed save records nothing');
@@ -495,12 +535,14 @@ SELECT is(pg_temp.pred(w.who, w.headers), w.expected, 'predicate agrees with the
   FROM wc w;
 
 -- Banned and deleting at once: suspended comes first, for both paths.
+SELECT pg_temp.request(NULL, NULL);
 UPDATE public.profiles SET is_banned = true WHERE id = '00000000-0000-4000-8000-0000000d1a04';
 SELECT is(pg_temp.dml('00000000-0000-4000-8000-0000000d1a04', '{"user-agent": "Mozilla/5.0"}',
             'UPDATE public.observations SET notes = notes || ''+'' WHERE id = 99140041'),
           '42501:sporely_account_suspended', 'direct UPDATE: banned and deleting gives suspended');
 SELECT is(pg_temp.pred('00000000-0000-4000-8000-0000000d1a04', '{"user-agent": "Mozilla/5.0"}'),
           '42501:sporely_account_suspended', 'predicate: banned and deleting gives suspended');
+SELECT pg_temp.request(NULL, NULL);
 UPDATE public.profiles SET is_banned = false WHERE id = '00000000-0000-4000-8000-0000000d1a04';
 
 -- A user with no profile row (only the predicate can see one: observations
@@ -533,6 +575,50 @@ SELECT is(pg_temp.save(pg_temp.a(), 99140004, pg_temp.ver(99140004), pg_temp.m(3
           'updated', 'a sync-key desktop (identity 3) may save');
 SELECT ok(NOT EXISTS (SELECT 1 FROM private.observation_save_receipts WHERE mutation_id IN (pg_temp.m(30), pg_temp.m(31), pg_temp.m(32), pg_temp.m(33))),
           'writer refusals record nothing');
+
+-- The sync-identity guard's rule 2, mirrored: a row with both keys.
+SELECT pg_temp.request(NULL, NULL);
+INSERT INTO public.observations (id, user_id, date, sync_key, desktop_id) OVERRIDING SYSTEM VALUE
+VALUES (99140009, pg_temp.a(), '2026-12-01', 'd1000000-0000-4000-8000-00000000a001', 77);
+SELECT is(pg_temp.dml(pg_temp.a(), '{"user-agent": "Mozilla/5.0"}', 'UPDATE public.observations SET notes = ''x'' WHERE id = 99140009'),
+          'P0001:sporely_sync_identity_refused', 'direct UPDATE of a row with sync_key and desktop_id is refused');
+SELECT pg_temp.admitted(pg_temp.a()) AS before_dual \gset
+SELECT is(pg_temp.save(pg_temp.a(), 99140009, 1, pg_temp.m(36), '{"notes": "x"}') - 'message',
+          '{"error": "P0001", "hint": "sporely_sync_identity_refused"}', 'the RPC gives the same answer');
+SELECT ok(NOT EXISTS (SELECT 1 FROM private.observation_save_receipts WHERE mutation_id = pg_temp.m(36)), 'nothing recorded');
+SELECT is(pg_temp.admitted(pg_temp.a()), :before_dual, 'nothing charged');
+
+-- A legacy child owned by someone else: a visibility save neither fails nor
+-- touches it, as an authenticated PATCH would not (RLS).
+SELECT pg_temp.request(NULL, NULL);
+INSERT INTO public.observation_images (observation_id, user_id, image_type) VALUES
+  (99140004, '00000000-0000-4000-8000-0000000d1a02', 'microscope'),
+  (99140004, '00000000-0000-4000-8000-0000000d1a01', 'microscope');
+SELECT is(pg_temp.save(pg_temp.a(), 99140004, pg_temp.ver(99140004), pg_temp.m(37), '{"visibility": "friends"}') ->> 'status',
+          'updated', 'a visibility save beside a foreign-owned child succeeds');
+SELECT is((SELECT string_agg(media_version::text, ',' ORDER BY user_id) FROM public.observation_images WHERE observation_id = 99140004),
+          '2,1', 'the owner''s child is bumped, the foreign child is not');
+SELECT is(pg_temp.save(pg_temp.a(), 99140004, pg_temp.ver(99140004), pg_temp.m(38), '{"visibility": "public"}') ->> 'status',
+          'updated', 'and back');
+
+-- Precedence cases that distinguish the RPC from direct DML.
+SELECT is(pg_temp.dml('00000000-0000-4000-8000-0000000d1a08', '{"user-agent": "Mozilla/5.0"}',
+            'INSERT INTO public.observations (user_id, date) VALUES (''00000000-0000-4000-8000-0000000d1a08'', ''2026-12-01'')'),
+          '42501:sporely_account_suspended', 'a profile-less caller''s own INSERT reaches the ban trigger: suspended');
+SELECT is(pg_temp.dml('00000000-0000-4000-8000-0000000d1a05', '{"user-agent": "python-requests/2.31"}',
+            'UPDATE public.observations SET visibility = ''friends'' WHERE id = 99140151'),
+          '23514:sporely_privacy_quota', 'exception: direct DML from a braked client at quota answers the quota first');
+SELECT is(pg_temp.save('00000000-0000-4000-8000-0000000d1a05', 99140151, 1, pg_temp.m(39), '{"visibility": "private"}', NULL, NULL,
+                       '{"user-agent": "python-requests/2.31"}') ->> 'hint',
+          'sporely_upgrade_required', 'the RPC answers a braked client at quota with the upgrade refusal');
+SELECT is(pg_temp.save('00000000-0000-4000-8000-0000000d1a02', 99140021, 1, pg_temp.m(120), '{"notes": "before ban"}') ->> 'status', 'updated', 'a save before a ban');
+SELECT pg_temp.request(NULL, NULL);
+UPDATE public.profiles SET is_banned = true WHERE id = '00000000-0000-4000-8000-0000000d1a02';
+SELECT is(pg_temp.save('00000000-0000-4000-8000-0000000d1a02', 99140021, 1, pg_temp.m(120), '{"notes": "before ban"}') ->> 'hint',
+          'sporely_account_suspended', 'after a ban, even a replay is refused (writer checks come before replay)');
+SELECT is(pg_temp.receipts('00000000-0000-4000-8000-0000000d1a02'), 1::bigint, 'and the receipt count is unchanged');
+SELECT pg_temp.request(NULL, NULL);
+UPDATE public.profiles SET is_banned = false WHERE id = '00000000-0000-4000-8000-0000000d1a02';
 
 -- The privacy quota answers with its hint, through the RPC and directly.
 SELECT is(pg_temp.save('00000000-0000-4000-8000-0000000d1a05', 99140151, 1, pg_temp.m(35), '{"visibility": "private"}') - 'message',
@@ -707,6 +793,16 @@ SELECT is(pg_temp.save(pg_temp.a(), 99140003, 1, pg_temp.m(60), '{}', NULL, l) -
     '{"op": "annotate_point", "at": {"latitude": 60.1, "longitude": 10.1}, "pair": {"source": "manual"}}'
   ]::jsonb[]) l;
 
+-- Count the physical UPDATEs each save makes on this row.
+CREATE TEMP TABLE upd (n int);
+INSERT INTO upd VALUES (0);
+GRANT ALL ON upd TO authenticated, anon, service_role;
+CREATE FUNCTION pg_temp.count_upd() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN UPDATE upd SET n = n + 1; RETURN NULL; END $$;
+GRANT EXECUTE ON FUNCTION pg_temp.count_upd() TO authenticated, anon, service_role;
+CREATE TRIGGER a_test_count_upd AFTER UPDATE ON public.observations
+  FOR EACH ROW WHEN (NEW.id = 99140003) EXECUTE FUNCTION pg_temp.count_upd();
+
 -- An attributed horizontal move with a country.
 INSERT INTO r VALUES ('l1', pg_temp.save(pg_temp.a(), 99140003, pg_temp.ver(99140003), pg_temp.m(61), '{}', NULL,
   '{"op": "set_point", "latitude": 60.2, "longitude": 10.2, "altitude": null, "accuracy": null, "source": "device_gps", "status": "acquired", "country_code": "NO"}'));
@@ -718,6 +814,7 @@ SELECT is((SELECT (v #>> '{row,row_version}')::bigint FROM r WHERE k = 'l1'), pg
 SELECT is((SELECT acknowledged_row_version FROM private.observation_save_receipts WHERE mutation_id = pg_temp.m(61)), pg_temp.ver(99140003),
           'the receipt acknowledges the final version');
 SELECT is((SELECT v #>> '{row,location_source}' FROM r WHERE k = 'l1'), 'device_gps', 'the answer carries the reattached pair');
+SELECT is((SELECT n FROM upd), 2, 'an attributed move makes two UPDATEs: the move, then the reattachment');
 
 -- A move of unknown origin, without a country.
 SELECT is(pg_temp.save(pg_temp.a(), 99140003, pg_temp.ver(99140003), pg_temp.m(62), '{}', NULL,
@@ -751,10 +848,13 @@ SELECT is((SELECT ROW(gps_altitude, country_code, region_id)::text FROM public.o
 
 -- A pair-only change at the same point: the reattachment UPDATE is skipped.
 SELECT pg_temp.ver(99140003) AS before_pair \gset
+UPDATE upd SET n = 0;
 SELECT is(pg_temp.save(pg_temp.a(), 99140003, :before_pair, pg_temp.m(66), '{}', NULL,
   '{"op": "set_point", "latitude": 60.3, "longitude": 10.3, "altitude": 270, "accuracy": 5, "source": "image_exif", "status": "acquired"}') ->> 'status',
   'updated', 'a pair-only set_point');
-SELECT is(pg_temp.ver(99140003), (:before_pair + 1)::bigint, 'the pair survived the first UPDATE, so there was no second one');
+SELECT is(pg_temp.ver(99140003), (:before_pair + 1)::bigint, 'a pair-only change bumps once');
+SELECT is((SELECT n FROM upd), 1, 'the pair survived the first UPDATE, so there was no second one');
+DROP TRIGGER a_test_count_upd ON public.observations;
 
 -- annotate_point: pair, country, both; then refused after a move.
 SELECT is(pg_temp.save(pg_temp.a(), 99140003, pg_temp.ver(99140003), pg_temp.m(67), '{}', NULL,
@@ -811,6 +911,12 @@ SELECT is(pg_temp.save('00000000-0000-4000-8000-0000000d1a06', 99140061, 1, pg_t
   '{"red_list_category": "LC", "red_list_categories_json": {}}',
   '{"action": "set_sporely", "genus": "Amanita", "species": "muscaria", "common_name": null, "sporely_taxon_id": 991401}') ->> 'status',
   'updated', 'the first taxon change within the limit');
+-- Seed this actor's bucket for this minute and the next, so the second call is
+-- over the limit even if it lands in a new minute.
+INSERT INTO private.shared_reference_rate_buckets (actor_hash, window_started_at, request_count)
+SELECT encode(extensions.digest(convert_to('user:00000000-0000-4000-8000-0000000d1a06', 'UTF8'), 'sha256'), 'hex'), w, 1
+  FROM unnest(ARRAY[date_trunc('minute', clock_timestamp()), date_trunc('minute', clock_timestamp()) + interval '1 minute']) w
+ON CONFLICT (actor_hash, window_started_at) DO UPDATE SET request_count = GREATEST(private.shared_reference_rate_buckets.request_count, 1);
 INSERT INTO r VALUES ('rl', pg_temp.save('00000000-0000-4000-8000-0000000d1a06', 99140061, 2, pg_temp.m(81),
   '{"notes": "rate", "red_list_category": "LC", "red_list_categories_json": {}}',
   '{"action": "set_sporely", "genus": "Boletus", "species": "edulis", "common_name": null, "sporely_taxon_id": 991402}',
@@ -824,6 +930,14 @@ SELECT is((SELECT ROW(row_version, selected_sporely_taxon_id, notes, gps_latitud
           '(2,991401,n0,)', 'nothing of the save was written: not the taxon, the notes or the point');
 SELECT ok(NOT EXISTS (SELECT 1 FROM private.observation_save_receipts WHERE mutation_id = pg_temp.m(81)), 'no receipt');
 SELECT is(pg_temp.admitted('00000000-0000-4000-8000-0000000d1a06'), 1, 'the budget is not charged');
+-- The next call in the same transaction, without resetting the response
+-- settings first: an admitted save does not keep the earlier 429.
+SET LOCAL ROLE authenticated;
+SELECT is(public.save_observation(99140061, 2, pg_temp.m(82), '{"notes": "after 429"}') ->> 'status', 'updated',
+          'an admitted save after a 429 in the same transaction');
+RESET ROLE;
+SELECT is(current_setting('response.status', true), '200', 'its HTTP status is 200, not the earlier 429');
+SELECT is(current_setting('response.headers', true), '[]', 'and the earlier Retry-After is gone');
 UPDATE private.shared_reference_production_policy SET authenticated_requests_per_minute = 60;
 
 -- ===========================================================================
@@ -872,15 +986,28 @@ SELECT is((SELECT v #>> '{original,status}' FROM r WHERE k = 'old'), 'updated', 
 SELECT ok(NOT ((SELECT v FROM r WHERE k = 'old') -> 'original' ? 'acknowledged_image'), 'but without the expired image');
 SELECT is(pg_temp.settle(pg_temp.a(), 99140001, pg_temp.m(20)) #>> '{original,status}', 'updated',
           'settle of a 45-day-old save still finds its receipt, never abandoned');
-SELECT is(pg_temp.save('00000000-0000-4000-8000-0000000d1a02', 99140021, 1, pg_temp.m(96), '{"notes": "b"}') ->> 'status', 'updated', 'another owner saves');
+SELECT is(pg_temp.save('00000000-0000-4000-8000-0000000d1a02', 99140021, pg_temp.ver(99140021), pg_temp.m(96), '{"notes": "b"}') ->> 'status', 'updated', 'another owner saves');
 UPDATE private.observation_save_receipts SET created_at = now() - interval '40 days' WHERE mutation_id = pg_temp.m(96);
 SELECT is(pg_temp.save(pg_temp.a(), 99140005, 5, pg_temp.m(97), '{"notes": "b5"}') ->> 'status', 'updated', 'a save by the owner');
 SELECT is((SELECT COALESCE(acknowledged_image::text, 'none') || '/' || image_bytes FROM private.observation_save_receipts WHERE mutation_id = pg_temp.m(20)),
           'none/0', 'a receipt insert clears the caller''s expired image');
 SELECT is((SELECT COALESCE(acknowledged_image::text, 'none') || '/' || original_status FROM private.observation_save_receipts WHERE mutation_id = pg_temp.m(96)),
           'none/updated', 'and another owner''s expired image, keeping the receipt');
+-- Bounded batches: 150 expired images for each of two owners.
+INSERT INTO private.observation_save_receipts (user_id, mutation_id, observation_id, fingerprint, original_status,
+  identity_outcome, acknowledged_row_version, acknowledged_image, image_bytes, created_at)
+SELECT o.uid, gen_random_uuid(), o.obs, sha256(convert_to(g::text, 'UTF8')), 'updated', 'none', 1, '{"x": 1}', 8, now() - o.age - g * interval '1 second'
+  FROM generate_series(1, 150) g,
+       (VALUES (pg_temp.a(), 99140005::bigint, interval '40 days'),
+               ('00000000-0000-4000-8000-0000000d1a02'::uuid, 99140021::bigint, interval '60 days')) AS o(uid, obs, age);
+SELECT is(pg_temp.save(pg_temp.a(), 99140005, pg_temp.ver(99140005), pg_temp.m(98), '{"notes": "b6"}') ->> 'status', 'updated', 'a save with 300 expired images waiting');
+SELECT is((SELECT count(*)::int FROM private.observation_save_receipts WHERE user_id = pg_temp.a() AND acknowledged_image IS NOT NULL
+             AND created_at < now() - interval '30 days'), 50, 'the owner pass cleared exactly 100 of the caller''s');
+SELECT is((SELECT count(*)::int FROM private.observation_save_receipts WHERE user_id = '00000000-0000-4000-8000-0000000d1a02'
+             AND acknowledged_image IS NOT NULL AND created_at < now() - interval '30 days'), 50,
+          'the global pass cleared exactly the 100 oldest of anyone''s');
 UPDATE private.observation_save_receipts SET created_at = now() - interval '31 days' WHERE mutation_id = pg_temp.m(97);
-SELECT is(private.purge_observation_save_receipt_images(), 1, 'purge_observation_save_receipt_images clears the rest');
+SELECT is(private.purge_observation_save_receipt_images(), 101, 'purge_observation_save_receipt_images clears the rest');
 SELECT ok(EXISTS (SELECT 1 FROM private.observation_save_receipts WHERE mutation_id = pg_temp.m(97) AND acknowledged_image IS NULL),
           'the receipt itself stays');
 
@@ -910,8 +1037,57 @@ SELECT is(pg_temp.settle(pg_temp.a(), 99140002, pg_temp.m(47)) #>> '{original,st
 SELECT is(pg_temp.settle(pg_temp.a(), 99140002, pg_temp.m(47)) #>> '{original,release_id}', 'tax-2099.12.14-01',
           'with its release');
 SELECT is(pg_temp.settle(pg_temp.a(), 99140021, pg_temp.m(102)) ->> 'hint', 'not_owner', 'settle on another user''s row: not_owner');
+SELECT is(pg_temp.settle(pg_temp.a(), 99140002, pg_temp.m(101)) ->> 'hint', 'mutation_id_reused',
+          'settle of an updated id against another of the owner''s observations: mutation_id_reused');
+SELECT is(pg_temp.settle(pg_temp.a(), 99140002, pg_temp.m(100)) ->> 'hint', 'mutation_id_reused',
+          'settle of an abandoned id against another observation: mutation_id_reused');
+SELECT is(pg_temp.save('00000000-0000-4000-8000-0000000d1a02', 99140021, pg_temp.ver(99140021), pg_temp.m(101), '{"notes": "other owner"}') ->> 'status',
+          'updated', 'the same UUID is a different id for another owner');
 SELECT is(pg_temp.settle('00000000-0000-4000-8000-0000000d1a03', 99140031, pg_temp.m(103)) ->> 'hint', 'sporely_account_suspended',
           'settle applies the writer checks');
+
+-- ===========================================================================
+-- §10. Creation: an authenticated INSERT returns version 1; phase 2 runs
+-- against version 1; any other write in between makes it conflict.
+-- ===========================================================================
+
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.request(pg_temp.a(), '{"user-agent": "Mozilla/5.0"}');
+WITH o AS (
+  INSERT INTO public.observations (user_id, date, sync_key, notes, row_version)
+  VALUES (auth.uid(), '2026-12-03', 'd1000000-0000-4000-8000-00000000c001', 'created', 9)
+  RETURNING id, row_version)
+INSERT INTO r SELECT 'c1', to_jsonb(o) FROM o;
+WITH o AS (
+  INSERT INTO public.observations (user_id, date, sync_key, notes)
+  VALUES (auth.uid(), '2026-12-03', 'd1000000-0000-4000-8000-00000000c002', 'created')
+  RETURNING id, row_version)
+INSERT INTO r SELECT 'c2', to_jsonb(o) FROM o;
+WITH o AS (
+  INSERT INTO public.observations (user_id, date, sync_key, notes, region_id)
+  VALUES (auth.uid(), '2026-12-03', 'd1000000-0000-4000-8000-00000000c003', 'created', 'd1-no-r1')
+  RETURNING id, row_version)
+INSERT INTO r SELECT 'c3', to_jsonb(o) FROM o;
+RESET ROLE;
+SELECT is((SELECT (v ->> 'row_version')::int FROM r WHERE k = 'c1'), 1, 'an authenticated INSERT returns row_version 1, whatever it supplied');
+SELECT is(pg_temp.save(pg_temp.a(), (SELECT (v ->> 'id')::bigint FROM r WHERE k = 'c1'), 1, pg_temp.m(130),
+  '{"red_list_category": "LC", "red_list_categories_json": {}}',
+  '{"action": "set_sporely", "genus": "Boletus", "species": "edulis", "common_name": null, "sporely_taxon_id": 991402}') ->> 'status',
+  'updated', 'phase 2 against version 1 applies');
+SELECT is(pg_temp.save(pg_temp.a(), (SELECT (v ->> 'id')::bigint FROM r WHERE k = 'c2'), 1, pg_temp.m(131),
+  '{"red_list_category": "VU", "red_list_categories_json": {}}',
+  '{"action": "set_sporely", "genus": "Xerula", "species": "radicata", "common_name": null, "sporely_taxon_id": 991409}') ->> 'status',
+  'refused', 'a refused phase 2');
+SELECT is((SELECT ROW(row_version, genus, selected_sporely_taxon_id, red_list_category, species_guess)::text FROM public.observations
+            WHERE id = (SELECT (v ->> 'id')::bigint FROM r WHERE k = 'c2')),
+          '(1,,,,)', 'leaves identity, assessment and species_guess empty at version 1');
+UPDATE public.public_regions SET id = 'd1-no-r1b' WHERE id = 'd1-no-r1';
+SELECT is(pg_temp.ver((SELECT (v ->> 'id')::bigint FROM r WHERE k = 'c3')), 2::bigint,
+          'a region id cascade moves the version');
+SELECT is(pg_temp.save(pg_temp.a(), (SELECT (v ->> 'id')::bigint FROM r WHERE k = 'c3'), 1, pg_temp.m(132),
+  '{"red_list_category": "LC", "red_list_categories_json": {}}',
+  '{"action": "set_sporely", "genus": "Boletus", "species": "edulis", "common_name": null, "sporely_taxon_id": 991402}') ->> 'status',
+  'conflict', 'so the frozen version-1 phase 2 conflicts');
 
 -- ===========================================================================
 -- §6. Erasure.

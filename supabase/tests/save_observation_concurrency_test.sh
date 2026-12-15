@@ -21,6 +21,15 @@
 #      a taxon save on that observation: no deadlock (§3.7, FOR NO KEY UPDATE)
 #   7  REPEATABLE READ and SERIALIZABLE callers get
 #      sporely_requires_read_committed
+#   8  image cleanup with a candidate locked by another session: the save
+#      completes while the lock is held, skips that row, clears the others
+#   9  a caller's temporary types named like built-ins (pg_temp.jsonb, text,
+#      date, ...) are not picked up by D1's own code (search_path '' still
+#      searches pg_temp first for types, so every D1 body qualifies its types)
+#
+# Session A never holds its transaction for a fixed time: it waits at a
+# barrier (a row in race_barrier) that this script inserts only after it has
+# seen B waiting.
 #
 # Fixtures are COMMITTED (separate sessions need them), so run it only against
 # a freshly reset LOCAL database, as npm run test:db does:
@@ -38,20 +47,32 @@ U2=00000000-0000-4000-8000-0000000d1b02
 [ "$(P -c "select count(*) from public.taxonomy_v2_releases where release_id = 'tax-2099.12.15-01'")" = 0 ] \
   || fail "fixtures exist; run against a freshly reset local database"
 
+[ "$(P -c "select count(*) from auth.users where id in ('$U1', '$U2')")" = 0 ] \
+  || fail "fixture users exist; run against a freshly reset local database"
+[ "$(P -c "select to_regclass('public.race_barrier') is null")" = t ] || fail "race_barrier exists"
+
+# Removes only what this run created: its two users (their observations,
+# receipts and budgets cascade), their rate buckets, its release, and the
+# barrier table.
+CREATED=0
 cleanup() {
-  P >/dev/null 2>&1 <<SQL || true
+  [ "$CREATED" = 1 ] && P >/dev/null 2>&1 <<SQL || true
 DELETE FROM public.comments WHERE user_id IN ('$U1', '$U2');
 DELETE FROM public.observations WHERE user_id IN ('$U1', '$U2');
 DELETE FROM public.profiles WHERE id IN ('$U1', '$U2');
 DELETE FROM auth.users WHERE id IN ('$U1', '$U2');
-DELETE FROM private.shared_reference_rate_buckets;
+DELETE FROM private.shared_reference_rate_buckets
+ WHERE actor_hash IN (encode(extensions.digest(convert_to('user:$U1', 'UTF8'), 'sha256'), 'hex'),
+                      encode(extensions.digest(convert_to('user:$U2', 'UTF8'), 'sha256'), 'hex'));
 DELETE FROM public.taxonomy_v2_taxa WHERE release_id = 'tax-2099.12.15-01';
 DELETE FROM public.taxonomy_v2_concepts WHERE first_seen_release_id = 'tax-2099.12.15-01';
 DELETE FROM public.taxonomy_v2_releases WHERE release_id = 'tax-2099.12.15-01';
+DROP TABLE IF EXISTS public.race_barrier;
 SQL
   rm -rf "$LOG"
 }
 trap cleanup EXIT
+CREATED=1
 
 P >/dev/null <<SQL
 INSERT INTO auth.users (id, aud, role, email, raw_user_meta_data, created_at, updated_at) VALUES
@@ -70,6 +91,8 @@ INSERT INTO public.taxonomy_v2_concepts (sporely_taxon_id, first_seen_release_id
 INSERT INTO public.taxonomy_v2_taxa (release_id, sporely_taxon_id, genus, specific_epithet, canonical_scientific_name,
   taxon_rank, canonical_source_system, canonical_external_id)
 VALUES ('tax-2099.12.15-01', 991501, 'Amanita', 'muscaria', 'Amanita muscaria', 'species', 'test', 'a-1');
+CREATE TABLE public.race_barrier (name text PRIMARY KEY);
+GRANT SELECT ON public.race_barrier TO authenticated;
 INSERT INTO public.observations (id, user_id, date, visibility, is_draft, notes) OVERRIDING SYSTEM VALUE VALUES
   (99150001, '$U1', '2026-12-01', 'public', false, 'n0'),
   (99150002, '$U1', '2026-12-01', 'public', false, 'n0'),
@@ -109,32 +132,43 @@ wait_for_waiter() {
   return 1
 }
 
+# hold <name>: SQL that keeps the current transaction open until the barrier
+# <name> is released (at most 60 s, then the run fails).
+hold() {
+  echo "DO \$\$ BEGIN FOR i IN 1..600 LOOP EXIT WHEN EXISTS (SELECT 1 FROM public.race_barrier WHERE name = '$1'); PERFORM pg_sleep(0.1); END LOOP; IF NOT EXISTS (SELECT 1 FROM public.race_barrier WHERE name = '$1') THEN RAISE EXCEPTION 'barrier $1 never released'; END IF; END \$\$;"
+}
+release() { P -c "INSERT INTO public.race_barrier VALUES ('$1')" >/dev/null; }
+
 M1=00000000-0000-4000-9000-00000000d101
 M2=00000000-0000-4000-9000-00000000d102
 M5=00000000-0000-4000-9000-00000000d105
 
+BAR=case1
 # --- 1. One mutation id on two observations at once -------------------------
-{ as_user "$U1"; echo "BEGIN;"; save_sql "$U1" 99150001 1 "$M1" '{"notes": "a1"}'; echo "SELECT pg_sleep(2); COMMIT;"; } \
+{ as_user "$U1"; echo "BEGIN;"; save_sql "$U1" 99150001 1 "$M1" '{"notes": "a1"}'; hold "$BAR"; echo "COMMIT;"; } \
   | P >"$LOG/1a" 2>&1 &
 A=$!
 sleep 0.5
 { as_user "$U1"; save_sql "$U1" 99150002 1 "$M1" '{"notes": "b1"}'; } | P >"$LOG/1b" 2>&1 &
 B=$!
 wait_for_waiter "99150002, 1, " || fail "case 1: B did not wait on the mutation lock"
+release "$BAR"
 wait $A; wait $B || true
 grep -q '"status": "updated"' "$LOG/1a" || fail "case 1: A did not update: $(cat "$LOG/1a")"
 grep -q 'mutation_id_reused' "$LOG/1b" || fail "case 1: B was not refused as mutation_id_reused: $(cat "$LOG/1b")"
 [ "$(P -c "select notes from public.observations where id = 99150002")" = n0 ] || fail "case 1: B wrote"
 pass "1 one mutation id on two observations: the second waits, then mutation_id_reused"
 
+BAR=case2
 # --- 2. The same delivery twice at once --------------------------------------
-{ as_user "$U1"; echo "BEGIN;"; save_sql "$U1" 99150002 1 "$M2" '{"notes": "a2"}'; echo "SELECT pg_sleep(2); COMMIT;"; } \
+{ as_user "$U1"; echo "BEGIN;"; save_sql "$U1" 99150002 1 "$M2" '{"notes": "a2"}'; hold "$BAR"; echo "COMMIT;"; } \
   | P >"$LOG/2a" 2>&1 &
 A=$!
 sleep 0.5
 { as_user "$U1"; save_sql "$U1" 99150002 1 "$M2" '{"notes": "a2"}'; } | P >"$LOG/2b" 2>&1 &
 B=$!
 wait_for_waiter "$M2" || fail "case 2: B did not wait on the row lock"
+release "$BAR"
 wait $A; wait $B
 grep -q '"status": "updated"' "$LOG/2a" || fail "case 2: A did not update: $(cat "$LOG/2a")"
 grep -q '"status": "replay"' "$LOG/2b" || fail "case 2: B did not replay: $(cat "$LOG/2b")"
@@ -142,29 +176,33 @@ grep -q '"status": "replay"' "$LOG/2b" || fail "case 2: B did not replay: $(cat 
 [ "$(P -c "select count(*) from private.observation_save_receipts where mutation_id = '$M2'")" = 1 ] || fail "case 2: receipts"
 pass "2 the same delivery twice at once: one write, the second replays"
 
+BAR=case3
 # --- 3. Budget atomicity from an absent budget row ---------------------------
 [ "$(P -c "select count(*) from private.observation_save_budget where user_id = '$U2'")" = 0 ] || fail "case 3: budget row exists"
-{ as_user "$U2"; echo "BEGIN;"; save_sql "$U2" 99150011 1 00000000-0000-4000-9000-00000000d131 '{"notes": "a3"}'; echo "SELECT pg_sleep(2); COMMIT;"; } \
+{ as_user "$U2"; echo "BEGIN;"; save_sql "$U2" 99150011 1 00000000-0000-4000-9000-00000000d131 '{"notes": "a3"}'; hold "$BAR"; echo "COMMIT;"; } \
   | P >"$LOG/3a" 2>&1 &
 A=$!
 sleep 0.5
 { as_user "$U2"; save_sql "$U2" 99150012 1 00000000-0000-4000-9000-00000000d132 '{"notes": "b3"}'; } | P >"$LOG/3b" 2>&1 &
 B=$!
 wait_for_waiter "00000000-0000-4000-9000-00000000d132" || fail "case 3: B did not wait for A's budget row"
+release "$BAR"
 wait $A; wait $B
 grep -q '"status": "updated"' "$LOG/3a" && grep -q '"status": "updated"' "$LOG/3b" || fail "case 3: $(cat "$LOG/3a" "$LOG/3b")"
 [ "$(P -c "select admitted from private.observation_save_budget where user_id = '$U2'")" = 2 ] || fail "case 3: admitted is not 2"
 pass "3 two first saves: the second waits for the first's budget row; the count is exact"
 
+BAR=case4
 # --- 4. Budget atomicity at the limit ----------------------------------------
 P -c "UPDATE private.observation_save_budget SET admitted = 599, window_start = now() WHERE user_id = '$U2'" >/dev/null
-{ as_user "$U2"; echo "BEGIN;"; save_sql "$U2" 99150011 2 00000000-0000-4000-9000-00000000d141 '{"notes": "a4"}'; echo "SELECT pg_sleep(2); COMMIT;"; } \
+{ as_user "$U2"; echo "BEGIN;"; save_sql "$U2" 99150011 2 00000000-0000-4000-9000-00000000d141 '{"notes": "a4"}'; hold "$BAR"; echo "COMMIT;"; } \
   | P >"$LOG/4a" 2>&1 &
 A=$!
 sleep 0.5
 { as_user "$U2"; save_sql "$U2" 99150012 2 00000000-0000-4000-9000-00000000d142 '{"notes": "b4"}'; } | P >"$LOG/4b" 2>&1 &
 B=$!
 wait_for_waiter "00000000-0000-4000-9000-00000000d142" || fail "case 4: B did not wait on the budget row"
+release "$BAR"
 wait $A; wait $B
 grep -q '"status": "updated"' "$LOG/4a" || fail "case 4: A did not update: $(cat "$LOG/4a")"
 grep -q '"status": "rate_limited"' "$LOG/4b" || fail "case 4: B was not rate_limited: $(cat "$LOG/4b")"
@@ -174,7 +212,7 @@ pass "4 at the limit: the second save waits, then is rate_limited; the count sto
 
 # --- 5. Settle against an in-flight delivery ---------------------------------
 # X holds the row; settle queues on the row first, then the delivery.
-{ echo "BEGIN; SELECT 1 FROM public.observations WHERE id = 99150001 FOR NO KEY UPDATE; SELECT pg_sleep(2); COMMIT;"; } \
+{ echo "BEGIN; SELECT 1 FROM public.observations WHERE id = 99150001 FOR NO KEY UPDATE;"; hold case5; echo "COMMIT;"; } \
   | P >"$LOG/5x" 2>&1 &
 X=$!
 sleep 0.5
@@ -184,6 +222,7 @@ wait_for_waiter "settle_save_attempt(99150001" || fail "case 5: settle did not w
 { as_user "$U1"; save_sql "$U1" 99150001 2 "$M5" '{"notes": "late"}'; } | P >"$LOG/5d" 2>&1 &
 D=$!
 wait_for_waiter "99150001, 2, " || fail "case 5: the delivery did not wait"
+release case5
 wait $X; wait $S; wait $D
 grep -q '"status": "abandoned"' "$LOG/5s" || fail "case 5: settle did not abandon: $(cat "$LOG/5s")"
 grep -q '"status": "replay"' "$LOG/5d" && grep -q '"status": "abandoned"' "$LOG/5d" \
@@ -199,11 +238,14 @@ pass "5 settle first: the in-flight delivery replays abandoned and writes nothin
 # its UPDATE waits for R's bucket. With FOR UPDATE at step 3 R's KEY SHARE
 # would wait for S: a deadlock. Start early in a minute so both use one bucket.
 while [ "$(date +%S | sed 's/^0//')" -gt 50 ]; do sleep 1; done
+# The child INSERT runs after the save already waits on the bucket, so the
+# bucket row the save needs is the one R holds; the minute check above keeps
+# both in one bucket window.
 { echo "BEGIN;"
   echo "SELECT set_config('request.jwt.claims', json_build_object('sub', '$U1', 'role', 'authenticated')::text, true);"
   echo "SELECT set_config('request.jwt.claim.sub', '$U1', true);"
   echo "SELECT private.consume_shared_reference_request();"
-  echo "SELECT pg_sleep(2);"
+  hold case6
   echo "INSERT INTO public.comments (observation_id, user_id, body) VALUES (99150001, '$U1', 'race');"
   echo "COMMIT;"; } | P >"$LOG/6r" 2>&1 &
 R=$!
@@ -214,6 +256,7 @@ sleep 0.5
   | P >"$LOG/6s" 2>&1 &
 S=$!
 wait_for_waiter "00000000-0000-4000-9000-00000000d161" || fail "case 6: the save did not wait for the bucket"
+release case6
 wait $R || fail "case 6: the child insert failed: $(cat "$LOG/6r")"
 wait $S || fail "case 6: the save failed: $(cat "$LOG/6s")"
 grep -q '"status": "updated"' "$LOG/6s" || fail "case 6: $(cat "$LOG/6s")"
@@ -231,5 +274,52 @@ done
 [ "$(P -c "select count(*) from private.observation_save_receipts where mutation_id in ('00000000-0000-4000-9000-00000000d171', '00000000-0000-4000-9000-00000000d172')")" = 0 ] \
   || fail "case 7: a receipt was recorded"
 pass "7 REPEATABLE READ and SERIALIZABLE callers are refused"
+
+# --- 8. Image cleanup skips a row another session holds -----------------------
+P >/dev/null <<SQL
+INSERT INTO private.observation_save_receipts (user_id, mutation_id, observation_id, fingerprint, original_status,
+  identity_outcome, acknowledged_row_version, acknowledged_image, image_bytes, created_at)
+SELECT '$U1', ('00000000-0000-4000-9000-0000000e' || lpad(g::text, 4, '0'))::uuid, 99150002,
+       sha256(convert_to(g::text, 'UTF8')), 'updated', 'none', 1, '{"x": 1}', 8, now() - interval '40 days' - g * interval '1 second'
+  FROM generate_series(1, 5) g;
+SQL
+{ echo "BEGIN; SELECT 1 FROM private.observation_save_receipts WHERE mutation_id = '00000000-0000-4000-9000-0000000e0005' FOR UPDATE;"; hold case8; echo "COMMIT;"; } \
+  | P >"$LOG/8x" 2>&1 &
+X=$!
+until [ "$(P -c "select count(*) from pg_locks l join pg_stat_activity a using (pid) where a.query like '%race_barrier%' and l.locktype = 'transactionid'")" != 0 ]; do sleep 0.1; done
+{ as_user "$U1"; save_sql "$U1" 99150002 2 00000000-0000-4000-9000-00000000d181 '{"notes": "cleanup"}'; } | P >"$LOG/8s" 2>&1 &
+S=$!
+for i in $(seq 1 100); do kill -0 $S 2>/dev/null || break; sleep 0.1; done
+kill -0 $S 2>/dev/null && fail "case 8: the save waited for the locked candidate"
+wait $S
+grep -q '"status": "updated"' "$LOG/8s" || fail "case 8: $(cat "$LOG/8s")"
+[ "$(P -c "select count(*) from private.observation_save_receipts where user_id = '$U1' and acknowledged_image is not null and created_at < now() - interval '30 days'")" = 1 ] \
+  || fail "case 8: expected only the locked candidate to keep its image"
+[ "$(P -c "select acknowledged_image is not null from private.observation_save_receipts where mutation_id = '00000000-0000-4000-9000-0000000e0005'")" = t ] \
+  || fail "case 8: the locked candidate was touched"
+release case8
+wait $X
+pass "8 image cleanup skips a row another session holds, and does not wait for it"
+
+# --- 9. Temporary types named like built-ins are not used --------------------
+# Only D1's own code: a stale-version save runs every step up to the version
+# check (validation, owner lock, mutation lock, writer checks, replay lookup,
+# fingerprint, budget) and fires no observation trigger. Existing triggers and
+# Supabase's auth.uid() still cast to unqualified jsonb and uuid; that wider
+# exposure is recorded for the owner, not tested here.
+out="$({ echo "BEGIN;"
+  as_user "$U1"
+  # After the prologue, which itself casts to text.
+  for t in jsonb text date timestamptz regclass bytea; do
+    echo "CREATE DOMAIN pg_temp.$t AS pg_catalog.$t CHECK (false);"
+  done
+  echo "SELECT public.save_observation(99150002, 1, '00000000-0000-4000-9000-00000000d191', '{\"notes\": \"shadowed\", \"date\": \"2026-12-04\", \"ai_selected_service\": \"s\", \"ai_selected_taxon_id\": \"1\", \"ai_selected_scientific_name\": \"n\", \"ai_selected_probability\": 0.5, \"ai_selected_at\": \"2026-12-14T10:00:00Z\"}'::pg_catalog.jsonb, NULL::pg_catalog.jsonb, '{\"op\": \"annotate_point\", \"at\": {\"latitude\": 60.1, \"longitude\": 10.1}, \"country_code\": \"NO\"}'::pg_catalog.jsonb);"
+  echo "SELECT public.settle_save_attempt(99150002, '00000000-0000-4000-9000-00000000d192');"
+  echo "SELECT public.get_active_taxonomy_release();"
+  echo "ROLLBACK;"; } | P 2>&1 || true)"
+echo "$out" | grep -q '"status": "conflict"' || fail "case 9: save_observation picked up a temporary type: $out"
+echo "$out" | grep -q '"status": "abandoned"' || fail "case 9: settle_save_attempt picked up a temporary type: $out"
+echo "$out" | grep -q 'tax-2099.12.15-01' || fail "case 9: get_active_taxonomy_release: $out"
+pass "9 D1's own code ignores temporary types named like built-ins"
 
 echo "save_observation_concurrency_test: all cases passed"
