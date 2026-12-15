@@ -16,7 +16,7 @@ import {
   _renderDetailUnavailableState,
   _setDetailAiActiveService,
   buildDetailLocationPatch,
-  buildDetailLocationRequest,
+  buildDetailSetPointOperation,
   detailLocationActionMode,
   detailAiState,
   deleteDetailImageRecord,
@@ -1413,24 +1413,22 @@ test('a hand-placed location drops the accuracy and altitude it can no longer cl
   )
 })
 
-test('a hand-placed location is an aware manual/acquired write through set_observation_location', async () => {
-  const { buildSetObservationLocationArgs } = await import('../location-provenance.js')
-  const request = buildDetailLocationRequest(42, buildDetailLocationPatch(63.44, 10.4), 'owner-1')
-  assert.deepEqual(buildSetObservationLocationArgs(request), {
-    p_observation_id: 42,
-    p_gps_latitude: 63.44,
-    p_gps_longitude: 10.4,
-    p_gps_altitude: null,
-    p_gps_accuracy: null,
-    p_location_source: 'manual',
-    p_location_status: 'acquired',
+test('a hand-placed location is a manual/acquired set_point through save_observation', () => {
+  assert.deepEqual(buildDetailSetPointOperation(buildDetailLocationPatch(63.44, 10.4)), {
+    op: 'set_point',
+    latitude: 63.44,
+    longitude: 10.4,
+    altitude: null,
+    accuracy: null,
+    source: 'manual',
+    status: 'acquired',
   })
-  // The picker save goes through the RPC helper, never a plain coordinate
+  // The picker save is one version-checked save, never a plain coordinate
   // PATCH (which the server answers by dropping attribution).
   const source = fs.readFileSync(new URL('./find_detail.js', import.meta.url), 'utf8')
   const start = source.indexOf('async function _persistDetailLocation(')
   const body = source.slice(start, source.indexOf('\n}\n', start))
-  assert.match(body, /await setObservationLocation\(supabase, buildDetailLocationRequest\(observationId, patch, state\.user\.id\)\)/)
+  assert.match(body, /await _sendDetailSave\(\{ location: buildDetailSetPointOperation\(patch\) \}\)/)
   assert.doesNotMatch(body, /\.update\(/)
 })
 

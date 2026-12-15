@@ -1,6 +1,7 @@
-// Sync-integrity B1: the detail page's observation saves send only the scalar
-// columns the user changed. Drives the real `_save` and
-// `_persistDetailAiSelection` with a minimal fake DOM and a recording client.
+// Sync-integrity B1 and D2: the detail page's observation saves send only the
+// scalar columns the user changed, in one `save_observation` call. Drives the
+// real `_save` and `_persistDetailAiSelection` with a minimal fake DOM and a
+// recording client; `observationWrites()` are the `p_changes` of those calls.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -15,6 +16,7 @@ import { normalizeVisibility } from '../visibility.js'
 import {
   __getDetailObservationForTests,
   __persistDetailAiSelectionForTests,
+  __persistDetailLocationForTests,
   __saveDetailForTests,
   __setDetailPublishTestState,
   detailSaveBaseline,
@@ -82,15 +84,15 @@ function installDetailForm(obs, edits = {}) {
   return () => { globalThis.document = previous }
 }
 
-// Records every observations UPDATE and every RPC. `updateErrors` are returned
-// in order, one per UPDATE, to drive the column-missing retries.
-function recordSupabase({ updateErrors = [], stopAfterWrite = true, serverRow = null } = {}) {
+// Records every RPC and read. `save_observation` gets the next of
+// `saveAnswers` (default: updated, with the row the save implies).
+function recordSupabase({ saveAnswers = [], serverRow = null } = {}) {
   const writes = []
   const rpcs = []
   const selects = []
   const original = supabase.from
   const originalRpc = supabase.rpc
-  const errors = [...updateErrors]
+  const answers = [...saveAnswers]
   supabase.from = table => {
     const chain = {
       select: columns => { selects.push({ table, columns }); return chain },
@@ -101,21 +103,34 @@ function recordSupabase({ updateErrors = [], stopAfterWrite = true, serverRow = 
       then: (resolve, reject) => Promise.resolve({ data: [], error: null, count: 0 }).then(resolve, reject),
       update: patch => {
         writes.push({ table, patch: { ...patch } })
-        const error = errors.length ? errors.shift() : (stopAfterWrite ? { message: 'stop here' } : null)
-        return { eq: () => ({ eq: () => Promise.resolve({ error }) }) }
+        return { eq: () => ({ eq: () => Promise.resolve({ error: { message: 'no direct observation write expected' } }) }) }
       },
     }
     return chain
   }
   supabase.rpc = async (name, args) => {
-    rpcs.push({ name, args })
+    rpcs.push({ name, args: structuredClone(args) })
+    if (name === 'save_observation' || name === 'settle_save_attempt') {
+      const answer = answers.length ? answers.shift() : null
+      if (answer) return typeof answer === 'function' ? answer(args) : answer
+      return {
+        data: { status: 'updated', identity_outcome: args.p_identity ? 'applied' : 'none', row: {
+          id: args.p_observation_id, row_version: args.p_expected_row_version + 1, ...args.p_changes,
+          ...(args.p_identity ? { genus: args.p_identity.genus, species: args.p_identity.species, common_name: args.p_identity.common_name } : {}),
+        } },
+        error: null,
+        status: 200,
+      }
+    }
     return { data: null, error: null }
   }
+  const saves = () => rpcs.filter(r => r.name === 'save_observation').map(r => r.args)
   return {
     writes,
     rpcs,
     selects,
-    observationWrites: () => writes.filter(w => w.table === 'observations'),
+    saves,
+    observationWrites: () => saves().map(args => ({ table: 'observations', patch: args.p_changes, identity: args.p_identity })),
     restore: () => { supabase.from = original; supabase.rpc = originalRpc },
   }
 }
@@ -126,6 +141,7 @@ function loadedObservation(overrides = {}) {
   return {
     id: 41,
     user_id: OWNER,
+    row_version: 3,
     genus: 'Amanita',
     species: 'muscaria',
     common_name: 'Fly agaric',
@@ -181,10 +197,10 @@ test('save: untouched AI and Red List values are never sent', async () => {
   __setDetailPublishTestState()
 })
 
-test('save: no changed scalar field means no PATCH at all', async () => {
+test('save: no changed scalar field means no save at all', async () => {
   const db = await save(loadedObservation())
   assert.deepEqual(db.observationWrites(), [])
-  assert.deepEqual(db.rpcs.filter(r => r.name === 'set_observation_identification_v2'), [])
+  assert.deepEqual(db.saves(), [])
   __setDetailPublishTestState()
 })
 
@@ -224,13 +240,13 @@ test('save: a column the page did not load is still written (legacy read)', asyn
   __setDetailPublishTestState()
 })
 
-test('save: a typed free-text name goes through the identification RPC, not the PATCH', async () => {
+test('save: a typed free-text name is an identity clear in the same save, not a scalar', async () => {
   const db = await save(loadedObservation(), { taxon: 'Mystery fungus' })
-  const identification = db.rpcs.filter(r => r.name === 'set_observation_identification_v2')
-  assert.equal(identification.length, 1)
-  assert.equal(identification[0].args.p_species, 'Mystery fungus')
+  assert.equal(db.saves().length, 1, 'one call carries identity and scalars')
+  assert.deepEqual(db.saves()[0].p_identity, { action: 'clear', genus: null, species: 'Mystery fungus', common_name: null })
+  assert.equal(db.rpcs.some(r => r.name === 'set_observation_identification_v2'), false)
   // The clear of the AI suggestion that comes with a typed name is a real
-  // change and is sent as one group; the name columns are not.
+  // change and is sent as one group; the name columns are not scalars.
   const [write] = db.observationWrites()
   for (const column of ['genus', 'species', 'common_name']) assert.equal(column in write.patch, false, column)
   assert.equal(write.patch.ai_selected_taxon_id, null)
@@ -240,39 +256,8 @@ test('save: a typed free-text name goes through the identification RPC, not the 
 
 test('save: an unchanged typed name sends no name and no AI clear', async () => {
   const db = await save(loadedObservation(), { taxon: `  ${formatDisplayName('Amanita', 'muscaria', 'Fly agaric')} `, notes: 'n3' })
-  assert.deepEqual(db.rpcs.filter(r => r.name === 'set_observation_identification_v2'), [])
   assert.deepEqual(db.observationWrites()[0].patch, { notes: 'n3' })
-  __setDetailPublishTestState()
-})
-
-test('save: column-missing retries still work with the smaller patch', async () => {
-  const obs = loadedObservation()
-  delete obs.is_draft
-  delete obs.location_precision
-  const missing = { code: '42703', message: 'column observations.is_draft does not exist' }
-  const db = await save(obs, { notes: 'n4' }, { updateErrors: [missing, null] })
-  // The retry drops the column the error names and sends the rest again.
-  assert.deepEqual(db.observationWrites().map(w => w.patch), [
-    { notes: 'n4', visibility: 'private', is_draft: true, location_precision: 'exact' },
-    { notes: 'n4', visibility: 'private', location_precision: 'exact' },
-  ])
-  assert.equal(lastForm.toast.textContent, t('detail.saved'))
-  __setDetailPublishTestState()
-})
-
-test('save: two missing columns of one group are both dropped and the save succeeds', async () => {
-  const obs = loadedObservation()
-  delete obs.is_draft
-  delete obs.location_precision
-  const missingDraft = { code: '42703', message: 'column observations.is_draft does not exist' }
-  const missingPrecision = { code: '42703', message: 'column observations.location_precision does not exist' }
-  const db = await save(obs, { notes: 'n5' }, { updateErrors: [missingDraft, missingPrecision, null] })
-  assert.deepEqual(db.observationWrites().map(w => w.patch), [
-    { notes: 'n5', visibility: 'private', is_draft: true, location_precision: 'exact' },
-    { notes: 'n5', visibility: 'private', location_precision: 'exact' },
-    { notes: 'n5', visibility: 'private' },
-  ])
-  assert.equal(lastForm.toast.textContent, t('detail.saved'))
+  assert.equal(db.saves()[0].p_identity, null)
   __setDetailPublishTestState()
 })
 
@@ -338,19 +323,6 @@ test('save: the publish notice judges the server privacy, not the stale page', a
   __setDetailPublishTestState()
 })
 
-test('save: retries drop missing columns in whatever order the errors name them', async () => {
-  const obs = loadedObservation({ red_list_category: 'VU', red_list_categories_json: { NO: 'VU' } })
-  const missingStamp = { code: '42703', message: 'column observations.ai_selected_at does not exist' }
-  const missingRedList = { code: '42703', message: 'column observations.red_list_category does not exist' }
-  const db = await save(obs, { taxon: 'Mystery fungus' }, { updateErrors: [missingStamp, missingRedList, null] })
-  const writes = db.observationWrites().map(w => w.patch)
-  assert.equal(writes.length, 3)
-  assert.equal('ai_selected_at' in writes[1], false)
-  assert.equal('red_list_category' in writes[2], false)
-  assert.equal(lastForm.toast.textContent, t('detail.saved'))
-  __setDetailPublishTestState()
-})
-
 test('the save baseline maps only loaded form columns', () => {
   const baseline = detailSaveBaseline({ id: 1, notes: ' x ', uncertain: null, visibility: 'draft', red_list_category: 'VU' })
   assert.equal(baseline.notes, 'x')
@@ -374,6 +346,16 @@ async function persistAi(obs, selectionState, recorder = { stopAfterWrite: false
   } finally { restoreDom(); db.restore(); __setDetailPublishTestState() }
 }
 
+// The identity an earlier pick of SAME_CANDIDATE stored (unresolved NorTaxa).
+const STORED_CANDIDATE_IDENTITY = {
+  selected_sporely_taxon_id: null,
+  taxon_identity_state: 'external_unresolved',
+  taxon_identity_source_system: 'nortaxa',
+  taxon_identity_namespace: 'nortaxa_taxon_id',
+  taxon_identity_external_id: '1',
+  taxon_identity_raw_external_id: 'NBIC:1',
+}
+
 const SAME_CANDIDATE = {
   selectedService: 'artsorakel',
   selectedPrediction: {
@@ -385,10 +367,10 @@ const SAME_CANDIDATE = {
   },
 }
 
-test('AI selection: re-selecting the stored suggestion sends no PATCH', async () => {
+test('AI selection: re-selecting the stored suggestion sends nothing', async () => {
   // Red List columns are in the baseline (as a viewer-style read would carry)
   // and the candidate has none: equal, so not sent.
-  const obs = loadedObservation({ red_list_category: null, red_list_categories_json: null })
+  const obs = loadedObservation({ red_list_category: null, red_list_categories_json: null, ...STORED_CANDIDATE_IDENTITY })
   const { db, result } = await persistAi(obs, SAME_CANDIDATE)
   assert.equal(result, null)
   assert.deepEqual(db.observationWrites(), [])
@@ -411,13 +393,17 @@ test('AI selection: a new suggestion sends its AI group and the Red List its nam
     'red_list_categories_json', 'red_list_category',
   ])
   assert.equal(write.patch.ai_selected_taxon_id, 'NBIC:2')
-  assert.equal(after.ai_selected_taxon_id, 'NBIC:2', 'currentObs becomes the last saved version')
-  // The name goes through the identification RPC.
-  assert.equal(db.rpcs.filter(r => r.name === 'set_observation_identification_v2').length, 1)
+  assert.equal(after.ai_selected_taxon_id, 'NBIC:2', 'currentObs becomes the returned row')
+  assert.equal(after.row_version, 4)
+  // The name travels as the identity unit of the same save.
+  assert.equal(db.saves().length, 1)
+  assert.equal(write.identity.action, 'set_external_unresolved')
+  assert.equal(write.identity.species, 'pantherina')
+  assert.equal(write.identity.provider.external_id, '2')
 })
 
 test('AI selection: a changed Red List assessment is sent, an unchanged one is not', async () => {
-  const obs = loadedObservation({ red_list_category: 'VU', red_list_categories_json: { NO: 'VU' } })
+  const obs = loadedObservation({ red_list_category: 'VU', red_list_categories_json: { NO: 'VU' }, ...STORED_CANDIDATE_IDENTITY })
   const withRedList = assessment => ({
     ...SAME_CANDIDATE,
     selectedPrediction: { ...SAME_CANDIDATE.selectedPrediction, redlistCategory: assessment, redListCategories: { NO: assessment } },
@@ -431,67 +417,119 @@ test('AI selection: a changed Red List assessment is sent, an unchanged one is n
   assert.equal('ai_selected_taxon_id' in write.patch, false, 'unchanged AI group stays out')
 })
 
-test('AI selection: a patch emptied by retries sends nothing more', async () => {
-  const obs = loadedObservation({ red_list_category: 'VU', red_list_categories_json: { NO: 'VU' } })
-  const { db, result } = await persistAi(obs, {
-    ...SAME_CANDIDATE,
-    selectedPrediction: { ...SAME_CANDIDATE.selectedPrediction, redlistCategory: 'EN', redListCategories: { NO: 'EN' } },
-  }, {
-    updateErrors: [
-      { code: '42703', message: 'column observations.red_list_category does not exist' },
-      { code: '42703', message: 'column observations.red_list_categories_json does not exist' },
-    ],
-  })
-  assert.equal(result, null)
-  assert.deepEqual(db.observationWrites().map(w => Object.keys(w.patch).sort()), [
-    ['red_list_categories_json', 'red_list_category'],
-    ['red_list_categories_json'],
-  ])
-})
-
-test('AI selection: column-missing retries still work with the smaller patch', async () => {
-  const obs = loadedObservation({ red_list_category: 'VU', red_list_categories_json: { NO: 'VU' } })
-  const missing = { code: '42703', message: 'column observations.red_list_category does not exist' }
-  const { db } = await persistAi(obs, {
-    selectedService: 'artsorakel',
-    selectedPrediction: {
-      service: 'artsorakel', scientificName: 'Amanita pantherina', taxonId: 'NBIC:2', probability: 0.4,
-      redlistCategory: 'EN', redListCategories: { NO: 'EN' },
-    },
-  }, { updateErrors: [missing, null] })
-  const writes = db.observationWrites().map(w => w.patch)
-  assert.equal(writes.length, 2)
-  assert.equal(writes[0].red_list_category, 'EN')
-  // The retry drops the column the error names; the rest of the smaller
-  // patch is sent again.
-  assert.equal('red_list_category' in writes[1], false)
-  assert.equal(writes[1].ai_selected_taxon_id, 'NBIC:2')
-})
-
-// ── owner read ────────────────────────────────────────────────────────────
-
-test('owner read loads the Red List pair, and drops only it when absent', async () => {
+test('owner read loads row_version and the Red List pair, with no column fallback', async () => {
   const calls = []
-  const responses = [
-    { data: null, error: { code: '42703', message: 'column observations.red_list_category does not exist' } },
-    { data: { id: 5, user_id: OWNER }, error: null },
-  ]
   const client = {
     from: table => ({
       select: columns => {
         calls.push({ table, columns })
-        return { eq: () => ({ maybeSingle: async () => responses.shift() }) }
+        return { eq: () => ({ maybeSingle: async () => ({ data: { id: 5, user_id: OWNER, row_version: 2 }, error: null }) }) }
       },
     }),
   }
   const result = await loadDetailObservation(5, { client })
   assert.equal(result.outcome, 'observation')
-  const fields = call => call.columns.split(',').map(field => field.trim())
-  assert.ok(fields(calls[0]).includes('red_list_category'))
-  assert.ok(fields(calls[0]).includes('red_list_categories_json'))
-  assert.equal(fields(calls[1]).includes('red_list_category'), false)
-  assert.equal(fields(calls[1]).includes('red_list_categories_json'), false)
-  for (const field of ['ai_selected_service', 'is_draft', 'location_precision', 'taxon_identity_state']) {
-    assert.ok(fields(calls[1]).includes(field), `retry keeps ${field}`)
+  assert.equal(calls.length, 1)
+  const fields = calls[0].columns.split(',').map(field => field.trim())
+  for (const field of ['row_version', 'red_list_category', 'red_list_categories_json', 'taxon_identity_state']) {
+    assert.ok(fields.includes(field), field)
   }
+  // A missing column is an error now, not a narrower read (the save needs
+  // row_version).
+  const failing = {
+    from: () => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: { code: '42703', message: 'column observations.row_version does not exist' } }) }) }) }),
+  }
+  const failed = await loadDetailObservation(5, { client: failing })
+  assert.notEqual(failed.outcome, 'observation')
+})
+
+// ── D2 stage 1b: the answers of save_observation ─────────────────────────
+
+const transportFailure = () => { throw new Error('Failed to fetch') }
+
+test('save: a conflict adopts the server row, keeps the user edit and resends nothing', async () => {
+  const obs = loadedObservation()
+  const serverRow = { ...obs, row_version: 5, habitat: 'birch', notes: 'theirs' }
+  const db = await save(obs, { notes: 'mine' }, {
+    saveAnswers: [{ data: { status: 'conflict', row: serverRow }, error: null, status: 200 }],
+  })
+  assert.equal(db.saves().length, 1, 'never resent automatically')
+  assert.equal(db.saves()[0].p_expected_row_version, 3, 'checked against the version the page held')
+  assert.equal(lastForm['detail-habitat'].value, 'birch', 'an untouched control takes the server value')
+  assert.equal(lastForm['detail-notes'].value, 'mine', 'the user edit stays in the form')
+  assert.equal(lastForm.toast.textContent,
+    t('detail.saveConflictFields', { fields: t('detail.conflictField.notes') }))
+  assert.equal(__getDetailObservationForTests().row_version, 5, 'the next Save is checked against the newer row')
+  assert.equal(lastForm['detail-save-btn'].disabled, false)
+  __setDetailPublishTestState()
+})
+
+test('save: a save_budget 429 pauses every detail save until its time has passed', async () => {
+  const limited = { data: null, error: { status: 'rate_limited', retry_after_seconds: 600, reason: 'save_budget' }, status: 429 }
+  state.user = { id: OWNER }
+  const obs = loadedObservation()
+  const restoreDom = installDetailForm(obs, { notes: 'n7' })
+  const db = recordSupabase({ saveAnswers: [limited] })
+  __setDetailPublishTestState({ obs, isOwner: true, publishNoticeOptions: { showDialog: async () => true } })
+  try {
+    await __saveDetailForTests()
+    assert.equal(lastForm.toast.textContent, t('detail.saveRateLimited', { minutes: 10 }))
+    await __saveDetailForTests()
+    assert.equal(db.saves().length, 1, 'the second save is not sent during the pause')
+    assert.equal(lastForm.toast.textContent, t('detail.saveRateLimited', { minutes: 10 }))
+  } finally { restoreDom(); db.restore(); __setDetailPublishTestState() }
+})
+
+test('save: an unknown outcome is settled before the next save, and a landed save is shown', async () => {
+  state.user = { id: OWNER }
+  const obs = loadedObservation()
+  const restoreDom = installDetailForm(obs, { notes: 'n8' })
+  const settleLimited = { data: null, error: { status: 'rate_limited', retry_after_seconds: 30, reason: 'save_budget' }, status: 429 }
+  const landed = { data: { status: 'receipt', original: { status: 'updated', acknowledged_row_version: 4 }, row: { ...obs, notes: 'n8', row_version: 4 } }, error: null, status: 200 }
+  const db = recordSupabase({ saveAnswers: [transportFailure, transportFailure, transportFailure, transportFailure, settleLimited, landed] })
+  __setDetailPublishTestState({ obs, isOwner: true, publishNoticeOptions: { showDialog: async () => true } })
+  try {
+    await __saveDetailForTests()
+    assert.equal(lastForm.toast.textContent, t('detail.saveUnknown'))
+    const mutationId = db.saves()[0].p_mutation_id
+    assert.deepEqual(db.rpcs.map(r => r.name), [
+      'save_observation', 'save_observation', 'save_observation', 'save_observation', 'settle_save_attempt',
+    ])
+    // The next Save settles that attempt first; it landed, so the page shows
+    // the row and nothing new is sent.
+    await __saveDetailForTests()
+    assert.deepEqual(db.rpcs.slice(5).map(r => [r.name, r.args.p_mutation_id]), [['settle_save_attempt', mutationId]])
+    assert.equal(__getDetailObservationForTests().row_version, 4)
+    assert.equal(lastForm.toast.textContent, t('detail.saveConflictUpdated'))
+  } finally { restoreDom(); db.restore(); __setDetailPublishTestState() }
+})
+
+test('save: a refused identity and a privacy-quota refusal say so and write nothing more', async () => {
+  for (const [answer, message] of [
+    [{ data: { status: 'refused', reason: 'not_in_release', row: null }, error: null, status: 200 }, t('detail.saveTaxonRefused')],
+    [{ data: null, error: { code: '23514', hint: 'sporely_privacy_quota', message: 'quota' }, status: 400 }, t('detail.savePrivacyQuota')],
+  ]) {
+    const db = await save(loadedObservation(), { taxon: 'Mystery fungus' }, { saveAnswers: [answer] })
+    assert.equal(db.saves().length, 1)
+    assert.equal(lastForm.toast.textContent, message)
+    __setDetailPublishTestState()
+  }
+})
+
+test('location: a map pick is one set_point save and adopts the returned row', async () => {
+  state.user = { id: OWNER }
+  const obs = loadedObservation({ gps_latitude: 60, gps_longitude: 10 })
+  const restoreDom = installDetailForm(obs)
+  const db = recordSupabase({
+    saveAnswers: [args => ({ data: { status: 'updated', row: { ...obs, row_version: 4, gps_latitude: args.p_location.latitude, gps_longitude: args.p_location.longitude, country_code: null } }, error: null, status: 200 })],
+  })
+  __setDetailPublishTestState({ obs, isOwner: true })
+  try {
+    await __persistDetailLocationForTests(41, { lat: 63.44, lon: 10.4 })
+    assert.deepEqual(db.saves().map(a => [a.p_changes, a.p_identity, a.p_location]), [[{}, null, {
+      op: 'set_point', latitude: 63.44, longitude: 10.4, altitude: null, accuracy: null, source: 'manual', status: 'acquired',
+    }]])
+    assert.equal(__getDetailObservationForTests().row_version, 4)
+    assert.deepEqual(db.writes, [], 'no direct observation write')
+  } finally { restoreDom(); db.restore(); __setDetailPublishTestState() }
 })

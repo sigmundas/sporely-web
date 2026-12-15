@@ -161,8 +161,9 @@ test('an unavailable writer performs NO legacy identity write and NO name write'
   // persisting the (source_system, namespace, external_id) tuple.
   //
   // There is no safe partial application, so the only correct behaviour is to
-  // refuse and leave the observation exactly as it was.
-  const { IdentificationUnavailableError } = await import('./screens/find_detail.js')
+  // refuse and leave the observation exactly as it was. (The detail screen no
+  // longer calls this writer: since sync-integrity D2 its identity goes in
+  // its save_observation call. The offline queue still does, until D2 stage 2.)
 
   for (const selection of [
     { capability: TAXONOMY_IDENTITY_CAPABILITY, sporelyTaxonId: '7821' },
@@ -189,11 +190,6 @@ test('an unavailable writer performs NO legacy identity write and NO name write'
       false,
     )
   }
-
-  assert.equal(typeof IdentificationUnavailableError, 'function')
-  const refusal = new IdentificationUnavailableError()
-  assert.equal(refusal.identificationUnavailable, true)
-  assert.match(refusal.message, /left unchanged/)
 })
 
 test('"no function" is never treated as "no provenance columns"', async () => {
