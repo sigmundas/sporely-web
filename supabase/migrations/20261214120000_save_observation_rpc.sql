@@ -441,7 +441,18 @@ BEGIN
         RETURN false;
       END;
     WHEN 'date', 'timestamptz' THEN
+      -- Absolute wire forms only, so a retransmission means the same value
+      -- whatever the session's DateStyle or TimeZone: a date is YYYY-MM-DD; an
+      -- instant is ISO 8601 with an explicit offset. Relative words such as
+      -- 'today' or 'now' are refused.
       IF v_kind <> 'string' THEN
+        RETURN false;
+      END IF;
+      IF p_type = 'date' AND (p_value #>> '{}') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' THEN
+        RETURN false;
+      END IF;
+      IF p_type = 'timestamptz' AND (p_value #>> '{}')
+         !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?(Z|[+-][0-9]{2}(:?[0-9]{2})?)$' THEN
         RETURN false;
       END IF;
       BEGIN
@@ -557,7 +568,7 @@ AS $$
   SELECT COALESCE(pg_catalog.jsonb_object_agg(e.key,
            CASE WHEN pg_catalog.jsonb_typeof(e.value) = 'string'
                      AND (SELECT t.typname::pg_catalog.text FROM pg_catalog.pg_type t WHERE t.oid = a.atttypid) = 'date'
-                  THEN pg_catalog.to_jsonb(((e.value #>> '{}')::pg_catalog.date)::pg_catalog.text)
+                  THEN pg_catalog.to_jsonb(pg_catalog.to_char((e.value #>> '{}')::pg_catalog.date, 'YYYY-MM-DD'))
                 WHEN pg_catalog.jsonb_typeof(e.value) = 'string'
                      AND (SELECT t.typname::pg_catalog.text FROM pg_catalog.pg_type t WHERE t.oid = a.atttypid) = 'timestamptz'
                   THEN pg_catalog.to_jsonb(EXTRACT(epoch FROM (e.value #>> '{}')::pg_catalog.timestamptz))
@@ -1026,6 +1037,26 @@ AS $$
   END
 $$;
 
+-- The rate_limited answer: HTTP 429 with Retry-After. The shape of
+-- private.shared_reference_rate_limited_result (20260830193144), written
+-- here with qualified types, because that helper casts to an unqualified
+-- text and would run as this definer.
+CREATE FUNCTION private.save_observation_rate_limited(p_retry_after integer, p_reason pg_catalog.text)
+RETURNS jsonb
+LANGUAGE plpgsql
+VOLATILE
+SET search_path = ''
+AS $$
+BEGIN
+  PERFORM pg_catalog.set_config('response.status', '429', true);
+  PERFORM pg_catalog.set_config('response.headers',
+    pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object(
+      'Retry-After', p_retry_after::pg_catalog.text))::pg_catalog.text, true);
+  RETURN pg_catalog.jsonb_build_object(
+    'status', 'rate_limited', 'retry_after_seconds', p_retry_after, 'reason', p_reason);
+END
+$$;
+
 -- Records a receipt and charges the budget, in one place. The caller holds
 -- the budget row lock (p_budget is that row). First clears expired images
 -- in bounded batches: at most 100 of the caller's oldest, at most 100 of
@@ -1102,6 +1133,7 @@ REVOKE ALL ON FUNCTION private.save_observation_receipt(uuid, uuid) FROM PUBLIC,
 REVOKE ALL ON FUNCTION private.save_observation_original(private.observation_save_receipts, timestamptz) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION private.save_observation_budget_lock(uuid, timestamptz) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION private.save_observation_budget_wait(private.observation_save_budget, timestamptz) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION private.save_observation_rate_limited(integer, text) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION private.save_observation_record_receipt(
   uuid, uuid, bigint, bytea, text, text, text, text, bigint, jsonb, private.observation_save_budget, timestamptz
 ) FROM PUBLIC, anon, authenticated, service_role;
@@ -1123,6 +1155,7 @@ LANGUAGE plpgsql
 VOLATILE
 SECURITY DEFINER
 SET search_path = ''
+SET extra_float_digits = 1
 AS $$
 DECLARE
   c_image_max constant integer := 65536;
@@ -1206,10 +1239,12 @@ BEGIN
 
   -- 7. Budget check under the row lock; nothing is charged here.
   v_budget := private.save_observation_budget_lock(v_uid, v_now);
+  -- The budget row may have been waited for: decide and charge at the time
+  -- its lock was granted.
+  v_now := pg_catalog.clock_timestamp();
   v_retry := private.save_observation_budget_wait(v_budget, v_now);
   IF v_retry > 0 THEN
-    RETURN private.shared_reference_rate_limited_result(v_retry)
-      || pg_catalog.jsonb_build_object('reason', 'save_budget');
+    RETURN private.save_observation_rate_limited(v_retry, 'save_budget');
   END IF;
 
   -- 8. Version check.
@@ -1377,6 +1412,28 @@ BEGIN
       'identity_outcome', v_outcome, 'release_id', v_release);
   END IF;
 
+  -- The image cascade (visibility or is_draft changes) bumps the owner's
+  -- child images. For an authenticated PATCH that UPDATE runs as the caller:
+  -- the image sync-identity guard refuses a child carrying both keys, and the
+  -- image policy's WITH CHECK refuses a child whose storage_path is neither
+  -- the owner's prefix nor a NULL microscope path. Here it runs as the
+  -- definer, so refuse the same cases first, in the same order (§3.5).
+  IF v_changed && ARRAY['visibility', 'is_draft']::pg_catalog.text[] THEN
+    IF EXISTS (SELECT 1 FROM public.observation_images i
+                WHERE i.observation_id = p_observation_id AND i.user_id = v_uid
+                  AND i.sync_key IS NOT NULL AND i.desktop_id IS NOT NULL) THEN
+      RAISE EXCEPTION 'A record with a Sporely sync key cannot also carry a desktop link. Nothing was changed in the cloud.'
+        USING ERRCODE = 'P0001', HINT = 'sporely_sync_identity_refused';
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.observation_images i
+                WHERE i.observation_id = p_observation_id AND i.user_id = v_uid
+                  AND NOT COALESCE(i.storage_path LIKE v_uid::pg_catalog.text || '/%'
+                                   OR (i.storage_path IS NULL AND i.image_type = 'microscope'), false)) THEN
+      RAISE EXCEPTION 'new row violates row-level security policy for table "observation_images"'
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
   -- 11.1 The first UPDATE names exactly the changed columns, bound values
   --      only. The taxon rate guard's verdict is read from its own setting.
   PERFORM pg_catalog.set_config('sporely.reference_rate_limited', '', true);
@@ -1391,8 +1448,7 @@ BEGIN
       -- written; no receipt, no charge.
       v_retry := GREATEST(1, COALESCE(
         (NULLIF(pg_catalog.current_setting('response.headers', true), '')::pg_catalog.jsonb -> 0 ->> 'Retry-After')::integer, 60));
-      RETURN private.shared_reference_rate_limited_result(v_retry)
-        || pg_catalog.jsonb_build_object('reason', 'taxon_rate');
+      RETURN private.save_observation_rate_limited(v_retry, 'taxon_rate');
     END IF;
     RAISE EXCEPTION 'The save was suppressed. Nothing was changed in the cloud.'
       USING ERRCODE = 'P0001', HINT = 'sporely_save_suppressed';
@@ -1454,6 +1510,7 @@ LANGUAGE plpgsql
 VOLATILE
 SECURITY DEFINER
 SET search_path = ''
+SET extra_float_digits = 1
 AS $$
 DECLARE
   v_uid pg_catalog.uuid;
@@ -1487,10 +1544,12 @@ BEGIN
   END IF;
 
   v_budget := private.save_observation_budget_lock(v_uid, v_now);
+  -- The budget row may have been waited for: decide and charge at the time
+  -- its lock was granted.
+  v_now := pg_catalog.clock_timestamp();
   v_retry := private.save_observation_budget_wait(v_budget, v_now);
   IF v_retry > 0 THEN
-    RETURN private.shared_reference_rate_limited_result(v_retry)
-      || pg_catalog.jsonb_build_object('reason', 'save_budget');
+    RETURN private.save_observation_rate_limited(v_retry, 'save_budget');
   END IF;
   PERFORM private.save_observation_record_receipt(
     v_uid, p_mutation_id, p_observation_id, NULL, 'abandoned', NULL,
