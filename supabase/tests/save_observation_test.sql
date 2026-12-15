@@ -351,7 +351,7 @@ SELECT is((SELECT count(*)::int FROM pg_proc p
               AND (p.proname LIKE 'save_observation%' OR p.proname LIKE 'save_writer%'
                    OR p.proname IN ('observation_column_dispositions', 'observations_row_version',
                                     'purge_observation_save_receipt_images'))),
-          27, 'the private D1 functions checked above are all there (27)');
+          28, 'the private D1 functions checked above are all there (28)');
 
 -- The two private tables: RLS on, no policy, no privilege for any API role.
 SELECT ok((SELECT relrowsecurity FROM pg_class WHERE oid = t::regclass), t || ' has RLS enabled')
@@ -369,10 +369,12 @@ SELECT ok(NOT has_table_privilege(r, t, 'TRIGGER'), t || ': ' || r || ' has no T
   FROM unnest(ARRAY['public.observations', 'public.observation_images', 'public.spore_measurement_mosaics']) t,
        unnest(ARRAY['anon', 'authenticated']) r;
 
--- The complete trigger definitions on the tables a save writes are the
--- reviewed set (the migration refuses to install otherwise). A change to a
--- trigger on these tables must update this value and the migration's.
-SELECT is(private.save_observation_trigger_fingerprint(), '97013158c83879aa3d8e2e768c7e7796',
+-- What runs under the definer on the tables a save writes is the reviewed
+-- set: trigger definitions, firing modes, trigger function bodies, owners,
+-- SECURITY DEFINER flags and settings, and the tables' owners, RLS flags and
+-- TRIGGER grantees (the migration refuses to install otherwise). A later
+-- change to any of them updates this value, never the migration's.
+SELECT is(private.save_observation_trigger_fingerprint(), '8119b721c6e4f65fa65b91e9f79be40a',
           'the triggers on the tables a save writes are exactly the reviewed set');
 -- The same extra trigger with and without a WHEN predicate: only the
 -- predicate differs, and the fingerprint sees it. Its firing mode counts too.
@@ -387,9 +389,43 @@ SELECT isnt(private.save_observation_trigger_fingerprint(), :'fp_plain',
             'adding only a WHEN predicate to a trigger changes the fingerprint');
 DROP TRIGGER a_test_predicate ON public.spore_measurement_mosaics;
 ALTER TABLE public.observations DISABLE TRIGGER trg_observation_media_version_cascade;
-SELECT isnt(private.save_observation_trigger_fingerprint(), '97013158c83879aa3d8e2e768c7e7796',
+SELECT isnt(private.save_observation_trigger_fingerprint(), '8119b721c6e4f65fa65b91e9f79be40a',
             'disabling a trigger changes the fingerprint');
 ALTER TABLE public.observations ENABLE TRIGGER trg_observation_media_version_cascade;
+-- The trigger functions' bodies and security properties count, and so does
+-- the tables' security. Each change is undone before the next.
+CREATE TEMP TABLE fp_change (k text PRIMARY KEY, fp text);
+DO $$
+DECLARE
+  v_fn regprocedure;
+  v_def text;
+  v_secdef boolean;
+BEGIN
+  SELECT p.oid::regprocedure, pg_get_functiondef(p.oid), p.prosecdef INTO v_fn, v_def, v_secdef
+    FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+   WHERE t.tgrelid = 'public.observations'::regclass AND t.tgname = 'trg_observation_media_version_cascade';
+  EXECUTE regexp_replace(v_def, '\$function\$\s*$', E'-- a reviewed body changed\n$function$');
+  INSERT INTO fp_change VALUES ('body', private.save_observation_trigger_fingerprint());
+  EXECUTE v_def;
+  EXECUTE format('ALTER FUNCTION %s %s', v_fn, CASE WHEN v_secdef THEN 'SECURITY INVOKER' ELSE 'SECURITY DEFINER' END);
+  INSERT INTO fp_change VALUES ('security_definer', private.save_observation_trigger_fingerprint());
+  EXECUTE v_def;
+  EXECUTE format('ALTER FUNCTION %s SET search_path = public', v_fn);
+  INSERT INTO fp_change VALUES ('search_path', private.save_observation_trigger_fingerprint());
+  EXECUTE v_def;
+  GRANT TRIGGER ON public.observations TO authenticated;
+  INSERT INTO fp_change VALUES ('trigger_grant', private.save_observation_trigger_fingerprint());
+  REVOKE TRIGGER ON public.observations FROM authenticated;
+  ALTER TABLE private.observation_save_budget DISABLE ROW LEVEL SECURITY;
+  INSERT INTO fp_change VALUES ('rls', private.save_observation_trigger_fingerprint());
+  ALTER TABLE private.observation_save_budget ENABLE ROW LEVEL SECURITY;
+  INSERT INTO fp_change VALUES ('restored', private.save_observation_trigger_fingerprint());
+END $$;
+SELECT isnt((SELECT fp FROM fp_change WHERE k = c), '8119b721c6e4f65fa65b91e9f79be40a',
+            'the fingerprint sees a change of: ' || c)
+  FROM unnest(ARRAY['body', 'security_definer', 'search_path', 'trigger_grant', 'rls']) c;
+SELECT is((SELECT fp FROM fp_change WHERE k = 'restored'), '8119b721c6e4f65fa65b91e9f79be40a',
+          'and is the reviewed value again once each change is undone');
 
 -- Calls the ACL refuses before the function runs.
 SELECT is(pg_temp.save(NULL, 99140001, 1, pg_temp.m(1), '{}', p_role => 'anon') ->> 'error', '42501',
@@ -1167,7 +1203,18 @@ SELECT is((SELECT count(*)::int FROM private.observation_save_receipts WHERE use
              AND acknowledged_image IS NOT NULL AND created_at < now() - interval '30 days'), 50,
           'the global pass cleared exactly the 100 oldest of anyone''s');
 UPDATE private.observation_save_receipts SET created_at = now() - interval '31 days' WHERE mutation_id = pg_temp.m(97);
-SELECT is(private.purge_observation_save_receipt_images(), 101, 'purge_observation_save_receipt_images clears the rest');
+-- The scheduled purge is bounded: at most batch size * batch count per call,
+-- oldest first.
+SELECT throws_ok('SELECT private.purge_observation_save_receipt_images(0, 1)', '22023', NULL, 'the purge refuses a batch size of 0');
+SELECT throws_ok('SELECT private.purge_observation_save_receipt_images(10001, 1)', '22023', NULL, 'and a batch size above 10000');
+SELECT throws_ok('SELECT private.purge_observation_save_receipt_images(1, 1001)', '22023', NULL, 'and more than 1000 batches');
+SELECT is(private.purge_observation_save_receipt_images(40, 1), 40, 'one batch of 40 clears exactly 40');
+SELECT is((SELECT count(*)::int FROM private.observation_save_receipts WHERE user_id = '00000000-0000-4000-8000-0000000d1a02'
+             AND acknowledged_image IS NOT NULL AND created_at < now() - interval '30 days'), 10,
+          'the oldest first (the other owner''s 60-day-old images)');
+SELECT is(private.purge_observation_save_receipt_images(30, 2), 60, 'two batches of 30 clear exactly 60');
+SELECT is(private.purge_observation_save_receipt_images(), 1, 'purge_observation_save_receipt_images clears the rest');
+SELECT is(private.purge_observation_save_receipt_images(), 0, 'and then finds nothing');
 SELECT ok(EXISTS (SELECT 1 FROM private.observation_save_receipts WHERE mutation_id = pg_temp.m(97) AND acknowledged_image IS NULL),
           'the receipt itself stays');
 

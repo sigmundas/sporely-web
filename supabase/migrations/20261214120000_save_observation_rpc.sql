@@ -20,6 +20,16 @@
 
 BEGIN;
 
+-- Every object below must be owned by postgres (the definer checks and the
+-- install fingerprint assume it).
+DO $$
+BEGIN
+  IF current_user <> 'postgres' THEN
+    RAISE EXCEPTION 'apply this migration as postgres, not %', current_user;
+  END IF;
+END
+$$;
+
 -- =============================================================
 -- 1. Column dispositions (§1). The single list in the database: every
 --    physical column of public.observations has exactly one disposition.
@@ -256,32 +266,61 @@ COMMENT ON TABLE private.observation_save_budget IS
   'image window (limit 8 MiB). Checked under the row lock before any write, '
   'charged only with a receipt insert. Cascades with the profile. Owner-only.';
 
-CREATE FUNCTION private.purge_observation_save_receipt_images()
+-- Bounded: one call clears at most p_batch_size * p_max_batches images, in
+-- batches that lock only their own rows (SKIP LOCKED), oldest first. It stops
+-- early when a batch comes back short: no unlocked expired image is left. The
+-- next run continues a larger backlog. One call is one transaction: its locks
+-- last until it ends, and a failure undoes the whole call (the next run
+-- redoes it). 20261214130000
+-- schedules it hourly and reports its failures and any overdue image.
+CREATE FUNCTION private.purge_observation_save_receipt_images(
+  p_batch_size integer DEFAULT 500,
+  p_max_batches integer DEFAULT 20
+)
 RETURNS integer
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
-  v_cleared integer;
+  v_cleared integer := 0;
+  v_batch integer;
   -- One cutoff, taken at invocation, usable as an index range.
   v_cutoff pg_catalog.timestamptz := pg_catalog.clock_timestamp() - interval '720 hours';
 BEGIN
-  UPDATE private.observation_save_receipts
-     SET acknowledged_image = NULL, image_bytes = 0
-   WHERE acknowledged_image IS NOT NULL
-     AND created_at < v_cutoff;
-  GET DIAGNOSTICS v_cleared = ROW_COUNT;
+  IF p_batch_size IS NULL OR p_batch_size NOT BETWEEN 1 AND 10000
+     OR p_max_batches IS NULL OR p_max_batches NOT BETWEEN 1 AND 1000 THEN
+    RAISE EXCEPTION 'purge_observation_save_receipt_images: batch size 1..10000 and batch count 1..1000'
+      USING ERRCODE = '22023';
+  END IF;
+  FOR i IN 1 .. p_max_batches LOOP
+    -- The ordered scan itself skips locked rows, so a row a concurrent save
+    -- is clearing never shortens a batch while unlocked expired rows remain
+    -- (unlike the inline cleanup, whose scan is capped before locking).
+    UPDATE private.observation_save_receipts r
+       SET acknowledged_image = NULL, image_bytes = 0
+     WHERE r.ctid = ANY (ARRAY(
+       SELECT c.ctid FROM private.observation_save_receipts c
+        WHERE c.acknowledged_image IS NOT NULL
+          AND c.created_at < v_cutoff
+        ORDER BY c.created_at
+        LIMIT p_batch_size
+        FOR UPDATE SKIP LOCKED));
+    GET DIAGNOSTICS v_batch = ROW_COUNT;
+    v_cleared := v_cleared + v_batch;
+    EXIT WHEN v_batch < p_batch_size;
+  END LOOP;
   RETURN v_cleared;
 END
 $$;
 
-REVOKE ALL ON FUNCTION private.purge_observation_save_receipt_images() FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION private.purge_observation_save_receipt_images(integer, integer) FROM PUBLIC, anon, authenticated, service_role;
 
-COMMENT ON FUNCTION private.purge_observation_save_receipt_images() IS
-  'D1 (§6): clears every receipt image older than 30 days (the receipt itself '
-  'stays with its observation). For an operator or a scheduled job; nothing '
-  'schedules it. Every receipt insert also clears up to 200 expired images.';
+COMMENT ON FUNCTION private.purge_observation_save_receipt_images(integer, integer) IS
+  'D1 (§6): clears receipt images older than 30 days (the receipt itself '
+  'stays with its observation), at most p_batch_size * p_max_batches per call, '
+  'oldest first, in batches that skip locked rows. Scheduled hourly by '
+  '20261214130000. Every receipt insert also clears up to 200 expired images.';
 
 -- =============================================================
 -- 4. Writer-check predicates (§3.5). Each mirrors the latest definition of
@@ -899,7 +938,7 @@ $$;
 
 ALTER FUNCTION public.get_active_taxonomy_release() OWNER TO postgres;
 REVOKE ALL ON FUNCTION public.get_active_taxonomy_release() FROM PUBLIC, anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.get_active_taxonomy_release() TO authenticated;
+-- EXECUTE for authenticated: granted by 20261214130000.
 
 COMMENT ON FUNCTION public.get_active_taxonomy_release() IS
   'D1 (§4.2): {release_id} of the active taxonomy-v2 release, or null. Lets a '
@@ -1484,8 +1523,9 @@ $$;
 ALTER FUNCTION public.save_observation(bigint, bigint, uuid, jsonb, jsonb, jsonb) OWNER TO postgres;
 REVOKE ALL ON FUNCTION public.save_observation(bigint, bigint, uuid, jsonb, jsonb, jsonb)
   FROM PUBLIC, anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.save_observation(bigint, bigint, uuid, jsonb, jsonb, jsonb)
-  TO authenticated;
+-- EXECUTE for authenticated is granted at the end of 20261214130000, once
+-- the receipt-image purge is scheduled (owner decision 6): if that migration
+-- fails, no client can save.
 
 COMMENT ON FUNCTION public.save_observation(bigint, bigint, uuid, jsonb, jsonb, jsonb) IS
   'D1: version-checked, idempotent observation save (D0 contract revision 4.1, '
@@ -1554,7 +1594,7 @@ $$;
 
 ALTER FUNCTION public.settle_save_attempt(bigint, uuid) OWNER TO postgres;
 REVOKE ALL ON FUNCTION public.settle_save_attempt(bigint, uuid) FROM PUBLIC, anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.settle_save_attempt(bigint, uuid) TO authenticated;
+-- EXECUTE for authenticated: granted by 20261214130000.
 
 COMMENT ON FUNCTION public.settle_save_attempt(bigint, uuid) IS
   'D1 (§3.6): ends a save attempt whose outcome is unknown. Returns the existing '
@@ -1754,15 +1794,64 @@ LOCK TABLE public.spore_measurement_mosaics IN SHARE ROW EXCLUSIVE MODE;
 REVOKE TRIGGER ON TABLE public.spore_measurement_mosaics FROM anon, authenticated;
 
 -- A trigger attached earlier would survive the revoke, and a trigger runs
--- its WHEN predicate too. Refuse to install the RPC unless the complete
--- trigger definitions on the tables the save writes are exactly the
--- repository's (events, timing, predicates, functions, arguments), with
--- their firing mode (enabled, ALWAYS) and their functions' owners. The
--- fingerprint is the md5 of that text, ordered by table and name. This
--- migration's expected value never changes, so fresh installs keep working.
--- A later migration that changes a trigger on these tables asserts its own
--- new value and updates save_observation_test.sql, which checks the current
--- schema: a prompt to review that trigger under the definer.
+-- its WHEN predicate too. Refuse to install the RPC unless what runs under
+-- the definer on the tables the save writes is exactly what was reviewed:
+--   * each trigger's complete definition (events, timing, WHEN predicate,
+--     function, arguments) and firing mode (enabled, ALWAYS);
+--   * its function's body (md5 of prosrc), language, owner, SECURITY DEFINER
+--     flag and settings (search_path);
+--   * each table's owner, its row-level security flags and the roles that
+--     hold TRIGGER on it.
+-- Functions a trigger function calls are not covered; they are reviewed with
+-- the trigger function that calls them.
+-- The fingerprint is the md5 of those lines (byte order). This migration's
+-- expected value never changes, so fresh installs keep working: it is the
+-- state the migrations before this one produce. A later migration that changes
+-- one of these triggers, trigger functions or tables does not edit this file:
+-- it asserts its own new value if it needs the gate, and it updates
+-- save_observation_test.sql, which checks the current schema. That failing
+-- test is the prompt to review the change under the definer.
+CREATE FUNCTION private.save_observation_trigger_fingerprint_lines()
+RETURNS SETOF pg_catalog.text
+LANGUAGE sql
+STABLE
+SET search_path = ''
+SET quote_all_identifiers = off
+AS $$
+  WITH rel(oid) AS (
+    VALUES ('public.observations'::pg_catalog.regclass), ('public.observation_images'::pg_catalog.regclass),
+           ('public.spore_measurement_mosaics'::pg_catalog.regclass),
+           ('private.observation_save_receipts'::pg_catalog.regclass),
+           ('private.observation_save_budget'::pg_catalog.regclass)
+  )
+  SELECT t.tgrelid::pg_catalog.regclass::pg_catalog.text || ' trigger ' || pg_catalog.pg_get_triggerdef(t.oid)
+           || ' enabled=' || t.tgenabled::pg_catalog.text
+           || ' function=' || p.oid::pg_catalog.regprocedure::pg_catalog.text
+           || ' owner=' || p.proowner::pg_catalog.regrole::pg_catalog.text
+           || ' language=' || l.lanname::pg_catalog.text
+           || ' security_definer=' || p.prosecdef::pg_catalog.text
+           || ' config=' || COALESCE(pg_catalog.array_to_string(p.proconfig, ','), '')
+           || ' body_md5=' || pg_catalog.md5(p.prosrc)
+    FROM pg_catalog.pg_trigger t
+    JOIN rel ON rel.oid = t.tgrelid
+    JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+    JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+   WHERE NOT t.tgisinternal
+  UNION ALL
+  SELECT c.oid::pg_catalog.regclass::pg_catalog.text || ' table'
+           || ' owner=' || c.relowner::pg_catalog.regrole::pg_catalog.text
+           || ' rls=' || c.relrowsecurity::pg_catalog.text
+           || ' force_rls=' || c.relforcerowsecurity::pg_catalog.text
+           || ' trigger_grantees=' || COALESCE((
+                SELECT pg_catalog.string_agg(g.name, ',' ORDER BY g.name COLLATE "C")
+                  FROM (SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC'
+                                             ELSE a.grantee::pg_catalog.regrole::pg_catalog.text END AS name
+                          FROM pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
+                         WHERE a.privilege_type = 'TRIGGER') g), '')
+    FROM pg_catalog.pg_class c
+    JOIN rel ON rel.oid = c.oid
+$$;
+
 CREATE FUNCTION private.save_observation_trigger_fingerprint()
 RETURNS pg_catalog.text
 LANGUAGE sql
@@ -1770,36 +1859,35 @@ STABLE
 SET search_path = ''
 SET quote_all_identifiers = off
 AS $$
-  SELECT pg_catalog.md5(pg_catalog.string_agg(
-           pg_catalog.pg_get_triggerdef(t.oid) || ' ' || t.tgenabled::pg_catalog.text || ' '
-             || p.proowner::pg_catalog.regrole::pg_catalog.text, E'\n'
-           ORDER BY t.tgrelid::pg_catalog.regclass::pg_catalog.text, t.tgname))
-    FROM pg_catalog.pg_trigger t
-    JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
-   WHERE t.tgrelid IN ('public.observations'::pg_catalog.regclass, 'public.observation_images'::pg_catalog.regclass,
-                       'public.spore_measurement_mosaics'::pg_catalog.regclass,
-                       'private.observation_save_receipts'::pg_catalog.regclass,
-                       'private.observation_save_budget'::pg_catalog.regclass)
-     AND NOT t.tgisinternal
+  SELECT pg_catalog.md5(pg_catalog.string_agg(x.line, E'\n' ORDER BY x.line COLLATE "C"))
+    FROM private.save_observation_trigger_fingerprint_lines() AS x(line)
 $$;
 
+REVOKE ALL ON FUNCTION private.save_observation_trigger_fingerprint_lines() FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION private.save_observation_trigger_fingerprint() FROM PUBLIC, anon, authenticated, service_role;
 
 DO $$
 DECLARE
   v_actual pg_catalog.text := private.save_observation_trigger_fingerprint();
   v_list pg_catalog.text;
+  v_effective pg_catalog.text;
 BEGIN
-  IF v_actual IS DISTINCT FROM '97013158c83879aa3d8e2e768c7e7796' THEN
-    SELECT pg_catalog.string_agg(pg_catalog.pg_get_triggerdef(t.oid), E'\n' ORDER BY t.tgrelid::pg_catalog.regclass::pg_catalog.text, t.tgname)
+  -- The fingerprint lists direct grantees. An API role could still reach
+  -- TRIGGER through role membership or PUBLIC: check the effective privilege.
+  SELECT pg_catalog.string_agg(r.rolname || ' on ' || t.tab, ', ' ORDER BY r.rolname, t.tab)
+    INTO v_effective
+    FROM (VALUES ('anon'), ('authenticated')) AS r(rolname),
+         (VALUES ('public.observations'), ('public.observation_images'), ('public.spore_measurement_mosaics'),
+                 ('private.observation_save_receipts'), ('private.observation_save_budget')) AS t(tab)
+   WHERE pg_catalog.has_table_privilege(r.rolname, t.tab, 'TRIGGER');
+  IF v_effective IS NOT NULL THEN
+    RAISE EXCEPTION 'save_observation not installed: an API role holds TRIGGER (directly, through PUBLIC or by membership): %', v_effective;
+  END IF;
+  IF v_actual IS DISTINCT FROM '8119b721c6e4f65fa65b91e9f79be40a' THEN
+    SELECT pg_catalog.string_agg(x.line, E'\n' ORDER BY x.line COLLATE "C")
       INTO v_list
-      FROM pg_catalog.pg_trigger t
-     WHERE t.tgrelid IN ('public.observations'::pg_catalog.regclass, 'public.observation_images'::pg_catalog.regclass,
-                         'public.spore_measurement_mosaics'::pg_catalog.regclass,
-                         'private.observation_save_receipts'::pg_catalog.regclass,
-                         'private.observation_save_budget'::pg_catalog.regclass)
-       AND NOT t.tgisinternal;
-    RAISE EXCEPTION 'save_observation not installed: the triggers on the tables it writes are not the expected set (fingerprint %).', v_actual
+      FROM private.save_observation_trigger_fingerprint_lines() AS x(line);
+    RAISE EXCEPTION 'save_observation not installed: the triggers, trigger functions or table security on the tables it writes are not the reviewed set (fingerprint %).', v_actual
       USING DETAIL = v_list;
   END IF;
 END
