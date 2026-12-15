@@ -689,6 +689,25 @@ INSERT INTO public.observation_images (observation_id, user_id, image_type) VALU
 UPDATE public.observations SET user_id = '00000000-0000-4000-8000-0000000d1a02' WHERE id = 99140012;
 SELECT is((SELECT media_version FROM public.observation_images WHERE observation_id = 99140012), 2::bigint,
           'outside a save, a trusted ownership transfer bumps the previous owner''s child as before');
+-- Even with the save marker set by hand, a transfer takes the ordinary
+-- cascade, for images and mosaics.
+INSERT INTO public.spore_measurement_mosaics (observation_id, user_id, storage_key, width_px, height_px, tile_size_px)
+VALUES (99140012, '00000000-0000-4000-8000-0000000d1a02', '00000000-0000-4000-8000-0000000d1a02/mosaic-d1.png', 10, 10, 10);
+SELECT set_config('sporely.save_observation_user', '00000000-0000-4000-8000-0000000d1a01', true);
+UPDATE public.observations SET user_id = pg_temp.a() WHERE id = 99140012;
+SELECT set_config('sporely.save_observation_user', '', true);
+SELECT is((SELECT media_version FROM public.observation_images WHERE observation_id = 99140012), 3::bigint,
+          'a pre-set marker does not narrow an ownership transfer: the image is bumped');
+SELECT is((SELECT media_version FROM public.spore_measurement_mosaics WHERE observation_id = 99140012), 2::bigint,
+          'and the previous owner''s mosaic is bumped too');
+-- Every trigger on a table a save writes runs a function owned by a trusted
+-- role (the migration refuses to install otherwise).
+SELECT is(
+  ARRAY(SELECT t.tgrelid::regclass || '.' || t.tgname FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+         WHERE t.tgrelid IN ('public.observations'::regclass, 'public.observation_images'::regclass,
+                             'public.spore_measurement_mosaics'::regclass)
+           AND NOT t.tgisinternal AND p.proowner::regrole::text NOT IN ('postgres', 'supabase_admin')),
+  ARRAY[]::text[], 'no trigger on a table the save writes runs an untrusted function');
 
 -- Precedence cases that distinguish the RPC from direct DML.
 SELECT is(pg_temp.dml('00000000-0000-4000-8000-0000000d1a08', '{"user-agent": "Mozilla/5.0"}',
@@ -737,6 +756,7 @@ SELECT is(pg_temp.save(pg_temp.a(), 99140002, 1, pg_temp.m(40), '{}', i) ->> 'hi
     '{"action": "set_sporely", "genus": "A", "species": "b", "common_name": null, "sporely_taxon_id": 991401, "provider": {"source_system": "x", "namespace": "n", "external_id": " ", "raw_external_id": null}}',
     '{"action": "set_sporely", "genus": "A", "species": "b", "common_name": null, "sporely_taxon_id": 991401, "provider": {"source_system": "x", "namespace": "n", "external_id": "1"}}',
     '{"action": "set_external_unresolved", "genus": "A", "species": "b", "common_name": null}',
+    '{"action": "set_external_unresolved", "genus": "A", "species": "b", "common_name": null, "provider": {"source_system": "x", "namespace": "n", "external_id": "\t", "raw_external_id": null}}',
     '{"action": "set_external_unresolved", "genus": "A", "species": "b", "common_name": null, "sporely_taxon_id": 991401, "provider": {"source_system": "x", "namespace": "n", "external_id": "1", "raw_external_id": null}}',
     '{"action": "clear", "genus": null, "species": null, "common_name": null, "provider": {"source_system": "x", "namespace": "n", "external_id": "1", "raw_external_id": null}}',
     '{"action": "promote", "genus": null, "species": null, "common_name": null}'
