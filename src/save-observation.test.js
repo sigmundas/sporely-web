@@ -1,0 +1,197 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import {
+  SAVE_MAX_RESENDS,
+  classifySaveResponse,
+  identityForSave,
+  saveObservation,
+  settleSaveAttempt,
+} from './save-observation.js'
+
+const ROW = { id: 7, row_version: 4, notes: 'x' }
+const MUT = '00000000-0000-4000-8000-00000000d201'
+
+// A scripted client: each rpc() call takes the next step. A step is a
+// response object, or an Error to throw (a transport failure).
+function fakeClient(steps) {
+  const calls = []
+  return {
+    calls,
+    async rpc(name, args) {
+      calls.push({ name, args: structuredClone(args) })
+      const step = steps.shift()
+      if (step === undefined) throw new Error(`unexpected call ${name}`)
+      if (step instanceof Error) throw step
+      return typeof step === 'function' ? step(name, args) : step
+    },
+  }
+}
+
+const ok = body => ({ data: body, error: null, status: 200 })
+const pgError = (code, hint, status = 400) => ({ data: null, error: { code, hint, message: `${code} ${hint}` }, status })
+const lost = () => new Error('Failed to fetch')
+
+const request = { observationId: 7, expectedRowVersion: 3, changes: { notes: 'x' } }
+
+test('updated: one call, the authoritative row, the request as sent', async () => {
+  const client = fakeClient([ok({ status: 'updated', row: ROW, identity_outcome: 'none', release_id: null })])
+  const out = await saveObservation(client, request, { mutationId: MUT })
+  assert.equal(out.kind, 'saved')
+  assert.equal(out.status, 'updated')
+  assert.deepEqual(out.row, ROW)
+  assert.equal(client.calls.length, 1)
+  assert.deepEqual(client.calls[0], {
+    name: 'save_observation',
+    args: {
+      p_observation_id: 7, p_expected_row_version: 3, p_mutation_id: MUT,
+      p_changes: { notes: 'x' }, p_identity: null, p_location: null,
+    },
+  })
+})
+
+test('no_change is a save; conflict returns the current row and writes nothing', async () => {
+  assert.equal((await saveObservation(fakeClient([ok({ status: 'no_change', row: ROW })]), request)).kind, 'saved')
+  const out = await saveObservation(fakeClient([ok({ status: 'conflict', row: ROW })]), request)
+  assert.deepEqual([out.kind, out.reason, out.row.row_version], ['conflict', 'version', 4])
+  const moved = await saveObservation(fakeClient([ok({ status: 'conflict', reason: 'point_moved', row: ROW })]), request)
+  assert.equal(moved.reason, 'point_moved')
+})
+
+test('a lost answer is resent identically, and the replay is the outcome', async () => {
+  const client = fakeClient([lost(), ok({ status: 'replay', original: { status: 'updated', identity_outcome: 'none' }, row: ROW })])
+  const out = await saveObservation(client, request, { mutationId: MUT })
+  assert.equal(out.kind, 'saved')
+  assert.equal(out.replayed, true)
+  assert.equal(client.calls.length, 2)
+  assert.deepEqual(client.calls[1], client.calls[0], 'the resend is byte-identical')
+})
+
+test('after the resends are used up the attempt is settled, never resent again', async () => {
+  const steps = Array.from({ length: SAVE_MAX_RESENDS + 1 }, lost)
+  steps.push(ok({ status: 'abandoned', row: ROW }))
+  const client = fakeClient(steps)
+  const out = await saveObservation(client, request, { mutationId: MUT })
+  assert.equal(out.kind, 'abandoned')
+  assert.equal(out.settled, true)
+  assert.equal(client.calls.filter(c => c.name === 'save_observation').length, SAVE_MAX_RESENDS + 1)
+  assert.deepEqual(client.calls.at(-1), { name: 'settle_save_attempt', args: { p_observation_id: 7, p_mutation_id: MUT } })
+})
+
+test('settle returns the receipt of a delivery that did land', async () => {
+  const steps = Array.from({ length: SAVE_MAX_RESENDS + 1 }, lost)
+  steps.push(ok({ status: 'receipt', original: { status: 'updated', identity_outcome: 'applied' }, row: ROW }))
+  const out = await saveObservation(fakeClient(steps), request)
+  assert.deepEqual([out.kind, out.identityOutcome, out.settled], ['saved', 'applied', true])
+})
+
+test('a confirmed abort is resent but does not make the outcome unknown', async () => {
+  const client = fakeClient([pgError('40P01', null), ok({ status: 'updated', row: ROW })])
+  assert.equal((await saveObservation(client, request)).kind, 'saved')
+  const allAborts = fakeClient(Array.from({ length: SAVE_MAX_RESENDS + 1 }, () => pgError('40001', null)))
+  const out = await saveObservation(allAborts, request)
+  assert.equal(out.kind, 'error')
+  assert.equal(allAborts.calls.some(c => c.name === 'settle_save_attempt'), false, 'no settle: no delivery is open')
+})
+
+test('a changeable refusal after an ambiguous delivery is settled first', async () => {
+  for (const answer of [
+    pgError('P0001', 'sporely_upgrade_required'),
+    pgError('23514', 'sporely_privacy_quota'),
+    { data: { status: 'rate_limited', retry_after_seconds: 30, reason: 'save_budget' }, error: null, status: 429 },
+  ]) {
+    const client = fakeClient([lost(), answer, ok({ status: 'abandoned', row: ROW })])
+    const out = await saveObservation(client, request)
+    assert.equal(out.kind, 'abandoned', JSON.stringify(answer))
+    assert.equal(client.calls.at(-1).name, 'settle_save_attempt')
+  }
+})
+
+test('without an ambiguous delivery a refusal or 429 is final and nothing is settled', async () => {
+  const quota = fakeClient([pgError('23514', 'sporely_privacy_quota')])
+  assert.deepEqual(
+    (({ kind, hint }) => ({ kind, hint }))(await saveObservation(quota, request)),
+    { kind: 'error', hint: 'sporely_privacy_quota' })
+  const limited = fakeClient([{ data: null, error: { status: 'rate_limited', retry_after_seconds: 1200, reason: 'save_budget' }, status: 429 }])
+  const out = await saveObservation(limited, request)
+  assert.deepEqual([out.kind, out.retryAfterSeconds, out.reason], ['rate_limited', 1200, 'save_budget'])
+  assert.equal(limited.calls.length, 1, 'the client never sleeps on a 429 itself')
+})
+
+test('input errors after an ambiguous delivery are final (they never change)', async () => {
+  const client = fakeClient([lost(), pgError('22023', 'invalid_input')])
+  const out = await saveObservation(client, request)
+  assert.deepEqual([out.kind, out.hint], ['error', 'invalid_input'])
+  assert.equal(client.calls.length, 2)
+})
+
+test('a reused id is an unknown outcome, not "nothing happened"', async () => {
+  const out = await saveObservation(fakeClient([pgError('22023', 'mutation_id_reused')]), request)
+  assert.equal(out.kind, 'unknown')
+})
+
+test('settle that cannot be reached leaves the outcome unknown', async () => {
+  const out = await settleSaveAttempt(fakeClient(Array.from({ length: SAVE_MAX_RESENDS + 1 }, lost)), 7, MUT)
+  assert.deepEqual([out.kind, out.mutationId], ['unknown', MUT])
+})
+
+test('a gateway 5xx without a Postgres code is a transport failure; one with a code is an error', () => {
+  assert.equal(classifySaveResponse({ data: null, error: { message: 'Bad Gateway' }, status: 502 }).kind, 'transport')
+  assert.equal(classifySaveResponse({ data: null, error: { code: 'XX000', message: 'boom' }, status: 500 }).kind, 'error')
+  assert.equal(classifySaveResponse({ data: null, error: { code: '', message: 'TypeError: fetch failed' }, status: 0 }).kind, 'transport')
+})
+
+test('refused carries its reason; replay of a refusal and of abandoned', () => {
+  assert.deepEqual(
+    (({ kind, reason }) => ({ kind, reason }))(classifySaveResponse(ok({ status: 'refused', reason: 'not_in_release' }))),
+    { kind: 'refused', reason: 'not_in_release' })
+  assert.equal(classifySaveResponse(ok({ status: 'replay', original: { status: 'refused' }, row: ROW })).kind, 'refused')
+  assert.equal(classifySaveResponse(ok({ status: 'replay', original: { status: 'abandoned' }, row: ROW })).kind, 'abandoned')
+})
+
+test('saveObservation refuses to send without an observation id or an edited version', async () => {
+  await assert.rejects(saveObservation(fakeClient([]), { observationId: 7 }), /row_version/)
+  await assert.rejects(saveObservation(fakeClient([]), { expectedRowVersion: 1 }), /observation id/)
+})
+
+test('every attempt gets a fresh mutation id', async () => {
+  const client = fakeClient([ok({ status: 'updated', row: ROW }), ok({ status: 'updated', row: ROW })])
+  await saveObservation(client, request)
+  await saveObservation(client, request)
+  assert.notEqual(client.calls[0].args.p_mutation_id, client.calls[1].args.p_mutation_id)
+  assert.match(client.calls[0].args.p_mutation_id, /^[0-9a-f-]{36}$/)
+})
+
+test('identityForSave: a proven Sporely selection', () => {
+  const columns = {
+    taxon_identity_state: 'sporely_v2', taxon_identity_source_system: 'sporely',
+    taxon_identity_namespace: 'sporely_taxon_id', taxon_identity_external_id: '123', taxon_identity_raw_external_id: null,
+  }
+  assert.deepEqual(identityForSave({ columns, sporelyTaxonId: 123, names: { genus: 'Amanita', species: 'muscaria', common_name: '' } }), {
+    action: 'set_sporely', genus: 'Amanita', species: 'muscaria', common_name: null, sporely_taxon_id: 123,
+    provider: { source_system: 'sporely', namespace: 'sporely_taxon_id', external_id: '123', raw_external_id: null },
+  })
+})
+
+test('identityForSave: external evidence asks for the unresolved fallback', () => {
+  const columns = {
+    taxon_identity_state: 'sporely_v2', taxon_identity_source_system: 'artsdatabanken',
+    taxon_identity_namespace: 'nortaxa_taxon_id', taxon_identity_external_id: '555', taxon_identity_raw_external_id: '555',
+  }
+  const identity = identityForSave({ columns, sporelyTaxonId: 9, names: { genus: 'Boletus', species: 'edulis' } })
+  assert.equal(identity.fallback, 'external_unresolved')
+  assert.equal(identity.provider.source_system, 'artsdatabanken')
+})
+
+test('identityForSave: external unresolved and clear', () => {
+  const columns = {
+    taxon_identity_state: 'external_unresolved', taxon_identity_source_system: 'artsdatabanken',
+    taxon_identity_namespace: 'nortaxa_taxon_id', taxon_identity_external_id: '555', taxon_identity_raw_external_id: null,
+  }
+  assert.equal(identityForSave({ columns, names: { species: 'x' } }).action, 'set_external_unresolved')
+  assert.throws(() => identityForSave({ columns: { taxon_identity_state: 'external_unresolved' } }), /provider/)
+  assert.deepEqual(identityForSave({ columns: null, names: { species: 'free text' } }),
+    { action: 'clear', genus: null, species: 'free text', common_name: null })
+  // A Sporely state without a usable concept id is not a set_sporely.
+  assert.equal(identityForSave({ columns: { taxon_identity_state: 'sporely_v2' }, sporelyTaxonId: null }).action, 'clear')
+})
