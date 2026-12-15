@@ -27,7 +27,8 @@
     "android:signing-info": "Prints SHA-1/SHA-256 for Gradle signing configs, or for an APK path passed after --.",
     "sync:version:bump-code": "Updates native app version metadata and bumps Android versionCode.",
     "release:version:patch": "Bumps package patch version and Android versionCode without creating a git tag.",
-    "test": "Runs the Node test files such as *.test.js."
+    "test": "Runs the Node test files such as *.test.js.",
+    "test:db": "Runs the supabase/tests database tests against an isolated local Supabase stack in Docker (scripts/test-db-local.sh); never touches a hosted project."
   },
   "scripts": {
     "check:node": "node -e \"const major = Number(process.versions.node.split('.')[0]); if (major < 22) { console.error('\\nNode 22+ is required for sporely-web. Current: ' + process.version + '\\nUse nvm install 22 && nvm use 22\\n'); process.exit(1); }\"",
@@ -51,6 +52,7 @@
     "sync:version:bump-code": "node scripts/sync-version.mjs --bump-code",
     "release:version:patch": "npm version patch --no-git-tag-version && npm run sync:version:bump-code",
     "test": "node --test",
+    "test:db": "bash scripts/test-db-local.sh",
     "taxonomy:v2:import": "node scripts/taxonomy-v2/import-release.mjs --local",
     "taxonomy:v2:measure": "node scripts/taxonomy-v2/measure-release.mjs",
     "taxonomy:v2:validate-full-load": "node scripts/taxonomy-v2/measure-release.mjs",
