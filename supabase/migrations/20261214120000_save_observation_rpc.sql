@@ -268,7 +268,7 @@ BEGIN
   UPDATE private.observation_save_receipts
      SET acknowledged_image = NULL, image_bytes = 0
    WHERE acknowledged_image IS NOT NULL
-     AND created_at < pg_catalog.now() - interval '720 hours';
+     AND created_at < pg_catalog.clock_timestamp() - interval '720 hours';
   GET DIAGNOSTICS v_cleared = ROW_COUNT;
   RETURN v_cleared;
 END
@@ -1639,15 +1639,16 @@ AS $$
 $$;
 
 -- =============================================================
--- 12. The two media-version cascades: scope the child UPDATE to the
---     observation's owner. An authenticated PATCH already reaches only the
+-- 12. The two media-version cascades, inside a save: scope the child UPDATE
+--     to the observation's owner. An authenticated PATCH already reaches only the
 --     owner's children (RLS); save_observation runs as its definer, so
 --     without the scope a visibility change would reach a foreign-owned
 --     legacy child, whose ownership guard then refuses the save and names
 --     the other owner. Inside a save (the setting
 --     sporely.save_observation_user), the image cascade also refuses what an
---     authenticated cascade's guard and policy refuse. 20260804120000's
---     bodies verbatim otherwise.
+--     authenticated cascade's guard and policy refuse. Outside a save both
+--     cascades are 20260804120000's, unchanged (a trusted ownership transfer
+--     still bumps the previous owner's children).
 -- =============================================================
 
 CREATE OR REPLACE FUNCTION public._media_bump_child_images_on_obs()
@@ -1664,17 +1665,20 @@ BEGIN
     RETURN NULL;
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended(NEW.user_id::text, 42));
-  -- Inside save_observation (which runs as its definer) the bumped rows are
-  -- checked as an authenticated cascade would check them: the image
-  -- sync-identity guard's rule 2, then the image policy's WITH CHECK. The
-  -- check reads exactly the rows this UPDATE changed, and an error rolls the
-  -- whole save back. Any other writer is unaffected.
   IF COALESCE(pg_catalog.current_setting('sporely.save_observation_user', true), '') = '' THEN
+    -- Every other writer: 20260804120000's cascade, unchanged.
     UPDATE public.observation_images
        SET media_version = media_version + 1
-     WHERE observation_id = NEW.id
-       AND user_id = NEW.user_id;
+     WHERE observation_id = NEW.id;
   ELSE
+    -- Inside save_observation, which runs as its definer: reach only the
+    -- owner's children (an authenticated PATCH reaches only those, by RLS),
+    -- and refuse what an authenticated cascade's image sync-identity guard
+    -- (rule 2) and image policy WITH CHECK would refuse, on exactly the rows
+    -- this UPDATE changed. An error rolls the whole save back. (With several
+    -- failing children the direct path's answer depends on its scan order;
+    -- here the guard's refusal is reported first.) The setting can be set by
+    -- any session, but only ever narrows this cascade.
     WITH bumped AS (
       UPDATE public.observation_images
          SET media_version = media_version + 1
@@ -1711,11 +1715,25 @@ BEGIN
      AND NEW.user_id               IS NOT DISTINCT FROM OLD.user_id THEN
     RETURN NULL;
   END IF;
+  -- Inside save_observation: only the owner's mosaics (as RLS gives an
+  -- authenticated PATCH). Every other writer: unchanged.
   UPDATE public.spore_measurement_mosaics
      SET media_version = media_version + 1
    WHERE observation_id = NEW.id
-     AND user_id = NEW.user_id;
+     AND (COALESCE(pg_catalog.current_setting('sporely.save_observation_user', true), '') = ''
+          OR user_id = NEW.user_id);
   RETURN NULL;
 END $$;
+
+-- =============================================================
+-- 13. No caller-defined trigger on a table the save writes. anon and
+--     authenticated held TRIGGER on spore_measurement_mosaics, which the
+--     mosaic cascade updates as the definer inside a save: a trigger a
+--     direct SQL session attached there would run as postgres. No client
+--     creates triggers. (observations, observation_images and the private
+--     tables grant no TRIGGER to them; pgTAP asserts it.)
+-- =============================================================
+
+REVOKE TRIGGER ON TABLE public.spore_measurement_mosaics FROM anon, authenticated;
 
 COMMIT;
