@@ -607,10 +607,11 @@ LANGUAGE sql
 IMMUTABLE
 SET search_path = ''
 AS $$
-  -- At least one non-whitespace character (tabs and newlines count as
-  -- whitespace); the value itself is stored as sent.
+  -- At least one non-whitespace character; whitespace is the set Python's
+  -- str.strip() removes (tabs, newlines, no-break and other Unicode spaces),
+  -- as the desktop reads these values. The value itself is stored as sent.
   SELECT pg_catalog.jsonb_typeof(p_value) = 'string'
-     AND (p_value #>> '{}') ~ '[^[:space:]]'
+     AND (p_value #>> '{}') ~ '[^[:space:]\u0085   -     　\x1c-\x1f]'
 $$;
 
 -- p_identity (§4.1 input shape). NULL means no operation.
@@ -1354,11 +1355,11 @@ BEGIN
     IF v_req <> v_cur THEN
       v_patch := v_patch || v_req || pg_catalog.jsonb_build_object(
         'species_guess',
-        CASE WHEN COALESCE(v_req ->> 'genus', '') !~ '[^[:space:]]'
-               OR COALESCE(v_req ->> 'species', '') !~ '[^[:space:]]' THEN 'null'::pg_catalog.jsonb
+        CASE WHEN COALESCE(v_req ->> 'genus', '') !~ '[^[:space:]\u0085   -     　\x1c-\x1f]'
+               OR COALESCE(v_req ->> 'species', '') !~ '[^[:space:]\u0085   -     　\x1c-\x1f]' THEN 'null'::pg_catalog.jsonb
              ELSE pg_catalog.to_jsonb(
-                    pg_catalog.regexp_replace(v_req ->> 'genus', '^[[:space:]]+|[[:space:]]+$', '', 'g') || ' ' ||
-                    pg_catalog.regexp_replace(v_req ->> 'species', '^[[:space:]]+|[[:space:]]+$', '', 'g'))
+                    pg_catalog.regexp_replace(v_req ->> 'genus', '^[[:space:]\u0085   -     　\x1c-\x1f]+|[[:space:]\u0085   -     　\x1c-\x1f]+$', '', 'g') || ' ' ||
+                    pg_catalog.regexp_replace(v_req ->> 'species', '^[[:space:]\u0085   -     　\x1c-\x1f]+|[[:space:]\u0085   -     　\x1c-\x1f]+$', '', 'g'))
         END);
     END IF;
   END IF;
@@ -1755,20 +1756,26 @@ REVOKE TRIGGER ON TABLE public.spore_measurement_mosaics FROM anon, authenticate
 -- A trigger attached earlier would survive the revoke, and a trigger runs
 -- its WHEN predicate too. Refuse to install the RPC unless the complete
 -- trigger definitions on the tables the save writes are exactly the
--- repository's (events, timing, predicates, functions, arguments). The
--- fingerprint is the md5 of their pg_get_triggerdef text, ordered by table
--- and name; save_observation_test.sql asserts the same value, so a later
--- migration that changes a trigger on these tables must update both, which
--- is a prompt to review that trigger under the definer.
+-- repository's (events, timing, predicates, functions, arguments), with
+-- their firing mode (enabled, ALWAYS) and their functions' owners. The
+-- fingerprint is the md5 of that text, ordered by table and name. This
+-- migration's expected value never changes, so fresh installs keep working.
+-- A later migration that changes a trigger on these tables asserts its own
+-- new value and updates save_observation_test.sql, which checks the current
+-- schema: a prompt to review that trigger under the definer.
 CREATE FUNCTION private.save_observation_trigger_fingerprint()
 RETURNS pg_catalog.text
 LANGUAGE sql
 STABLE
 SET search_path = ''
+SET quote_all_identifiers = off
 AS $$
-  SELECT pg_catalog.md5(pg_catalog.string_agg(pg_catalog.pg_get_triggerdef(t.oid), E'\n'
+  SELECT pg_catalog.md5(pg_catalog.string_agg(
+           pg_catalog.pg_get_triggerdef(t.oid) || ' ' || t.tgenabled::pg_catalog.text || ' '
+             || p.proowner::pg_catalog.regrole::pg_catalog.text, E'\n'
            ORDER BY t.tgrelid::pg_catalog.regclass::pg_catalog.text, t.tgname))
     FROM pg_catalog.pg_trigger t
+    JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
    WHERE t.tgrelid IN ('public.observations'::pg_catalog.regclass, 'public.observation_images'::pg_catalog.regclass,
                        'public.spore_measurement_mosaics'::pg_catalog.regclass,
                        'private.observation_save_receipts'::pg_catalog.regclass,
@@ -1783,7 +1790,7 @@ DECLARE
   v_actual pg_catalog.text := private.save_observation_trigger_fingerprint();
   v_list pg_catalog.text;
 BEGIN
-  IF v_actual IS DISTINCT FROM 'c61e68c3201c98b4390ecb692837af57' THEN
+  IF v_actual IS DISTINCT FROM '97013158c83879aa3d8e2e768c7e7796' THEN
     SELECT pg_catalog.string_agg(pg_catalog.pg_get_triggerdef(t.oid), E'\n' ORDER BY t.tgrelid::pg_catalog.regclass::pg_catalog.text, t.tgname)
       INTO v_list
       FROM pg_catalog.pg_trigger t
