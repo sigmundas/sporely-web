@@ -17,6 +17,7 @@ import {
   __getDetailObservationForTests,
   __persistDetailAiSelectionForTests,
   __persistDetailLocationForTests,
+  __showDetailObservationForTests,
   __saveDetailForTests,
   __setDetailPublishTestState,
   detailSaveBaseline,
@@ -484,9 +485,9 @@ test('save: an unknown outcome is settled before the next save, and a landed sav
   state.user = { id: OWNER }
   const obs = loadedObservation()
   const restoreDom = installDetailForm(obs, { notes: 'n8' })
-  const settleLimited = { data: null, error: { status: 'rate_limited', retry_after_seconds: 30, reason: 'save_budget' }, status: 429 }
+  const settleRefused = { data: null, error: { code: '42501', hint: 'sporely_account_suspended', message: 'suspended' }, status: 403 }
   const landed = { data: { status: 'receipt', original: { status: 'updated', acknowledged_row_version: 4 }, row: { ...obs, notes: 'n8', row_version: 4 } }, error: null, status: 200 }
-  const db = recordSupabase({ saveAnswers: [transportFailure, transportFailure, transportFailure, transportFailure, settleLimited, landed] })
+  const db = recordSupabase({ saveAnswers: [transportFailure, transportFailure, transportFailure, transportFailure, settleRefused, landed] })
   __setDetailPublishTestState({ obs, isOwner: true, publishNoticeOptions: { showDialog: async () => true } })
   try {
     await __saveDetailForTests()
@@ -532,4 +533,157 @@ test('location: a map pick is one set_point save and adopts the returned row', a
     assert.equal(__getDetailObservationForTests().row_version, 4)
     assert.deepEqual(db.writes, [], 'no direct observation write')
   } finally { restoreDom(); db.restore(); __setDetailPublishTestState() }
+})
+
+// ── D2 stage 1b, after the Codex review ───────────────────────────────────
+
+function withSave(obs, edits, recorder, fn, publishState = {}) {
+  return (async () => {
+    state.user = { id: OWNER }
+    const restoreDom = installDetailForm(obs, edits)
+    const db = recordSupabase(recorder)
+    __setDetailPublishTestState({ obs, isOwner: true, publishNoticeOptions: { showDialog: async () => true }, ...publishState })
+    try { return await fn(db) } finally { restoreDom(); db.restore(); __setDetailPublishTestState() }
+  })()
+}
+
+test('a save started on one find never writes to, or changes, the find opened meanwhile', async () => {
+  const a = loadedObservation({ id: 41, row_version: 3 })
+  const b = loadedObservation({ id: 42, row_version: 9, notes: 'b note' })
+  await withSave(a, { notes: 'for a' }, {
+    saveAnswers: [args => {
+      __showDetailObservationForTests(b) // the user opened B while A's save was on the way
+      return { data: { status: 'updated', row: { ...a, notes: 'for a', row_version: args.p_expected_row_version + 1 } }, error: null, status: 200 }
+    }],
+  }, async db => {
+    await __saveDetailForTests()
+    assert.deepEqual(db.saves().map(x => [x.p_observation_id, x.p_expected_row_version]), [[41, 3]])
+    const shown = __getDetailObservationForTests()
+    assert.deepEqual([shown.id, shown.row_version, shown.notes], [42, 9, 'b note'])
+    assert.equal(lastForm['detail-save-btn'].disabled, false)
+  })
+})
+
+test('an AI-path conflict keeps unsaved typing in the form', async () => {
+  const obs = loadedObservation({ red_list_category: null, red_list_categories_json: null, ...STORED_CANDIDATE_IDENTITY })
+  const server = { ...obs, row_version: 6, notes: 'theirs', habitat: 'birch' }
+  await withSave(obs, { notes: 'typing, not saved' }, {
+    saveAnswers: [{ data: { status: 'conflict', row: server }, error: null, status: 200 }],
+  }, async () => {
+    await __persistDetailAiSelectionForTests({
+      ...SAME_CANDIDATE,
+      selectedPrediction: { ...SAME_CANDIDATE.selectedPrediction, redlistCategory: 'EN', redListCategories: { NO: 'EN' } },
+    })
+    assert.equal(lastForm['detail-notes'].value, 'typing, not saved', 'unsaved typing is kept')
+    assert.equal(lastForm['detail-habitat'].value, 'birch', 'an untouched control adopts the row')
+    assert.equal(lastForm.toast.textContent, t('detail.saveConflictFields', { fields: t('detail.conflictField.notes') }))
+  })
+})
+
+test('an unusable AI candidate records only the AI history, never its assessment', async () => {
+  const obs = loadedObservation({ red_list_category: 'LC', red_list_categories_json: { NO: 'LC' } })
+  const { db } = await persistAi(obs, {
+    selectedService: 'artsorakel',
+    selectedPrediction: { service: 'artsorakel', scientificName: '', taxonId: 'NBIC:9', probability: 0.2, redlistCategory: 'CR', redListCategories: { NO: 'CR' } },
+  })
+  const [write] = db.observationWrites()
+  assert.equal(write.identity, null)
+  assert.equal('red_list_category' in write.patch, false)
+  assert.equal('red_list_categories_json' in write.patch, false)
+  assert.equal(write.patch.ai_selected_taxon_id, 'NBIC:9')
+})
+
+test('a name picked from the search carries no stale AI suggestion or its assessment', async () => {
+  const obs = loadedObservation()
+  const native = { genus: 'Boletus', specificEpithet: 'edulis', vernacularName: 'Porcini', displayName: 'Boletus edulis', sporelyTaxonId: 77 }
+  const stale = { service: 'artsorakel', scientificName: 'Amanita muscaria', taxonId: 'NBIC:1', probability: 0.9, redlistCategory: 'VU', redListCategories: { NO: 'VU' } }
+  await withSave(obs, { taxon: 'Boletus edulis' }, {}, async db => {
+    await __saveDetailForTests()
+    const [args] = db.saves()
+    assert.equal(args.p_identity.species, 'edulis')
+    assert.equal(args.p_changes.ai_selected_taxon_id, null)
+    assert.equal(args.p_changes.ai_selected_at, null)
+    assert.equal(args.p_changes.red_list_category, null)
+    assert.equal(args.p_changes.red_list_categories_json, null)
+  }, { taxon: native, aiPrediction: stale })
+})
+
+test('an unknown outcome is settled even by a Save with nothing new to send', async () => {
+  const obs = loadedObservation()
+  const settleRefused = { data: null, error: { code: '42501', hint: 'sporely_account_suspended', message: 'suspended' }, status: 403 }
+  const ended = { data: { status: 'abandoned', row: obs }, error: null, status: 200 }
+  await withSave(obs, { notes: 'n9' }, {
+    saveAnswers: [transportFailure, transportFailure, transportFailure, transportFailure, settleRefused, ended],
+  }, async db => {
+    await __saveDetailForTests()
+    assert.equal(lastForm.toast.textContent, t('detail.saveUnknown'))
+    // The user puts the note back and saves: nothing to send, but the open
+    // attempt is settled before the page reports success.
+    lastForm['detail-notes'].value = obs.notes
+    await __saveDetailForTests()
+    assert.equal(db.rpcs.filter(r => r.name === 'settle_save_attempt').length, 2, 'the second Save settled the open attempt')
+    assert.equal(db.saves().length, 4, 'no new save was sent')
+    assert.equal(lastForm.toast.textContent, t('detail.saved'))
+  })
+})
+
+test('a settle answered with a 429 pauses the next save of that owner', async () => {
+  const obs = loadedObservation()
+  const settleLimited = { data: null, error: { status: 'rate_limited', retry_after_seconds: 120, reason: 'save_budget' }, status: 429 }
+  await withSave(obs, { notes: 'n10' }, {
+    saveAnswers: [transportFailure, transportFailure, transportFailure, transportFailure, settleLimited],
+  }, async db => {
+    await __saveDetailForTests()
+    const calls = db.rpcs.length
+    await __saveDetailForTests()
+    assert.equal(db.rpcs.length, calls, 'nothing sent during the pause, not even a settle')
+    assert.equal(lastForm.toast.textContent, t('detail.saveRateLimited', { minutes: 2 }))
+  })
+})
+
+test('a taxon_rate pause belongs to its observation only', async () => {
+  const a = loadedObservation({ id: 41 })
+  const b = loadedObservation({ id: 42 })
+  const taxonLimited = { data: null, error: { status: 'rate_limited', retry_after_seconds: 60, reason: 'taxon_rate' }, status: 429 }
+  await withSave(a, { notes: 'n11' }, { saveAnswers: [taxonLimited] }, async db => {
+    await __saveDetailForTests()
+    __showDetailObservationForTests(b)
+    lastForm['detail-notes'].value = 'for b'
+    await __saveDetailForTests()
+    assert.deepEqual(db.saves().map(x => x.p_observation_id), [41, 42], 'another find is not paused')
+  })
+})
+
+test('a taxon change elsewhere with the same label still conflicts with a typed name', async () => {
+  const obs = loadedObservation({ selected_sporely_taxon_id: 5, taxon_identity_state: 'sporely_v2' })
+  const server = { ...obs, row_version: 7, selected_sporely_taxon_id: 6 }
+  await withSave(obs, { taxon: 'Mystery fungus' }, {
+    saveAnswers: [{ data: { status: 'conflict', row: server }, error: null, status: 200 }],
+  }, async () => {
+    await __saveDetailForTests()
+    assert.equal(lastForm['detail-taxon-input'].value, 'Mystery fungus', 'the typed name stays')
+    assert.equal(lastForm.toast.textContent, t('detail.saveConflictFields', { fields: t('detail.conflictField.taxon') }))
+  })
+})
+
+test('a map-pick conflict shows the newer row and asks to place the point again', async () => {
+  const obs = loadedObservation({ gps_latitude: 60, gps_longitude: 10 })
+  const server = { ...obs, row_version: 8, gps_latitude: 61, gps_longitude: 11 }
+  await withSave(obs, {}, { saveAnswers: [{ data: { status: 'conflict', row: server }, error: null, status: 200 }] }, async () => {
+    await __persistDetailLocationForTests(41, { lat: 63.44, lon: 10.4 })
+    const shown = __getDetailObservationForTests()
+    assert.deepEqual([shown.gps_latitude, shown.row_version], [61, 8])
+    assert.equal(lastForm.toast.textContent, t('detail.locationConflict'))
+  })
+})
+
+test('a refused enrichment saves the rest but says the name was not changed', async () => {
+  const obs = loadedObservation()
+  await withSave(obs, { taxon: 'Mystery fungus', notes: 'n12' }, {
+    saveAnswers: [args => ({ data: { status: 'updated', identity_outcome: 'enrichment_refused', row: { ...obs, notes: 'n12', row_version: args.p_expected_row_version + 1 } }, error: null, status: 200 })],
+  }, async () => {
+    await __saveDetailForTests()
+    assert.equal(lastForm.toast.textContent, t('detail.saveNameNotChanged'))
+    assert.equal(__getDetailObservationForTests().notes, 'n12')
+  })
 })

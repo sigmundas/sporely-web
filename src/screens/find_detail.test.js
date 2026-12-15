@@ -1428,7 +1428,7 @@ test('a hand-placed location is a manual/acquired set_point through save_observa
   const source = fs.readFileSync(new URL('./find_detail.js', import.meta.url), 'utf8')
   const start = source.indexOf('async function _persistDetailLocation(')
   const body = source.slice(start, source.indexOf('\n}\n', start))
-  assert.match(body, /await _sendDetailSave\(\{ location: buildDetailSetPointOperation\(patch\) \}\)/)
+  assert.match(body, /await _sendDetailSave\(target, \{ location: buildDetailSetPointOperation\(patch\) \}\)/)
   assert.doesNotMatch(body, /\.update\(/)
 })
 

@@ -11,7 +11,7 @@ before D4's migration is live; Cloudflare branch previews of this work cannot
 save until then. There is no fallback to the old writes (owner: no
 compatibility layers).
 
-## Current stage
+## Stages
 
 **Stage 1a — done (this PR):** `src/save-observation.js`, the client side of
 the RPC, with no UI change.
@@ -33,32 +33,47 @@ the RPC, with no UI change.
   rule the fake could not: a taxon replacement must carry the assessment
   pair (D0 §4.4).
 
-**Next: stage 1b — the detail screen.**
-- `DETAIL_SELECT` loads `row_version`; the form keeps the version it shows.
-- `_save` makes one `save_observation` call: the B1 scalar diff, the identity
-  (from `_applyDetailIdentification`'s inputs), and the assessment pair with
-  a taxon change. The separate `set_observation_identification_v2` call and
-  the PATCH go.
-- `_persistDetailAiSelection` (AI selection unit, plus identity and
-  assessment when the name changes) and `_persistDetailLocation`
-  (`set_point`; `annotate_point` for a same-point provenance or country
-  correction) use the same call.
-- **Conflict UX:** adopt the returned row. A control the user did not touch
-  takes the server's value; a field both changed keeps the user's value and
-  is listed in the message ("changed elsewhere: …"), so the next Save is an
-  explicit decision. Never resend automatically.
-- `rate_limited`: a message with the wait; `save_budget` blocks every save in
-  this tab until then. `refused` (taxon not in the active release) and the
-  D0 §3.3 errors get their own messages (i18n, nb/en).
-- Deletions (plan §8): item 17 (whole-form echo; already narrowed by B1) and
-  the web part of item 6 on these paths: `_removeMissingObservationColumnsFromPatch`
-  (`find_detail.js:681`) and its loops (`:1612`–`:1624`, `:4880`–`:4895`),
-  the read-side 42703 fallbacks (`:698`, `:725`–`:800`, `DETAIL_SELECT_LEGACY`),
-  and `setObservationLocation`'s legacy UPDATE branch
-  (`location-provenance.js:257`).
-- Verification: unit tests for the conflict merge; the DB-backed check
-  extended to the location operations; screenshots of the conflict message
-  for the owner.
+**Stage 1b — done:** the detail screen saves through `save_observation`.
+- The owner read loads `row_version` and has no column-missing fallback.
+- `_save`, `_persistDetailAiSelection` and `_persistDetailLocation` each make
+  one call through `_sendDetailSave`: the B1 scalar diff (never a name
+  column); the identity unit only when it differs from the row's, built by
+  `identityForSave` after the resolver, always with its AI group and the
+  Red List pair (null where none is proposed, D0 §4.4); a `set_point` for a
+  hand-placed point. A moved point can move `row_version` by two.
+- **Conflict** (and an `abandoned` settle): `planDetailConflictMerge`
+  (`src/detail-save-conflict.js`) adopts the server's value into every
+  control the user did not touch, keeps the user's edits, and the message
+  names the fields both sides changed. Nothing is resent; the next Save is
+  checked against the newer row.
+- **Other answers:** a `save_budget` 429 pauses detail saves for its
+  `Retry-After`; an unknown outcome is kept and settled before the next save
+  of that observation (if it landed, the page shows the row instead of
+  sending); refusals, the privacy quota, the upgrade stop and a suspended
+  account have their own messages (en, nb, sv, de).
+- Deleted: the owner read's fallback and `DETAIL_SELECT_LEGACY`, the PATCH
+  column-drop retries, `_applyDetailIdentification` and
+  `IdentificationUnavailableError` (plan deletion items 6 and 17, web).
+  `setObservationLocation` and `persistObservationIdentification` stay for
+  the offline queue (stage 2) and lose their fallbacks in stage 3.
+- Codex review (`gpt-6.2-sol`), 8 findings, all verified and fixed: each
+  save captures its observation, version and row before the first await and
+  applies an answer only while that find is still shown (Save re-enabled in
+  `finally`); conflicts merge against the live controls, so unsaved typing
+  is never overwritten, and a replayed or settled row is reconciled the same
+  way; the taxon compares the whole identity unit, not the label; a rejected
+  AI candidate records only the five AI-history columns, and a search pick
+  carries no stale prediction's AI fields or assessment; unknown attempts
+  are kept per owner and observation and settled even by a Save with
+  nothing new; 429 pauses are owner-wide (`save_budget`, also from a settle)
+  or per observation (`taxon_rate`); a map-pick conflict refreshes the point
+  and asks to place it again; `enrichment_refused` saves the rest and says
+  the name was not changed.
+- Verification: 1598 web unit tests pass (`detail-save-sparse-patch`
+  rewritten against the RPC, plus conflict, pause, unknown-outcome, refusal
+  and location tests; `detail-save-conflict.test.js`); the DB-backed client
+  check adds a real `set_point`. No layout change: the new messages use the
+  existing toast.
 
 **Stage 2 — the offline queue.** `sync-queue.js` replays identity changes
 through `set_observation_identification_v2` (`:824`). A queued edit becomes a

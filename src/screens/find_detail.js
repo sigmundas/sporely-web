@@ -1460,39 +1460,86 @@ async function _resolveSelectionForIdentification(selection) {
 
 // ── Sync-integrity D2: one save_observation call per detail save ─────────
 
-// The page's save budget pause: a `save_budget` 429 is owner-wide (D0 §3.4),
-// so no detail save is sent before this time.
-let detailSaveBlockedUntil = 0
-// An attempt whose outcome is unknown. It is settled before this page sends
-// anything new for that observation (D0 §3.4, §3.6).
-let detailPendingAttempt = null
+// Save pauses after a 429 (D0 §3.4): a `save_budget` pause is owner-wide, a
+// `taxon_rate` pause belongs to one observation.
+let detailSaveBudgetPause = null            // { userId, until }
+const detailTaxonRatePause = new Map()      // observation id -> until
+// Attempts whose outcome is unknown, per owner and observation. Each is
+// settled before anything new is sent for that observation (D0 §3.4, §3.6).
+const detailPendingAttempts = new Map()     // `${userId}:${observationId}` -> mutation id
+
+/** The observation a save is for, captured before the save's first await. */
+function _detailSaveTarget(obs = currentObs) {
+  return { id: obs?.id, rowVersion: obs?.row_version, userId: state.user?.id || null }
+}
+
+/** Whether a save's answer still belongs to the observation on the page. */
+function _detailStillShowing(target) {
+  return Boolean(currentObs) && String(currentObs.id) === String(target.id)
+}
+
+function _pendingKey(target) {
+  return `${target.userId}:${target.id}`
+}
+
+function _recordDetailSavePause(target, outcome) {
+  const limited = outcome?.kind === 'rate_limited' ? outcome
+    : outcome?.blockedBy?.kind === 'rate_limited' ? outcome.blockedBy : null
+  if (!limited) return
+  const until = Date.now() + (limited.retryAfterSeconds || 1) * 1000
+  if (limited.reason === 'taxon_rate') detailTaxonRatePause.set(String(target.id), until)
+  else detailSaveBudgetPause = { userId: target.userId, until }
+}
+
+function _activeDetailSavePause(target) {
+  const now = Date.now()
+  if (detailSaveBudgetPause && detailSaveBudgetPause.userId === target.userId && now < detailSaveBudgetPause.until) {
+    return { kind: 'rate_limited', reason: 'save_budget', retryAfterSeconds: Math.ceil((detailSaveBudgetPause.until - now) / 1000) }
+  }
+  const taxonUntil = detailTaxonRatePause.get(String(target.id)) || 0
+  if (now < taxonUntil) {
+    return { kind: 'rate_limited', reason: 'taxon_rate', retryAfterSeconds: Math.ceil((taxonUntil - now) / 1000) }
+  }
+  return null
+}
 
 /**
- * Send one save for `currentObs` against the version the page holds. Returns
- * the save-observation outcome; a pending unknown attempt is settled first,
- * and if it landed or the row moved the answer is a `conflict` with that row.
+ * Settle the unknown attempt for `target`, if there is one. Returns null when
+ * there is nothing to settle or it ended without moving the row, the settle
+ * outcome when it is still unknown, or a `conflict` with the current row when
+ * the observation moved meanwhile (the attempt landed, or another writer).
  */
-async function _sendDetailSave({ changes = {}, identity = null, location = null } = {}) {
-  const now = Date.now()
-  if (now < detailSaveBlockedUntil) {
-    return { kind: 'rate_limited', reason: 'save_budget', retryAfterSeconds: Math.ceil((detailSaveBlockedUntil - now) / 1000) }
+async function _settleDetailPending(target) {
+  const key = _pendingKey(target)
+  const mutationId = detailPendingAttempts.get(key)
+  if (!mutationId) return null
+  const settled = await settleSaveAttempt(supabase, target.id, mutationId)
+  if (settled.kind === 'unknown') {
+    _recordDetailSavePause(target, settled)
+    return settled
   }
-  const observationId = currentObs.id
-  if (detailPendingAttempt && String(detailPendingAttempt.observationId) === String(observationId)) {
-    const settled = await settleSaveAttempt(supabase, observationId, detailPendingAttempt.mutationId)
-    if (settled.kind === 'unknown') return settled
-    detailPendingAttempt = null
-    // The earlier attempt is decided now. Whatever it did, this save was
-    // composed against an older row: let the user see the current one first.
-    if (settled.row && Number(settled.row.row_version) !== Number(currentObs.row_version)) {
-      return { kind: 'conflict', reason: 'settled', row: settled.row }
-    }
+  detailPendingAttempts.delete(key)
+  if (settled.row && Number(settled.row.row_version) !== Number(target.rowVersion)) {
+    return { kind: 'conflict', reason: 'settled', row: settled.row }
   }
+  return null
+}
+
+/**
+ * Send one save for `target` (captured before the caller's first await)
+ * against the version the page held then. Returns the save-observation
+ * outcome; a pending unknown attempt is settled first.
+ */
+async function _sendDetailSave(target, { changes = {}, identity = null, location = null } = {}) {
+  const paused = _activeDetailSavePause(target)
+  if (paused) return paused
+  const pending = await _settleDetailPending(target)
+  if (pending) return pending
   let outcome
   try {
     outcome = await saveObservation(supabase, {
-      observationId,
-      expectedRowVersion: currentObs.row_version,
+      observationId: target.id,
+      expectedRowVersion: target.rowVersion,
       changes,
       identity,
       location,
@@ -1501,11 +1548,9 @@ async function _sendDetailSave({ changes = {}, identity = null, location = null 
     return { kind: 'error', code: null, hint: null, message: String(error?.message || error) }
   }
   if (outcome.kind === 'unknown' && !outcome.reused) {
-    detailPendingAttempt = { observationId, mutationId: outcome.mutationId }
+    detailPendingAttempts.set(_pendingKey(target), outcome.mutationId)
   }
-  if (outcome.kind === 'rate_limited' && outcome.reason !== 'taxon_rate') {
-    detailSaveBlockedUntil = Date.now() + outcome.retryAfterSeconds * 1000
-  }
+  _recordDetailSavePause(target, outcome)
   return outcome
 }
 
@@ -1533,10 +1578,38 @@ function _detailSaveProblemMessage(outcome) {
 
 const DETAIL_CONFLICT_COLUMNS = ['taxon', 'location', 'habitat', 'notes', 'uncertain', 'visibility', 'is_draft', 'location_precision']
 
+/** The identity unit as one comparable value: a label alone hides a change. */
+function _detailTaxonKey(row) {
+  return JSON.stringify(_detailIdentityUnit(row || {}))
+}
+
+/** A row in the form's representation, `taxon` being its identity unit. */
 function _detailFormFromRow(row) {
   const form = detailSaveBaseline(row || {})
-  form.taxon = formatDisplayName(row?.genus || '', row?.species || '', row?.common_name || '').trim()
+  form.taxon = _detailTaxonKey(row)
   return form
+}
+
+/**
+ * What the form holds now, in the same representation, relative to `obs`
+ * (the row the form shows). A taxon the user typed or picked is a change of
+ * its own whatever its label.
+ */
+function _detailLiveForm(obs) {
+  const byId = id => document.getElementById(id)
+  const text = id => String(byId(id)?.value || '').trim() || null
+  const typed = String(byId('detail-taxon-input')?.value || '').trim()
+  const shown = formatDisplayName(obs?.genus || '', obs?.species || '', obs?.common_name || '').trim()
+  return {
+    location: text('detail-location'),
+    habitat: text('detail-habitat'),
+    notes: text('detail-notes'),
+    uncertain: !!byId('detail-uncertain')?.checked,
+    visibility: toCloudVisibility(document.querySelector('input[name="detail-vis"]:checked')?.value || 'public'),
+    is_draft: byId('detail-draft')?.checked !== false,
+    location_precision: detailLocationPrecisionForSave(obs?.location_precision, byId('detail-obscured')?.checked),
+    taxon: selectedTaxon || typed !== shown ? `typed:${typed}` : _detailTaxonKey(obs),
+  }
 }
 
 /** Put the server's value into one form control. */
@@ -1545,7 +1618,9 @@ function _setDetailFormControl(column, row) {
   switch (column) {
     case 'taxon':
       selectedTaxon = null
-      if (byId('detail-taxon-input')) byId('detail-taxon-input').value = _detailFormFromRow(row).taxon
+      if (byId('detail-taxon-input')) {
+        byId('detail-taxon-input').value = formatDisplayName(row?.genus || '', row?.species || '', row?.common_name || '').trim()
+      }
       break
     case 'location':
     case 'habitat':
@@ -1573,25 +1648,61 @@ function _setDetailFormControl(column, row) {
   }
 }
 
+function _renderDetailCoords() {
+  const coordsEl = document.getElementById('detail-coords')
+  if (coordsEl) {
+    coordsEl.innerHTML = buildGpsMetaHtml({
+      lat: currentObs.gps_latitude,
+      lon: currentObs.gps_longitude,
+      altitude: currentObs.gps_altitude,
+      accuracy: currentObs.gps_accuracy,
+    })
+    coordsEl.style.display = currentObs.gps_latitude ? 'block' : 'none'
+  }
+  _syncDetailLocationActions()
+}
+
 /**
- * A conflict: adopt the newer row. Untouched controls take its values; the
- * fields both sides changed keep the user's value and are named, so the next
- * Save is an explicit choice. Nothing is resent.
+ * Adopt a newer row into the page. Every control the user has not changed
+ * (judged against the row the form showed, using the controls as they are
+ * now) takes the row's value, so the next Save cannot echo an older value
+ * back; the user's own changes stay. Returns the columns both sides changed.
  */
-function _applyDetailConflict(row, { edited = null, proposed = {} } = {}) {
-  const before = edited || _detailFormFromRow(currentObs)
+function _reconcileDetailForm(row) {
+  const before = currentObs
+  const live = _detailLiveForm(before)
   currentObs = { ...currentObs, ...(row || {}) }
   const { adopt, conflicts } = planDetailConflictMerge({
-    edited: before,
-    proposed,
+    edited: _detailFormFromRow(before),
+    proposed: live,
     server: _detailFormFromRow(currentObs),
     columns: DETAIL_CONFLICT_COLUMNS,
   })
   for (const column of adopt) _setDetailFormControl(column, currentObs)
-  showToast(conflicts.length
+  _renderDetailCoords()
+  return conflicts
+}
+
+/**
+ * A conflict (or an ended attempt that left a newer row): adopt the row,
+ * keep the user's edits and name the fields both sides changed. Nothing is
+ * resent; the next Save is an explicit choice.
+ */
+function _applyDetailConflict(row, { message = null } = {}) {
+  const conflicts = _reconcileDetailForm(row)
+  showToast(message || (conflicts.length
     ? t('detail.saveConflictFields', { fields: conflicts.map(column => t(`detail.conflictField.${column}`)).join(', ') })
-    : t('detail.saveConflictUpdated'))
-  return { adopt, conflicts }
+    : t('detail.saveConflictUpdated')))
+  return conflicts
+}
+
+/** Apply a saved outcome's row; a replayed or settled row may be newer. */
+function _adoptDetailSavedRow(outcome) {
+  if (outcome.replayed || outcome.settled) {
+    _reconcileDetailForm(outcome.row)
+  } else {
+    currentObs = { ...currentObs, ...(outcome.row || {}) }
+  }
 }
 
 async function _persistDetailAiSelection(selectionState = {}) {
@@ -1599,36 +1710,43 @@ async function _persistDetailAiSelection(selectionState = {}) {
 
   const patch = buildDetailAiSelectionPatch(selectionState, currentObs)
   if (!patch) return null
-  // The version this selection replaces, as the page holds it.
+  // The observation and version this selection replaces, taken before any
+  // await: the user may open another find meanwhile.
+  const target = _detailSaveTarget()
   const editBaseline = { ...currentObs }
 
   // A candidate whose name was not usable keeps the EXISTING identification
   // (`patch` has no name columns then), so applying its identity would pair
-  // one taxon's name with another's identity: no identity operation at all.
-  // The candidate's identifier is still recorded as provider history in the
-  // `ai_selected_*` columns.
+  // one taxon's name with another's identity: no identity operation, and
+  // none of its assessment either (that describes the candidate's taxon,
+  // not the stored one). Only the five AI-history columns record the pick.
   const accepted = aiSelectionWarrantsIdentityTransition(selectionState.selectedPrediction)
   const identity = accepted
     ? await _detailIdentityForSave(
       externalTaxonomySelectionForCandidate(selectionState.selectedPrediction),
-      _detailNamesForSave(patch),
+      _detailNamesForSave(patch, editBaseline),
+      editBaseline,
     )
     : null
 
-  // Only the AI-selection and Red List columns this selection changed; with an
-  // identity, the whole dependent set (D0 §4.4).
   const proposed = _withoutNameColumns(patch)
+  if (!accepted) for (const column of OBSERVATION_RED_LIST_GROUP) delete proposed[column]
   let changes = diffObservationScalars(editBaseline, proposed)
   if (identity) changes = _withIdentityDependentColumns(changes, proposed)
   if (!identity && !Object.keys(changes).length) {
-    _renderDetailAiTabs()
-    _renderDetailAiResults()
+    if (_detailStillShowing(target)) {
+      _renderDetailAiTabs()
+      _renderDetailAiResults()
+    }
     return null
   }
 
-  const outcome = await _sendDetailSave({ changes, identity })
+  const outcome = await _sendDetailSave(target, { changes, identity })
+  // An answer for a find the page no longer shows changes nothing on screen;
+  // that find is read afresh when it is opened again.
+  if (!_detailStillShowing(target)) return outcome.kind === 'saved' ? changes : null
   if (outcome.kind === 'saved') {
-    currentObs = { ...currentObs, ...(outcome.row || {}) }
+    _adoptDetailSavedRow(outcome)
     _renderDetailAiTabs()
     _renderDetailAiResults()
     return changes
@@ -3856,9 +3974,14 @@ async function _persistDetailLocation(observationId, picked) {
   // A hand-placed point is manual/acquired: one `set_point` in a
   // save_observation call writes the coordinates with their provenance, and
   // the server clears the old place's country and region (sync-integrity D2).
-  const outcome = await _sendDetailSave({ location: buildDetailSetPointOperation(patch) })
-  if (outcome.kind === 'conflict' && outcome.row) {
-    _applyDetailConflict(outcome.row)
+  const target = _detailSaveTarget()
+  const outcome = await _sendDetailSave(target, { location: buildDetailSetPointOperation(patch) })
+  if (!_detailStillShowing(target)) return
+  if ((outcome.kind === 'conflict' || outcome.kind === 'abandoned') && outcome.row) {
+    // The picker has closed: the point was not saved, and the page now shows
+    // the newer row (its coordinates included). Placing it again is the
+    // user's choice.
+    _applyDetailConflict(outcome.row, { message: t('detail.locationConflict') })
     return
   }
   if (outcome.kind !== 'saved') {
@@ -3869,19 +3992,8 @@ async function _persistDetailLocation(observationId, picked) {
     return
   }
 
-  currentObs = { ...currentObs, ...(outcome.row || {}) }
-
-  const coordsEl = document.getElementById('detail-coords')
-  if (coordsEl) {
-    coordsEl.innerHTML = buildGpsMetaHtml({
-      lat: currentObs.gps_latitude,
-      lon: currentObs.gps_longitude,
-      altitude: currentObs.gps_altitude,
-      accuracy: currentObs.gps_accuracy,
-    })
-    coordsEl.style.display = 'block'
-  }
-  _syncDetailLocationActions()
+  _adoptDetailSavedRow(outcome)
+  _renderDetailCoords()
   // The place name suggestions belonged to the old point. Re-running the
   // lookup replaces an auto-applied name and leaves a hand-typed one alone.
   _startDetailLocationLookup(currentObs)
@@ -4698,13 +4810,21 @@ async function _loadDetailPrivacyState(obs) {
   }
 }
 
-export function __setDetailPublishTestState({ obs = null, isOwner = true, publishNoticeOptions = {} } = {}) {
+export function __setDetailPublishTestState({ obs = null, isOwner = true, publishNoticeOptions = {}, taxon = null, aiPrediction = null } = {}) {
   currentObs = obs
   currentObsIsOwner = isOwner
-  selectedTaxon = null
+  selectedTaxon = taxon
+  detailAiState.selectedPrediction = aiPrediction
+  detailAiState.selectedService = aiPrediction?.service || null
   detailPublishNoticeOptions = publishNoticeOptions
-  detailSaveBlockedUntil = 0
-  detailPendingAttempt = null
+  detailSaveBudgetPause = null
+  detailTaxonRatePause.clear()
+  detailPendingAttempts.clear()
+}
+
+/** Show another observation, as opening a different find does. */
+export function __showDetailObservationForTests(obs) {
+  currentObs = obs
 }
 
 export function __persistDetailLocationForTests(observationId, picked) {
@@ -4745,6 +4865,18 @@ async function _save() {
 
   const btn = document.getElementById('detail-save-btn')
   btn.disabled = true
+  try {
+    await _saveDetail()
+  } finally {
+    btn.disabled = false
+  }
+}
+
+async function _saveDetail() {
+  // Sync-integrity D2: the observation, its version and the row the form
+  // shows, taken before any await (the publish notice, the resolver).
+  const target = _detailSaveTarget()
+  const openedRow = currentObs
 
   // Sync-integrity B1: the form's scalar values. The AI-selection and Red List
   // columns are no longer copied in from `currentObs`: echoing the row as
@@ -4757,17 +4889,16 @@ async function _save() {
     uncertain:  document.getElementById('detail-uncertain').checked,
     visibility: toCloudVisibility(document.querySelector('input[name="detail-vis"]:checked')?.value || 'public'),
     is_draft: document.getElementById('detail-draft')?.checked !== false,
-    location_precision: detailLocationPrecisionForSave(currentObs.location_precision, document.getElementById('detail-obscured')?.checked),
+    location_precision: detailLocationPrecisionForSave(openedRow.location_precision, document.getElementById('detail-obscured')?.checked),
   }
-  // The version the user edited, as the form showed it. Taken before the
-  // identification RPC updates `currentObs`.
-  const editBaseline = detailSaveBaseline(currentObs)
+  // The version the user edited, as the form showed it.
+  const editBaseline = detailSaveBaseline(openedRow)
 
   const taxonInputValue = document.getElementById('detail-taxon-input').value.trim()
   const currentDisplayName = formatDisplayName(
-    currentObs.genus || '',
-    currentObs.species || '',
-    currentObs.common_name || '',
+    openedRow.genus || '',
+    openedRow.species || '',
+    openedRow.common_name || '',
   ).trim()
   const selectedPrediction = detailAiState.selectedPrediction || detailAiState.selectedPredictionByService?.[detailAiState.selectedService] || null
 
@@ -4784,19 +4915,24 @@ async function _save() {
         species: selectedTaxon.specificEpithet || null,
         common_name: selectedTaxon.vernacularName || null,
       },
-      currentObs,
+      openedRow,
     )
-    patch.ai_selected_service = detailAiState.selectedService || selectedPrediction?.service || null
-    patch.ai_selected_taxon_id = selectedPrediction?.taxonId || null
-    patch.ai_selected_scientific_name = selectedPrediction?.scientificName || null
-    patch.ai_selected_probability = detailAiState.selectedService
-      ? detailAiState.selectedProbabilityByService?.[detailAiState.selectedService] ?? selectedPrediction?.probability ?? null
-      : selectedPrediction?.probability ?? null
-    patch.ai_selected_at = new Date().toISOString()
-    if (selectedPrediction) {
-      patch.red_list_category = getPredictionRedlistCategory(selectedPrediction) || null
-      patch.red_list_categories_json = getPredictionRedlistCategoriesMap(selectedPrediction)
-    }
+    // Sync-integrity D2: the AI suggestion and its assessment describe the
+    // provider candidate the user clicked. A name picked from the taxon
+    // search is not that candidate, so it carries no AI suggestion and no
+    // assessment (both cleared), never a stale prediction's.
+    const prediction = selectedTaxon.providerCandidate ? selectedPrediction : null
+    patch.ai_selected_service = prediction ? (detailAiState.selectedService || prediction.service || null) : null
+    patch.ai_selected_taxon_id = prediction?.taxonId || null
+    patch.ai_selected_scientific_name = prediction?.scientificName || null
+    patch.ai_selected_probability = prediction
+      ? (detailAiState.selectedService
+        ? detailAiState.selectedProbabilityByService?.[detailAiState.selectedService] ?? prediction.probability ?? null
+        : prediction.probability ?? null)
+      : null
+    patch.ai_selected_at = prediction ? new Date().toISOString() : null
+    patch.red_list_category = prediction ? (getPredictionRedlistCategory(prediction) || null) : null
+    patch.red_list_categories_json = prediction ? getPredictionRedlistCategoriesMap(prediction) : null
   } else if (taxonInputValue !== currentDisplayName) {
     patch.genus       = null
     patch.species     = taxonInputValue || null
@@ -4834,18 +4970,17 @@ async function _save() {
   let publishConfirmed = true
   if (_changesAny(editBaseline, patch, OBSERVATION_PRIVACY_GROUP)) {
     publishConfirmed = await confirmPublishIfNeeded(
-      await _loadDetailPrivacyState(currentObs),
+      await _loadDetailPrivacyState(openedRow),
       patch,
       { when: 'save', ...detailPublishNoticeOptions, loadFacts: () => loadExistingObservationFacts({
         client: supabase,
-        observationId: currentObs.id,
-        userId: state.user.id,
+        observationId: target.id,
+        userId: target.userId,
       }) },
     )
   }
   if (!publishConfirmed) {
-    _restoreDetailPublishControls(currentObs)
-    btn.disabled = false
+    if (_detailStillShowing(target)) _restoreDetailPublishControls(currentObs)
     return
   }
 
@@ -4859,11 +4994,11 @@ async function _save() {
     if (identityWarranted) {
       identity = await _detailIdentityForSave(
         taxonomySelectionForTaxon(selectedTaxon),
-        _detailNamesForSave(patch),
+        _detailNamesForSave(patch, openedRow),
+        openedRow,
       )
     }
   } catch (identityError) {
-    btn.disabled = false
     showToast(t('detail.saveFailed', {
       message: String(identityError?.message || identityError || 'Unknown error'),
     }))
@@ -4873,28 +5008,32 @@ async function _save() {
   let changes = diffObservationScalars(editBaseline, proposed)
   if (identity) changes = _withIdentityDependentColumns(changes, proposed)
 
-  if (identity || Object.keys(changes).length) {
-    const outcome = await _sendDetailSave({ changes, identity })
-    if (outcome.kind === 'saved') {
-      currentObs = { ...currentObs, ...(outcome.row || {}) }
-    } else if ((outcome.kind === 'conflict' || outcome.kind === 'abandoned') && outcome.row) {
-      btn.disabled = false
-      // `currentObs` is still the row the form was opened on.
-      _applyDetailConflict(outcome.row, { proposed: { ...patch, taxon: taxonInputValue } })
-      return
+  // With nothing to send, an earlier attempt of unknown outcome may still
+  // land: it is settled before the page reports the find as saved.
+  const outcome = identity || Object.keys(changes).length
+    ? await _sendDetailSave(target, { changes, identity })
+    : await _settleDetailPending(target)
+  if (!_detailStillShowing(target)) return
+  if (outcome && outcome.kind !== 'saved') {
+    if ((outcome.kind === 'conflict' || outcome.kind === 'abandoned') && outcome.row) {
+      _applyDetailConflict(outcome.row)
     } else {
-      btn.disabled = false
       showToast(_detailSaveProblemMessage(outcome))
-      return
     }
+    return
   }
-
-  btn.disabled = false
+  if (outcome) _adoptDetailSavedRow(outcome)
+  if (outcome?.identityOutcome === 'enrichment_refused') {
+    // The other fields were saved; the name and provenance were not (the
+    // find's taxon is not in the active release). Stay on the page so the
+    // user sees what was refused.
+    showToast(t('detail.saveNameNotChanged'))
+    return
+  }
 
   if (detailImageCropDirty) {
     const cropError = await _persistDetailImageCrops()
     if (cropError) {
-      btn.disabled = false
       showToast(t('detail.saveFailed', { message: String(cropError?.message || cropError || 'Unknown error') }))
       return
     }
