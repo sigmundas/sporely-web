@@ -25,7 +25,7 @@ the RPC, with no UI change.
 - `identityForSave`: `set_sporely` (provider tuple; `fallback:
   'external_unresolved'` for non-Sporely evidence), `set_external_unresolved`,
   `clear`, each with the whole name.
-- Verification: `src/save-observation.test.js` (18 cases, fake client), and
+- Verification: `src/save-observation.test.js` (23 cases, fake client), and
   `supabase/tests/save_observation_client_test.sh`, which drives the module
   through the real `@supabase/supabase-js` against the isolated stack:
   updated, replay, conflict, an identity clear, settle and a late delivery,

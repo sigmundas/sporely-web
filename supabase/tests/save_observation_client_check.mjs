@@ -58,5 +58,6 @@ execSync(FILL_BUDGET_CMD, { stdio: 'inherit' })
 const limited = await saveObservation(client, { observationId: obs, expectedRowVersion: 3, changes: { notes: 'over budget' } })
 assert.equal(limited.kind, 'rate_limited', JSON.stringify(limited))
 assert.equal(limited.reason, 'save_budget')
-assert.ok(limited.retryAfterSeconds > 0)
+// Decoded from the RPC body: a fresh one-hour window, not a default.
+assert.ok(limited.retryAfterSeconds > 3000 && limited.retryAfterSeconds <= 3600, String(limited.retryAfterSeconds))
 step('a full budget is rate_limited through supabase-js', `${limited.retryAfterSeconds}s`)

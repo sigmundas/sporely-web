@@ -21,9 +21,18 @@
 //                owner-wide, taxon_rate per observation); nothing written
 //   abandoned    a settle ended the attempt; nothing was or will be written
 //   error        a final error (`code`, `hint`, `message`)
-//   unknown      the outcome could not be learned (settle itself failed, or
-//                the id was reported reused); reload the row, and settle
-//                `mutationId` before this edit is sent again
+//   unknown      the outcome could not be learned. With `blockedBy` (settle
+//                answered 429 or a refusal, or could not be reached): keep
+//                `mutationId` and settle it again later, before this edit is
+//                sent again. With `reused: true` (the server reported the id
+//                reused): do NOT settle, which would return another
+//                payload's receipt; reload the row and decide the edit
+//                field by field (D0 §3.4).
+//
+// `saved`, `refused` and `abandoned` from a replay or a settle also carry
+// `original` (the receipt: status, acknowledged_row_version, the
+// acknowledged image while it is served), since `row` is the current row and
+// may be newer than what this attempt wrote (D0 §3.6).
 
 export const SAVE_MAX_RESENDS = 3
 
@@ -38,6 +47,8 @@ const CHANGEABLE_HINTS = new Set([
 ])
 
 const ABORT_CODES = new Set(['40P01', '40001'])
+// A Postgres error (SQLSTATE) means the transaction rolled back: definite.
+const SQLSTATE = /^[0-9A-Z]{5}$/
 
 export function newMutationId() {
   return globalThis.crypto.randomUUID()
@@ -58,8 +69,8 @@ export function identityForSave({ columns = null, sporelyTaxonId = null, names =
     species: blankToNull(names.species),
     common_name: blankToNull(names.common_name),
   }
-  const provider = columns && columns.taxon_identity_source_system
-    && columns.taxon_identity_namespace && columns.taxon_identity_external_id
+  const provider = columns && nonblank(columns.taxon_identity_source_system)
+    && nonblank(columns.taxon_identity_namespace) && nonblank(columns.taxon_identity_external_id)
     ? {
         source_system: columns.taxon_identity_source_system,
         namespace: columns.taxon_identity_namespace,
@@ -67,7 +78,9 @@ export function identityForSave({ columns = null, sporelyTaxonId = null, names =
         raw_external_id: blankToNull(columns.taxon_identity_raw_external_id),
       }
     : null
-  if (columns?.taxon_identity_state === 'sporely_v2' && positiveInteger(sporelyTaxonId)) {
+  if (columns?.taxon_identity_state === 'sporely_v2') {
+    // Never fall through to `clear`: that would erase the binding.
+    if (!positiveInteger(sporelyTaxonId)) throw new Error('a Sporely identity needs its concept id')
     const identity = { action: 'set_sporely', ...name, sporely_taxon_id: Number(sporelyTaxonId) }
     if (provider) {
       identity.provider = provider
@@ -108,16 +121,19 @@ export async function saveObservation(client, {
   if (!Number.isSafeInteger(Number(expectedRowVersion)) || Number(expectedRowVersion) < 1) {
     throw new Error('saveObservation needs the row_version the user edited')
   }
-  const args = {
+  // Snapshot: a caller mutating its objects while a call is pending must not
+  // change what a resend under the same id carries.
+  const args = structuredClone({
     p_observation_id: Number(observationId),
     p_expected_row_version: Number(expectedRowVersion),
     p_mutation_id: mutationId,
     p_changes: changes || {},
     p_identity: identity,
     p_location: location,
-  }
+  })
+  const resends = Math.min(Math.max(0, Number(maxResends) || 0), SAVE_MAX_RESENDS)
   let ambiguous = false
-  for (let send = 0; send <= maxResends; send += 1) {
+  for (let send = 0; send <= resends; send += 1) {
     const outcome = await callRpc(client, 'save_observation', args)
     if (outcome.kind === 'transport') { ambiguous = true; continue }
     if (outcome.kind === 'aborted') continue
@@ -136,12 +152,19 @@ export async function saveObservation(client, {
 /** End an attempt whose outcome is unknown (D0 §3.6). */
 export async function settleSaveAttempt(client, observationId, mutationId, { maxResends = SAVE_MAX_RESENDS } = {}) {
   const args = { p_observation_id: Number(observationId), p_mutation_id: mutationId }
-  for (let send = 0; send <= maxResends; send += 1) {
+  const resends = Math.min(Math.max(0, Number(maxResends) || 0), SAVE_MAX_RESENDS)
+  let last = null
+  for (let send = 0; send <= resends; send += 1) {
     const outcome = await callRpc(client, 'settle_save_attempt', args)
-    if (outcome.kind === 'transport' || outcome.kind === 'aborted') continue
-    return { ...outcome, mutationId, settled: true }
+    if (outcome.kind === 'transport' || outcome.kind === 'aborted') { last = outcome; continue }
+    // Only a receipt or abandoned ends the attempt. A 429 or a refusal of
+    // settle leaves the original delivery able to land later.
+    if (outcome.kind === 'saved' || outcome.kind === 'refused' || outcome.kind === 'abandoned') {
+      return { ...outcome, mutationId, settled: true }
+    }
+    return { kind: 'unknown', mutationId, blockedBy: outcome }
   }
-  return { kind: 'unknown', mutationId }
+  return { kind: 'unknown', mutationId, blockedBy: last }
 }
 
 /**
@@ -150,24 +173,31 @@ export async function settleSaveAttempt(client, observationId, mutationId, { max
  */
 export function classifySaveResponse(response) {
   const { data = null, error = null, status = null } = response || {}
+  // postgrest-js 2.x puts a non-2xx body in `error`.
   const body = isObject(data) ? data : (isObject(error) && typeof error.status === 'string' ? error : null)
-  if (body?.status === 'rate_limited' || status === 429) {
+  if (body?.status === 'rate_limited') {
     return {
       kind: 'rate_limited',
-      retryAfterSeconds: positiveInteger(body?.retry_after_seconds) ? Number(body.retry_after_seconds) : 1,
-      reason: body?.reason || 'save_budget',
+      retryAfterSeconds: positiveInteger(body.retry_after_seconds) ? Number(body.retry_after_seconds) : 1,
+      reason: body.reason || null,
     }
   }
-  if (error) {
+  if (status === 429) {
+    // A 429 without the RPC's body (a proxy): nothing reached the database.
+    return { kind: 'rate_limited', retryAfterSeconds: 1, reason: null }
+  }
+  if (error && !body) {
     if (ABORT_CODES.has(error.code)) return { kind: 'aborted', code: error.code }
-    if (!error.code && (status === 0 || status == null || status >= 500)) {
+    // Only a Postgres error is definite. A network failure, a gateway error,
+    // or an unreadable 2xx reply may follow a committed save.
+    if (!SQLSTATE.test(String(error.code || '')) && !(status >= 400 && status < 500)) {
       return { kind: 'transport', message: String(error.message || 'network error') }
     }
     // A used id under another payload or observation is a client defect, and
     // the receipt that caused it can cascade away later: never "nothing
-    // happened" (D0 §3.4). The caller reloads the row.
+    // happened", and never settled (D0 §3.4). The caller reloads the row.
     if (error.hint === 'mutation_id_reused') {
-      return { kind: 'unknown', code: error.code, hint: error.hint, message: String(error.message || '') }
+      return { kind: 'unknown', reused: true, code: error.code, hint: error.hint, message: String(error.message || '') }
     }
     return {
       kind: 'error',
@@ -191,7 +221,8 @@ export function classifySaveResponse(response) {
     case 'abandoned':
       return { kind: 'abandoned', row: body.row || null }
     default:
-      return { kind: 'error', code: null, hint: null, message: `unexpected answer ${String(body.status)}` }
+      // An answer this client does not know cannot prove nothing was written.
+      return { kind: 'transport', message: `unexpected answer ${String(body.status)}` }
   }
 }
 
@@ -206,17 +237,18 @@ async function callRpc(client, name, args) {
 }
 
 function fromOriginal(body) {
-  const original = body.original || {}
+  const original = isObject(body.original) ? body.original : {}
+  const row = body.row || null
   switch (original.status) {
     case 'updated':
     case 'no_change':
-      return { ...saved(original.status, { ...original, row: body.row }), replayed: true }
+      return { ...saved(original.status, { ...original, row }), replayed: true, original }
     case 'refused':
-      return { kind: 'refused', reason: original.reason || null, row: body.row || null, replayed: true }
+      return { kind: 'refused', reason: original.reason || null, row, releaseId: original.release_id ?? null, replayed: true, original }
     case 'abandoned':
-      return { kind: 'abandoned', row: body.row || null, replayed: true }
+      return { kind: 'abandoned', row, replayed: true, original }
     default:
-      return { kind: 'error', code: null, hint: null, message: `unexpected receipt ${String(original.status)}` }
+      return { kind: 'transport', message: `unexpected receipt ${String(original.status)}` }
   }
 }
 
@@ -238,6 +270,10 @@ function recordsNothingAndCanChange(outcome) {
   return outcome.hint !== 'invalid_input' && outcome.hint !== 'invalid_identity'
     && outcome.hint !== 'mutation_id_reused' && outcome.hint !== 'not_owner'
     && outcome.hint !== 'sporely_requires_read_committed'
+}
+
+function nonblank(value) {
+  return typeof value === 'string' && value.trim() !== ''
 }
 
 function isObject(value) {

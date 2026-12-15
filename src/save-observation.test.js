@@ -125,14 +125,80 @@ test('input errors after an ambiguous delivery are final (they never change)', a
   assert.equal(client.calls.length, 2)
 })
 
-test('a reused id is an unknown outcome, not "nothing happened"', async () => {
-  const out = await saveObservation(fakeClient([pgError('22023', 'mutation_id_reused')]), request)
-  assert.equal(out.kind, 'unknown')
+test('a reused id is an unknown outcome, not "nothing happened", and is never settled', async () => {
+  const client = fakeClient([pgError('22023', 'mutation_id_reused')])
+  const out = await saveObservation(client, request)
+  assert.deepEqual([out.kind, out.reused], ['unknown', true])
+  assert.equal(client.calls.length, 1)
 })
 
 test('settle that cannot be reached leaves the outcome unknown', async () => {
   const out = await settleSaveAttempt(fakeClient(Array.from({ length: SAVE_MAX_RESENDS + 1 }, lost)), 7, MUT)
-  assert.deepEqual([out.kind, out.mutationId], ['unknown', MUT])
+  assert.deepEqual([out.kind, out.mutationId, out.blockedBy.kind], ['unknown', MUT, 'transport'])
+  assert.equal(out.settled, undefined)
+})
+
+test('a settle answered with a 429 or a refusal is not a settle', async () => {
+  for (const answer of [
+    { data: null, error: { status: 'rate_limited', retry_after_seconds: 900, reason: 'save_budget' }, status: 429 },
+    pgError('42501', 'sporely_account_suspended', 403),
+  ]) {
+    const steps = Array.from({ length: SAVE_MAX_RESENDS + 1 }, lost)
+    steps.push(answer)
+    const out = await saveObservation(fakeClient(steps), request, { mutationId: MUT })
+    assert.equal(out.kind, 'unknown', JSON.stringify(answer))
+    assert.equal(out.mutationId, MUT, 'the id is kept for a later settle')
+    assert.equal(out.settled, undefined)
+  }
+  const limited = await settleSaveAttempt(fakeClient([{ data: null, error: { status: 'rate_limited', retry_after_seconds: 900, reason: 'save_budget' }, status: 429 }]), 7, MUT)
+  assert.deepEqual([limited.blockedBy.kind, limited.blockedBy.retryAfterSeconds], ['rate_limited', 900])
+})
+
+test('an unreadable 2xx reply or a gateway error is ambiguous, not final', async () => {
+  // postgrest-js 2.116: invalid JSON in a 2xx body.
+  const unreadable = { data: null, error: { message: 'Unexpected token < in JSON' }, status: 200 }
+  const gateway = { data: null, error: { code: 'PGRST000', message: 'could not connect' }, status: 503 }
+  for (const answer of [unreadable, gateway, ok({ status: 'something_new' })]) {
+    const client = fakeClient([answer, ok({ status: 'replay', original: { status: 'updated' }, row: ROW })])
+    const out = await saveObservation(client, request)
+    assert.deepEqual([out.kind, out.replayed], ['saved', true], JSON.stringify(answer))
+    assert.deepEqual(client.calls[1], client.calls[0])
+  }
+  // A PostgREST client error (4xx) is definite.
+  assert.equal(classifySaveResponse({ data: null, error: { code: 'PGRST202', message: 'no function' }, status: 404 }).kind, 'error')
+})
+
+test('a bare proxy 429 has no reason; the RPC 429 is decoded from the body', () => {
+  assert.deepEqual(classifySaveResponse({ data: null, error: { message: 'Too Many Requests' }, status: 429 }),
+    { kind: 'rate_limited', retryAfterSeconds: 1, reason: null })
+  assert.deepEqual(
+    classifySaveResponse({ data: null, error: { status: 'rate_limited', retry_after_seconds: 42, reason: 'taxon_rate' }, status: 429 }),
+    { kind: 'rate_limited', retryAfterSeconds: 42, reason: 'taxon_rate' })
+})
+
+test('resends carry the payload as first sent, and never more than three', async () => {
+  const changes = { notes: 'first' }
+  const client = fakeClient([
+    () => { changes.notes = 'edited meanwhile'; throw new Error('Failed to fetch') },
+    ok({ status: 'updated', row: ROW }),
+  ])
+  await saveObservation(client, { ...request, changes })
+  assert.equal(client.calls[1].args.p_changes.notes, 'first')
+  const many = fakeClient(Array.from({ length: 10 }, lost))
+  await saveObservation(many, request, { maxResends: 9 })
+  assert.equal(many.calls.filter(c => c.name === 'save_observation').length, SAVE_MAX_RESENDS + 1)
+})
+
+test('a replay keeps the receipt beside the newer current row', () => {
+  const out = classifySaveResponse(ok({
+    status: 'replay',
+    original: { status: 'updated', acknowledged_row_version: 4, acknowledged_image: { notes: 'mine' }, identity_outcome: 'none' },
+    row: { ...ROW, row_version: 5 },
+  }))
+  assert.deepEqual([out.kind, out.row.row_version, out.original.acknowledged_row_version, out.original.acknowledged_image.notes],
+    ['saved', 5, 4, 'mine'])
+  const refused = classifySaveResponse(ok({ status: 'receipt', original: { status: 'refused', reason: 'not_in_release', release_id: 'r7' }, row: ROW }))
+  assert.deepEqual([refused.kind, refused.releaseId], ['refused', 'r7'])
 })
 
 test('a gateway 5xx without a Postgres code is a transport failure; one with a code is an error', () => {
@@ -192,6 +258,10 @@ test('identityForSave: external unresolved and clear', () => {
   assert.throws(() => identityForSave({ columns: { taxon_identity_state: 'external_unresolved' } }), /provider/)
   assert.deepEqual(identityForSave({ columns: null, names: { species: 'free text' } }),
     { action: 'clear', genus: null, species: 'free text', common_name: null })
-  // A Sporely state without a usable concept id is not a set_sporely.
-  assert.equal(identityForSave({ columns: { taxon_identity_state: 'sporely_v2' }, sporelyTaxonId: null }).action, 'clear')
+  // A Sporely state without a usable concept id fails locally: falling
+  // through to clear would erase the binding.
+  assert.throws(() => identityForSave({ columns: { taxon_identity_state: 'sporely_v2' }, sporelyTaxonId: null }), /concept id/)
+  assert.throws(() => identityForSave({ columns: { taxon_identity_state: 'sporely_v2' }, sporelyTaxonId: 2 ** 60 }), /concept id/)
+  // A blank provider field is no provider.
+  assert.throws(() => identityForSave({ columns: { ...columns, taxon_identity_external_id: '   ' } }), /provider/)
 })
