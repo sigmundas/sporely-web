@@ -264,11 +264,13 @@ SET search_path = ''
 AS $$
 DECLARE
   v_cleared integer;
+  -- One cutoff, taken at invocation, usable as an index range.
+  v_cutoff timestamptz := pg_catalog.clock_timestamp() - interval '720 hours';
 BEGIN
   UPDATE private.observation_save_receipts
      SET acknowledged_image = NULL, image_bytes = 0
    WHERE acknowledged_image IS NOT NULL
-     AND created_at < pg_catalog.clock_timestamp() - interval '720 hours';
+     AND created_at < v_cutoff;
   GET DIAGNOSTICS v_cleared = ROW_COUNT;
   RETURN v_cleared;
 END
@@ -605,8 +607,10 @@ LANGUAGE sql
 IMMUTABLE
 SET search_path = ''
 AS $$
+  -- At least one non-whitespace character (tabs and newlines count as
+  -- whitespace); the value itself is stored as sent.
   SELECT pg_catalog.jsonb_typeof(p_value) = 'string'
-     AND pg_catalog.btrim(p_value #>> '{}') <> ''
+     AND (p_value #>> '{}') ~ '[^[:space:]]'
 $$;
 
 -- p_identity (§4.1 input shape). NULL means no operation.
@@ -1665,7 +1669,11 @@ BEGIN
     RETURN NULL;
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended(NEW.user_id::text, 42));
-  IF COALESCE(pg_catalog.current_setting('sporely.save_observation_user', true), '') = '' THEN
+  -- The save branch needs the marker to name this row's owner and the owner
+  -- to be unchanged (a save never changes user_id), so an ownership
+  -- transfer always takes the ordinary cascade, marker or not.
+  IF NEW.user_id IS DISTINCT FROM OLD.user_id
+     OR COALESCE(pg_catalog.current_setting('sporely.save_observation_user', true), '') <> NEW.user_id::pg_catalog.text THEN
     -- Every other writer: 20260804120000's cascade, unchanged.
     UPDATE public.observation_images
        SET media_version = media_version + 1
@@ -1720,7 +1728,8 @@ BEGIN
   UPDATE public.spore_measurement_mosaics
      SET media_version = media_version + 1
    WHERE observation_id = NEW.id
-     AND (COALESCE(pg_catalog.current_setting('sporely.save_observation_user', true), '') = ''
+     AND (NEW.user_id IS DISTINCT FROM OLD.user_id
+          OR COALESCE(pg_catalog.current_setting('sporely.save_observation_user', true), '') <> NEW.user_id::pg_catalog.text
           OR user_id = NEW.user_id);
   RETURN NULL;
 END $$;
@@ -1734,6 +1743,30 @@ END $$;
 --     tables grant no TRIGGER to them; pgTAP asserts it.)
 -- =============================================================
 
+LOCK TABLE public.spore_measurement_mosaics IN SHARE ROW EXCLUSIVE MODE;
 REVOKE TRIGGER ON TABLE public.spore_measurement_mosaics FROM anon, authenticated;
+
+-- A trigger attached earlier would survive the revoke. Refuse to install the
+-- RPC if any trigger on a table the save writes runs a function that is not
+-- owned by postgres or supabase_admin (all the repository's are).
+DO $$
+DECLARE
+  v_bad text;
+BEGIN
+  SELECT pg_catalog.string_agg(pg_catalog.format('%s.%s -> %s', t.tgrelid::pg_catalog.regclass, t.tgname, t.tgfoid::pg_catalog.regprocedure), ', ')
+    INTO v_bad
+    FROM pg_catalog.pg_trigger t
+    JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+   WHERE t.tgrelid IN ('public.observations'::pg_catalog.regclass, 'public.observation_images'::pg_catalog.regclass,
+                       'public.spore_measurement_mosaics'::pg_catalog.regclass,
+                       'private.observation_save_receipts'::pg_catalog.regclass,
+                       'private.observation_save_budget'::pg_catalog.regclass)
+     AND NOT t.tgisinternal
+     AND p.proowner::pg_catalog.regrole::pg_catalog.text NOT IN ('postgres', 'supabase_admin');
+  IF v_bad IS NOT NULL THEN
+    RAISE EXCEPTION 'save_observation not installed: unexpected trigger functions on tables it writes: %', v_bad;
+  END IF;
+END
+$$;
 
 COMMIT;
