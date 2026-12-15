@@ -490,6 +490,14 @@ SET LOCAL DateStyle = 'SQL, DMY';
 SELECT is(pg_temp.save(pg_temp.a(), 99140001, pg_temp.ver(99140001) - 1, pg_temp.m(150), '{"date": "2026-12-05"}') ->> 'status', 'replay',
           'the same date replays under another DateStyle');
 SET LOCAL DateStyle = 'ISO, MDY';
+-- A day skipped in the session's time zone: two dates never share a request.
+SET LOCAL TimeZone = 'Pacific/Apia';
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, pg_temp.ver(99140001), pg_temp.m(155), '{"date": "2011-12-30"}') ->> 'status', 'updated', 'a date skipped in Apia');
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, pg_temp.ver(99140001) - 1, pg_temp.m(155), '{"date": "2011-12-31"}') ->> 'hint', 'mutation_id_reused',
+          'the next day is a different request, not a replay');
+SET LOCAL TimeZone = 'UTC';
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, pg_temp.ver(99140001) - 1, pg_temp.m(155), '{"date": "2011-12-30"}') ->> 'status', 'replay',
+          'the identical request replays in another time zone');
 SELECT is(pg_temp.save(pg_temp.a(), 99140001, 1, pg_temp.m(151), c) ->> 'hint', 'invalid_input', 'temporal input refused: ' || c::text)
   FROM unnest(ARRAY['{"date": "today"}', '{"date": "12/05/2026"}', '{"date": "2026-12-05 10:00"}',
     '{"ai_selected_service": "s", "ai_selected_taxon_id": "1", "ai_selected_scientific_name": "n", "ai_selected_probability": 0.5, "ai_selected_at": "now"}',
@@ -654,6 +662,18 @@ SELECT is(pg_temp.save(pg_temp.a(), 99140011, 1, pg_temp.m(149), '{"notes": "no 
           'updated', 'a save that does not touch visibility is not affected');
 SELECT ok(NOT EXISTS (SELECT 1 FROM private.observation_save_receipts WHERE mutation_id IN (pg_temp.m(147), pg_temp.m(148))),
           'the refused saves recorded nothing');
+SELECT is((SELECT visibility FROM public.observations WHERE id = 99140011), 'public', 'and the parent kept its visibility');
+-- The parent's own triggers come first, as for a direct PATCH: at the quota
+-- with a blank-path child, both answer with the quota.
+SELECT pg_temp.request(NULL, NULL);
+INSERT INTO public.observation_images (observation_id, user_id, image_type, storage_path) VALUES
+  (99140151, '00000000-0000-4000-8000-0000000d1a05', 'field', '');
+SELECT is(pg_temp.dml('00000000-0000-4000-8000-0000000d1a05', '{"user-agent": "Mozilla/5.0"}',
+            'UPDATE public.observations SET visibility = ''friends'' WHERE id = 99140151'),
+          '23514:sporely_privacy_quota', 'direct PATCH at the quota with a blank-path child: the quota first');
+SELECT is(pg_temp.save('00000000-0000-4000-8000-0000000d1a05', 99140151, 1, pg_temp.m(154), '{"visibility": "friends"}') ->> 'hint',
+          'sporely_privacy_quota', 'the RPC answers the quota first too');
+SELECT is(current_setting('sporely.save_observation_user', true), '', 'the cascade marker does not outlive a save');
 
 -- Precedence cases that distinguish the RPC from direct DML.
 SELECT is(pg_temp.dml('00000000-0000-4000-8000-0000000d1a08', '{"user-agent": "Mozilla/5.0"}',

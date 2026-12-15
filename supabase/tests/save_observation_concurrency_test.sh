@@ -23,6 +23,8 @@
 #      sporely_requires_read_committed
 #   8  image cleanup with a candidate locked by another session: the save
 #      completes while the lock is held, skips that row without replacing it
+#  10  the first budget inserter rolls back: the waiter's windows start at its
+#      own charge, not before its wait
 #   9  a caller's temporary types named like built-ins (pg_temp.jsonb, text,
 #      date, ...) are not picked up by D1's own code (search_path '' still
 #      searches pg_temp first for types, so every D1 body qualifies its types)
@@ -48,6 +50,7 @@ RUN_LOCK="${TMPDIR:-/tmp}/save_observation_race-${DB}.lock"
 mkdir "$RUN_LOCK" 2>/dev/null || { echo "FAIL: another run holds $RUN_LOCK" >&2; exit 1; }
 U1=00000000-0000-4000-8000-0000000d1b01
 U2=00000000-0000-4000-8000-0000000d1b02
+U3=00000000-0000-4000-8000-0000000d1b03
 
 trap 'rm -rf "$LOG"; rmdir "$RUN_LOCK" 2>/dev/null || true' EXIT
 [ "$(P -c "select count(*) from public.taxonomy_v2_releases where release_id = 'tax-2099.12.15-01'")" = 0 ] \
@@ -63,10 +66,10 @@ trap 'rm -rf "$LOG"; rmdir "$RUN_LOCK" 2>/dev/null || true' EXIT
 CREATED=0
 cleanup() {
   [ "$CREATED" = 1 ] && P >/dev/null 2>&1 <<SQL || true
-DELETE FROM public.comments WHERE user_id IN ('$U1', '$U2');
-DELETE FROM public.observations WHERE user_id IN ('$U1', '$U2');
-DELETE FROM public.profiles WHERE id IN ('$U1', '$U2');
-DELETE FROM auth.users WHERE id IN ('$U1', '$U2');
+DELETE FROM public.comments WHERE user_id IN ('$U1', '$U2', '$U3');
+DELETE FROM public.observations WHERE user_id IN ('$U1', '$U2', '$U3');
+DELETE FROM public.profiles WHERE id IN ('$U1', '$U2', '$U3');
+DELETE FROM auth.users WHERE id IN ('$U1', '$U2', '$U3');
 DELETE FROM private.shared_reference_rate_buckets
  WHERE actor_hash IN (encode(extensions.digest(convert_to('user:$U1', 'UTF8'), 'sha256'), 'hex'),
                       encode(extensions.digest(convert_to('user:$U2', 'UTF8'), 'sha256'), 'hex'));
@@ -79,13 +82,20 @@ SQL
   rmdir "$RUN_LOCK" 2>/dev/null || true
 }
 trap cleanup EXIT
+# Claim the fixtures in one statement: a concurrent run that inserted the
+# same users first makes this insert return nothing, and this run then
+# leaves without cleaning up anything of the other run's.
+claimed="$(P -c "INSERT INTO auth.users (id, aud, role, email, raw_user_meta_data, created_at, updated_at) VALUES
+  ('$U1', 'authenticated', 'authenticated', 'd1-race-a@example.test', '{}', now(), now()),
+  ('$U2', 'authenticated', 'authenticated', 'd1-race-b@example.test', '{}', now(), now()),
+  ('$U3', 'authenticated', 'authenticated', 'd1-race-c@example.test', '{}', now(), now())
+ON CONFLICT (id) DO NOTHING RETURNING id" | grep -c . || true)"
+[ "$claimed" = 3 ] || fail "could not claim the fixture users; another run is using this database"
 CREATED=1
 
 P >/dev/null <<SQL
-INSERT INTO auth.users (id, aud, role, email, raw_user_meta_data, created_at, updated_at) VALUES
-  ('$U1', 'authenticated', 'authenticated', 'd1-race-a@example.test', '{}', now(), now()),
-  ('$U2', 'authenticated', 'authenticated', 'd1-race-b@example.test', '{}', now(), now());
-INSERT INTO public.profiles (id, username, is_banned) VALUES ('$U1', 'd1_race_a', false), ('$U2', 'd1_race_b', false);
+INSERT INTO public.profiles (id, username, is_banned) VALUES
+  ('$U1', 'd1_race_a', false), ('$U2', 'd1_race_b', false), ('$U3', 'd1_race_c', false);
 INSERT INTO public.taxonomy_v2_releases (
   release_id, taxonomy_schema_version, export_schema_version, manifest_schema_version,
   exporter_version, scope_predicate_id, source_gz_sha256, source_sqlite_sha256,
@@ -104,7 +114,8 @@ INSERT INTO public.observations (id, user_id, date, visibility, is_draft, notes)
   (99150001, '$U1', '2026-12-01', 'public', false, 'n0'),
   (99150002, '$U1', '2026-12-01', 'public', false, 'n0'),
   (99150011, '$U2', '2026-12-01', 'public', false, 'n0'),
-  (99150012, '$U2', '2026-12-01', 'public', false, 'n0');
+  (99150012, '$U2', '2026-12-01', 'public', false, 'n0'),
+  (99150021, '$U3', '2026-12-01', 'public', false, 'n0');
 SQL
 
 # A session prologue: the user's JWT and a web User-Agent, as PostgREST sets them.
@@ -258,14 +269,13 @@ pass "5 settle first: the in-flight delivery replays abandoned and writes nothin
 # a taxon change on that observation: it locks the row (NO KEY UPDATE), then
 # its UPDATE waits for R's bucket. With FOR UPDATE at step 3 R's KEY SHARE
 # would wait for S: a deadlock. Start early in a minute so both use one bucket.
-while [ "$(date +%S | sed 's/^0//')" -gt 50 ]; do sleep 1; done
-# The child INSERT runs after the save already waits on the bucket, so the
-# bucket row the save needs is the one R holds; the minute check above keeps
-# both in one bucket window.
+# R holds this minute's and the next minute's bucket rows, so the save waits
+# on R whichever minute its limiter call lands in.
 { echo "BEGIN;"
   echo "SELECT set_config('request.jwt.claims', json_build_object('sub', '$U1', 'role', 'authenticated')::text, true);"
   echo "SELECT set_config('request.jwt.claim.sub', '$U1', true);"
   echo "SELECT private.consume_shared_reference_request();"
+  echo "INSERT INTO private.shared_reference_rate_buckets (actor_hash, window_started_at, request_count) VALUES (encode(extensions.digest(convert_to('user:$U1', 'UTF8'), 'sha256'), 'hex'), date_trunc('minute', clock_timestamp()) + interval '1 minute', 1) ON CONFLICT (actor_hash, window_started_at) DO UPDATE SET request_count = private.shared_reference_rate_buckets.request_count;"
   hold case6
   echo "INSERT INTO public.comments (observation_id, user_id, body) VALUES (99150001, '$U1', 'race');"
   echo "COMMIT;"; } | P >"$LOG/6r" 2>&1 &
@@ -323,6 +333,27 @@ grep -q '"status": "updated"' "$LOG/8s" || fail "case 8: $(cat "$LOG/8s")"
 release case8
 wait $X
 pass "8 image cleanup skips a locked candidate without replacing it, and does not wait"
+
+# --- 10. The first budget inserter rolls back --------------------------------
+# A's save creates U3's budget row and holds; B waits on that row; A rolls
+# back. B's charge must start the windows at B's decision time, not at the
+# time B first tried to insert, before its wait.
+{ as_user "$U3"; echo "BEGIN;"; save_sql "$U3" 99150021 1 00000000-0000-4000-9000-00000000d1a1 '{"notes": "a10"}'; hold case10; echo "ROLLBACK;"; } \
+  | P >"$LOG/10a" 2>&1 &
+A=$!
+wait_for_holder case10 $A
+{ as_user "$U3"; save_sql "$U3" 99150021 1 00000000-0000-4000-9000-00000000d1a2 '{"notes": "b10"}'; } | P >"$LOG/10b" 2>&1 &
+B=$!
+wait_for_waiter "00000000-0000-4000-9000-00000000d1a2" || fail "case 10: B did not wait for A's budget row"
+sleep 1
+release case10
+wait $A; wait $B
+grep -q '"status": "updated"' "$LOG/10b" || fail "case 10: $(cat "$LOG/10b")"
+[ "$(P -c "select b.window_start = r.created_at and b.image_window_start = r.created_at and b.admitted = 1
+             from private.observation_save_budget b join private.observation_save_receipts r on r.user_id = b.user_id
+            where b.user_id = '$U3' and r.mutation_id = '00000000-0000-4000-9000-00000000d1a2'")" = t ] \
+  || fail "case 10: the windows did not start at the first charge"
+pass "10 after a rolled-back first inserter, the windows start at the first charge"
 
 # --- 9. Temporary types named like built-ins are not used --------------------
 # Only D1's own code: a stale-version save runs every step up to the version
