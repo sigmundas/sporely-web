@@ -268,7 +268,7 @@ BEGIN
   UPDATE private.observation_save_receipts
      SET acknowledged_image = NULL, image_bytes = 0
    WHERE acknowledged_image IS NOT NULL
-     AND created_at < pg_catalog.now() - interval '30 days';
+     AND created_at < pg_catalog.now() - interval '720 hours';
   GET DIAGNOSTICS v_cleared = ROW_COUNT;
   RETURN v_cleared;
 END
@@ -557,8 +557,10 @@ AS $$
   END
 $$;
 
--- p_changes in canonical form for the fingerprint: numbers as above, dates
--- and timestamps by value (any spelling of the same instant is the same).
+-- p_changes in canonical form for the fingerprint: numbers as above; a date
+-- is already one fixed YYYY-MM-DD string (validation), and kept as sent,
+-- since formatting a date goes through the session time zone; an instant
+-- by its epoch (any spelling of the same instant is the same).
 CREATE FUNCTION private.save_observation_changes_canon(p_changes jsonb)
 RETURNS jsonb
 LANGUAGE sql
@@ -568,7 +570,7 @@ AS $$
   SELECT COALESCE(pg_catalog.jsonb_object_agg(e.key,
            CASE WHEN pg_catalog.jsonb_typeof(e.value) = 'string'
                      AND (SELECT t.typname::pg_catalog.text FROM pg_catalog.pg_type t WHERE t.oid = a.atttypid) = 'date'
-                  THEN pg_catalog.to_jsonb(pg_catalog.to_char((e.value #>> '{}')::pg_catalog.date, 'YYYY-MM-DD'))
+                  THEN e.value
                 WHEN pg_catalog.jsonb_typeof(e.value) = 'string'
                      AND (SELECT t.typname::pg_catalog.text FROM pg_catalog.pg_type t WHERE t.oid = a.atttypid) = 'timestamptz'
                   THEN pg_catalog.to_jsonb(EXTRACT(epoch FROM (e.value #>> '{}')::pg_catalog.timestamptz))
@@ -993,7 +995,7 @@ BEGIN
   -- Present only when it was stored and is at most 30 days old (§3.6 rule 3,
   -- §6 image expiry).
   IF p_receipt.acknowledged_image IS NOT NULL
-     AND p_receipt.created_at >= p_now - interval '30 days' THEN
+     AND p_receipt.created_at >= p_now - interval '720 hours' THEN
     v := v || pg_catalog.jsonb_build_object('acknowledged_image', p_receipt.acknowledged_image);
   END IF;
   RETURN v;
@@ -1083,8 +1085,10 @@ SET search_path = ''
 AS $$
 DECLARE
   v_bytes integer := CASE WHEN p_image IS NULL THEN 0 ELSE pg_catalog.octet_length(p_image::pg_catalog.text) END;
-  v_window_fresh boolean := p_budget.window_start <= p_now - interval '1 hour';
-  v_image_window_fresh boolean := p_budget.image_window_start <= p_now - interval '30 days';
+  -- A row never charged (admitted 0, no image bytes) starts its windows at
+  -- this decision time, not at the time it was inserted before a lock wait.
+  v_window_fresh boolean := p_budget.admitted = 0 OR p_budget.window_start <= p_now - interval '1 hour';
+  v_image_window_fresh boolean := p_budget.image_bytes = 0 OR p_budget.image_window_start <= p_now - interval '720 hours';
 BEGIN
   -- Candidates are capped from the partial index before any row lock, so a
   -- concurrent purge holding locked rows cannot make this scan further.
@@ -1095,7 +1099,7 @@ BEGIN
       WHERE x.ctid = ANY (ARRAY(
               SELECT c.ctid FROM private.observation_save_receipts c
                WHERE c.user_id = p_user AND c.acknowledged_image IS NOT NULL
-                 AND c.created_at < p_now - interval '30 days'
+                 AND c.created_at < p_now - interval '720 hours'
                ORDER BY c.created_at
                LIMIT 100))
         AND x.acknowledged_image IS NOT NULL
@@ -1107,7 +1111,7 @@ BEGIN
       WHERE x.ctid = ANY (ARRAY(
               SELECT c.ctid FROM private.observation_save_receipts c
                WHERE c.acknowledged_image IS NOT NULL
-                 AND c.created_at < p_now - interval '30 days'
+                 AND c.created_at < p_now - interval '720 hours'
                ORDER BY c.created_at
                LIMIT 100))
         AND x.acknowledged_image IS NOT NULL
@@ -1412,36 +1416,18 @@ BEGIN
       'identity_outcome', v_outcome, 'release_id', v_release);
   END IF;
 
-  -- The image cascade (visibility or is_draft changes) bumps the owner's
-  -- child images. For an authenticated PATCH that UPDATE runs as the caller:
-  -- the image sync-identity guard refuses a child carrying both keys, and the
-  -- image policy's WITH CHECK refuses a child whose storage_path is neither
-  -- the owner's prefix nor a NULL microscope path. Here it runs as the
-  -- definer, so refuse the same cases first, in the same order (§3.5).
-  IF v_changed && ARRAY['visibility', 'is_draft']::pg_catalog.text[] THEN
-    IF EXISTS (SELECT 1 FROM public.observation_images i
-                WHERE i.observation_id = p_observation_id AND i.user_id = v_uid
-                  AND i.sync_key IS NOT NULL AND i.desktop_id IS NOT NULL) THEN
-      RAISE EXCEPTION 'A record with a Sporely sync key cannot also carry a desktop link. Nothing was changed in the cloud.'
-        USING ERRCODE = 'P0001', HINT = 'sporely_sync_identity_refused';
-    END IF;
-    IF EXISTS (SELECT 1 FROM public.observation_images i
-                WHERE i.observation_id = p_observation_id AND i.user_id = v_uid
-                  AND NOT COALESCE(i.storage_path LIKE v_uid::pg_catalog.text || '/%'
-                                   OR (i.storage_path IS NULL AND i.image_type = 'microscope'), false)) THEN
-      RAISE EXCEPTION 'new row violates row-level security policy for table "observation_images"'
-        USING ERRCODE = '42501';
-    END IF;
-  END IF;
-
   -- 11.1 The first UPDATE names exactly the changed columns, bound values
   --      only. The taxon rate guard's verdict is read from its own setting.
   PERFORM pg_catalog.set_config('sporely.reference_rate_limited', '', true);
+  -- Marks this UPDATE for the image cascade, which then refuses what an
+  -- authenticated cascade would (§3.5, section 12 below). Cleared after.
+  PERFORM pg_catalog.set_config('sporely.save_observation_user', v_uid::pg_catalog.text, true);
   EXECUTE pg_catalog.format(
     'UPDATE public.observations o SET %s FROM (SELECT ($1).*) n WHERE o.id = $2 AND o.user_id = $3',
     (SELECT pg_catalog.string_agg(pg_catalog.format('%I = n.%I', c, c), ', ') FROM pg_catalog.unnest(v_changed) c))
     USING v_new, p_observation_id, v_uid;
   GET DIAGNOSTICS v_count = ROW_COUNT;
+  PERFORM pg_catalog.set_config('sporely.save_observation_user', '', true);
   IF v_count = 0 THEN
     IF pg_catalog.current_setting('sporely.reference_rate_limited', true) = '1' THEN
       -- The guard set HTTP 429 and Retry-After. Only its bucket count was
@@ -1474,7 +1460,7 @@ BEGIN
                              WHERE d.disposition IN ('server', 'outside'));
   v_image_bytes := pg_catalog.octet_length(v_image::pg_catalog.text);
   IF v_image_bytes > c_image_max
-     OR (CASE WHEN v_budget.image_window_start <= v_now - interval '30 days'
+     OR (CASE WHEN v_budget.image_window_start <= v_now - interval '720 hours'
               THEN 0 ELSE v_budget.image_bytes END) + v_image_bytes > c_owner_image_max THEN
     v_image := NULL;
   END IF;
@@ -1658,12 +1644,18 @@ $$;
 --     owner's children (RLS); save_observation runs as its definer, so
 --     without the scope a visibility change would reach a foreign-owned
 --     legacy child, whose ownership guard then refuses the save and names
---     the other owner. 20260804120000's bodies verbatim, plus the scope.
+--     the other owner. Inside a save (the setting
+--     sporely.save_observation_user), the image cascade also refuses what an
+--     authenticated cascade's guard and policy refuse. 20260804120000's
+--     bodies verbatim otherwise.
 -- =============================================================
 
 CREATE OR REPLACE FUNCTION public._media_bump_child_images_on_obs()
   RETURNS TRIGGER LANGUAGE plpgsql SET search_path='public,pg_catalog'
 AS $$
+DECLARE
+  v_dual bigint;
+  v_unchecked bigint;
 BEGIN
   IF (TG_OP = 'UPDATE')
      AND NEW.visibility IS NOT DISTINCT FROM OLD.visibility
@@ -1672,10 +1664,39 @@ BEGIN
     RETURN NULL;
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended(NEW.user_id::text, 42));
-  UPDATE public.observation_images
-     SET media_version = media_version + 1
-   WHERE observation_id = NEW.id
-     AND user_id = NEW.user_id;
+  -- Inside save_observation (which runs as its definer) the bumped rows are
+  -- checked as an authenticated cascade would check them: the image
+  -- sync-identity guard's rule 2, then the image policy's WITH CHECK. The
+  -- check reads exactly the rows this UPDATE changed, and an error rolls the
+  -- whole save back. Any other writer is unaffected.
+  IF COALESCE(pg_catalog.current_setting('sporely.save_observation_user', true), '') = '' THEN
+    UPDATE public.observation_images
+       SET media_version = media_version + 1
+     WHERE observation_id = NEW.id
+       AND user_id = NEW.user_id;
+  ELSE
+    WITH bumped AS (
+      UPDATE public.observation_images
+         SET media_version = media_version + 1
+       WHERE observation_id = NEW.id
+         AND user_id = NEW.user_id
+      RETURNING sync_key, desktop_id, storage_path, image_type
+    )
+    SELECT pg_catalog.count(*) FILTER (WHERE sync_key IS NOT NULL AND desktop_id IS NOT NULL),
+           pg_catalog.count(*) FILTER (WHERE NOT COALESCE(
+             storage_path LIKE NEW.user_id::pg_catalog.text || '/%'
+             OR (storage_path IS NULL AND image_type = 'microscope'), false))
+      INTO v_dual, v_unchecked
+      FROM bumped;
+    IF v_dual > 0 THEN
+      RAISE EXCEPTION 'A record with a Sporely sync key cannot also carry a desktop link. Nothing was changed in the cloud.'
+        USING ERRCODE = 'P0001', HINT = 'sporely_sync_identity_refused';
+    END IF;
+    IF v_unchecked > 0 THEN
+      RAISE EXCEPTION 'new row violates row-level security policy for table "observation_images"'
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
   RETURN NULL;
 END $$;
 
