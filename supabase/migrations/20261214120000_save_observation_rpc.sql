@@ -136,9 +136,12 @@ COMMENT ON COLUMN public.observations.row_version IS
   'not server/outside); a supplied value is always overwritten. Clients compare '
   'it for equality only. Written by zzx_observations_row_version (ENABLE ALWAYS).';
 
--- The unversioned list is a literal so the trigger, which runs as the
--- writing role, needs no privilege on another function. pgTAP asserts it
--- equals the server/outside rows of observation_column_dispositions().
+-- The comparison is native, column by column (a row comparison), so SQL NULL
+-- and JSON null differ and floats compare as floats. The unversioned columns
+-- are copied from OLD first, so only versioned columns can differ. The list
+-- is literal so the trigger, which runs as the writing role, needs no other
+-- function; pgTAP asserts it equals the server/outside rows of
+-- observation_column_dispositions().
 CREATE FUNCTION private.observations_row_version()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -146,19 +149,29 @@ SECURITY INVOKER
 SET search_path = ''
 AS $$
 DECLARE
-  v_unversioned constant text[] := ARRAY[
-    'id', 'user_id', 'created_at', 'updated_at', 'media_version', 'image_key',
-    'thumb_key', 'sync_key', 'desktop_id', 'resolved_sporely_taxon_id',
-    'row_version', 'captured_at', 'private_comment', 'ai_state_json', 'synced_at'
-  ];
+  v public.observations%ROWTYPE;
 BEGIN
   IF TG_OP = 'INSERT' THEN
     NEW.row_version := 1;
     RETURN NEW;
   END IF;
-  IF (pg_catalog.to_jsonb(NEW) OPERATOR(pg_catalog.-) v_unversioned)
-     IS DISTINCT FROM
-     (pg_catalog.to_jsonb(OLD) OPERATOR(pg_catalog.-) v_unversioned) THEN
+  v := NEW;
+  v.id := OLD.id;
+  v.user_id := OLD.user_id;
+  v.created_at := OLD.created_at;
+  v.updated_at := OLD.updated_at;
+  v.media_version := OLD.media_version;
+  v.image_key := OLD.image_key;
+  v.thumb_key := OLD.thumb_key;
+  v.sync_key := OLD.sync_key;
+  v.desktop_id := OLD.desktop_id;
+  v.resolved_sporely_taxon_id := OLD.resolved_sporely_taxon_id;
+  v.row_version := OLD.row_version;
+  v.captured_at := OLD.captured_at;
+  v.private_comment := OLD.private_comment;
+  v.ai_state_json := OLD.ai_state_json;
+  v.synced_at := OLD.synced_at;
+  IF v IS DISTINCT FROM OLD THEN
     NEW.row_version := OLD.row_version + 1;
   ELSE
     NEW.row_version := OLD.row_version;
@@ -282,7 +295,7 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
-  headers jsonb := NULLIF(pg_catalog.current_setting('request.headers', true), '')::jsonb;
+  headers pg_catalog.jsonb := NULLIF(pg_catalog.current_setting('request.headers', true), '')::pg_catalog.jsonb;
 BEGIN
   RETURN COALESCE(
     headers ? 'x-sporely-sync-identity'
@@ -301,8 +314,8 @@ SECURITY INVOKER
 SET search_path = ''
 AS $$
 DECLARE
-  v_headers jsonb := NULLIF(pg_catalog.current_setting('request.headers', true), '')::jsonb;
-  v_claims  jsonb := NULLIF(pg_catalog.current_setting('request.jwt.claims', true), '')::jsonb;
+  v_headers pg_catalog.jsonb := NULLIF(pg_catalog.current_setting('request.headers', true), '')::pg_catalog.jsonb;
+  v_claims  pg_catalog.jsonb := NULLIF(pg_catalog.current_setting('request.jwt.claims', true), '')::pg_catalog.jsonb;
 BEGIN
   IF v_headers IS NULL THEN
     RETURN false;
@@ -382,7 +395,9 @@ REVOKE ALL ON FUNCTION private.save_observation_writer_check(uuid) FROM PUBLIC, 
 --    inputs; each returns NULL when valid, else a short reason.
 -- =============================================================
 
--- Whether one JSON value fits a column type. JSON null is SQL NULL.
+-- Whether one JSON value fits a column type, named by pg_type.typname (not
+-- format_type, whose output changes when a temporary type shadows a
+-- built-in). JSON null is SQL NULL.
 CREATE FUNCTION private.save_observation_value_ok(p_type text, p_not_null boolean, p_value jsonb)
 RETURNS boolean
 LANGUAGE plpgsql
@@ -390,7 +405,7 @@ STABLE
 SET search_path = ''
 AS $$
 DECLARE
-  v_kind text := pg_catalog.jsonb_typeof(p_value);
+  v_kind pg_catalog.text := pg_catalog.jsonb_typeof(p_value);
   v_num numeric;
 BEGIN
   IF v_kind IS NULL OR v_kind = 'null' THEN
@@ -399,40 +414,41 @@ BEGIN
   CASE p_type
     WHEN 'text' THEN
       RETURN v_kind = 'string';
-    WHEN 'boolean' THEN
+    WHEN 'bool' THEN
       RETURN v_kind = 'boolean';
     WHEN 'jsonb' THEN
       RETURN true;
-    WHEN 'integer', 'bigint', 'double precision', 'real', 'numeric' THEN
+    WHEN 'int4', 'int8', 'float8', 'float4', 'numeric' THEN
       IF v_kind <> 'number' THEN
         RETURN false;
       END IF;
       v_num := (p_value #>> '{}')::numeric;
       BEGIN
         CASE p_type
-          WHEN 'integer' THEN
+          WHEN 'int4' THEN
             RETURN v_num = pg_catalog.trunc(v_num) AND v_num::integer IS NOT NULL;
-          WHEN 'bigint' THEN
+          WHEN 'int8' THEN
             RETURN v_num = pg_catalog.trunc(v_num) AND v_num::bigint IS NOT NULL;
-          WHEN 'double precision' THEN
-            RETURN v_num::double precision IS NOT NULL;
-          WHEN 'real' THEN
-            RETURN v_num::real IS NOT NULL;
+          WHEN 'float8' THEN
+            RETURN v_num::double precision IS NOT NULL
+               AND (v_num = 0 OR v_num::double precision <> 0);
+          WHEN 'float4' THEN
+            RETURN v_num::real IS NOT NULL AND (v_num = 0 OR v_num::real <> 0);
           ELSE
             RETURN true;
         END CASE;
       EXCEPTION WHEN data_exception THEN
         RETURN false;
       END;
-    WHEN 'date', 'timestamp with time zone' THEN
+    WHEN 'date', 'timestamptz' THEN
       IF v_kind <> 'string' THEN
         RETURN false;
       END IF;
       BEGIN
         IF p_type = 'date' THEN
-          PERFORM (p_value #>> '{}')::date;
+          PERFORM (p_value #>> '{}')::pg_catalog.date;
         ELSE
-          PERFORM (p_value #>> '{}')::timestamptz;
+          PERFORM (p_value #>> '{}')::pg_catalog.timestamptz;
         END IF;
         RETURN true;
       EXCEPTION WHEN data_exception THEN
@@ -453,8 +469,8 @@ STABLE
 SET search_path = ''
 AS $$
 DECLARE
-  v_key text;
-  v_type text;
+  v_key pg_catalog.text;
+  v_type pg_catalog.text;
   v_not_null boolean;
   v_ai int;
   v_assessment int;
@@ -467,10 +483,10 @@ BEGIN
                     WHERE d.column_name = v_key AND d.disposition = 'scalar') THEN
       RETURN pg_catalog.format('%s is not a scalar input', v_key);
     END IF;
-    SELECT pg_catalog.format_type(a.atttypid, NULL), a.attnotnull
+    SELECT (SELECT t.typname::pg_catalog.text FROM pg_catalog.pg_type t WHERE t.oid = a.atttypid), a.attnotnull
       INTO v_type, v_not_null
       FROM pg_catalog.pg_attribute a
-     WHERE a.attrelid = 'public.observations'::regclass
+     WHERE a.attrelid = 'public.observations'::pg_catalog.regclass
        AND a.attname = v_key AND a.attnum > 0 AND NOT a.attisdropped;
     IF v_type IS NULL OR NOT private.save_observation_value_ok(v_type, v_not_null, p_changes -> v_key) THEN
       RETURN pg_catalog.format('%s has a value of the wrong type', v_key);
@@ -488,6 +504,84 @@ BEGIN
     RETURN 'the assessment needs red_list_category and red_list_categories_json together';
   END IF;
   RETURN NULL;
+END
+$$;
+
+-- p_changes with integral numbers written as integers for integer and bigint
+-- columns, so jsonb_populate_record accepts 1.0 for an integer column.
+-- Called only after save_observation_changes_error accepted p_changes.
+CREATE FUNCTION private.save_observation_changes_typed(p_changes jsonb)
+RETURNS jsonb
+LANGUAGE sql
+STABLE
+SET search_path = ''
+AS $$
+  SELECT COALESCE(pg_catalog.jsonb_object_agg(e.key,
+           CASE WHEN pg_catalog.jsonb_typeof(e.value) = 'number'
+                     AND (SELECT t.typname::pg_catalog.text FROM pg_catalog.pg_type t WHERE t.oid = a.atttypid) IN ('int4', 'int8')
+                THEN pg_catalog.to_jsonb(pg_catalog.trim_scale((e.value #>> '{}')::numeric))
+                ELSE e.value END), '{}'::pg_catalog.jsonb)
+    FROM pg_catalog.jsonb_each(p_changes) e
+    JOIN pg_catalog.pg_attribute a
+      ON a.attrelid = 'public.observations'::pg_catalog.regclass
+     AND a.attname = e.key AND a.attnum > 0 AND NOT a.attisdropped
+$$;
+
+-- A canonical form for the fingerprint: every JSON number without trailing
+-- zeros, recursively. Key presence and JSON null are kept, so an omitted key
+-- and an explicit null still differ.
+CREATE FUNCTION private.save_observation_canon(p jsonb)
+RETURNS jsonb
+LANGUAGE sql
+IMMUTABLE
+SET search_path = ''
+AS $$
+  SELECT CASE pg_catalog.jsonb_typeof(p)
+    WHEN 'number' THEN pg_catalog.to_jsonb(pg_catalog.trim_scale((p #>> '{}')::numeric))
+    WHEN 'object' THEN COALESCE((SELECT pg_catalog.jsonb_object_agg(e.key, private.save_observation_canon(e.value))
+                                   FROM pg_catalog.jsonb_each(p) e), '{}'::pg_catalog.jsonb)
+    WHEN 'array' THEN COALESCE((SELECT pg_catalog.jsonb_agg(private.save_observation_canon(x.value) ORDER BY x.n)
+                                  FROM pg_catalog.jsonb_array_elements(p) WITH ORDINALITY AS x(value, n)), '[]'::pg_catalog.jsonb)
+    ELSE p
+  END
+$$;
+
+-- p_changes in canonical form for the fingerprint: numbers as above, dates
+-- and timestamps by value (any spelling of the same instant is the same).
+CREATE FUNCTION private.save_observation_changes_canon(p_changes jsonb)
+RETURNS jsonb
+LANGUAGE sql
+STABLE
+SET search_path = ''
+AS $$
+  SELECT COALESCE(pg_catalog.jsonb_object_agg(e.key,
+           CASE WHEN pg_catalog.jsonb_typeof(e.value) = 'string'
+                     AND (SELECT t.typname::pg_catalog.text FROM pg_catalog.pg_type t WHERE t.oid = a.atttypid) = 'date'
+                  THEN pg_catalog.to_jsonb(((e.value #>> '{}')::pg_catalog.date)::pg_catalog.text)
+                WHEN pg_catalog.jsonb_typeof(e.value) = 'string'
+                     AND (SELECT t.typname::pg_catalog.text FROM pg_catalog.pg_type t WHERE t.oid = a.atttypid) = 'timestamptz'
+                  THEN pg_catalog.to_jsonb(EXTRACT(epoch FROM (e.value #>> '{}')::pg_catalog.timestamptz))
+                ELSE private.save_observation_canon(e.value) END), '{}'::pg_catalog.jsonb)
+    FROM pg_catalog.jsonb_each(p_changes) e
+    JOIN pg_catalog.pg_attribute a
+      ON a.attrelid = 'public.observations'::pg_catalog.regclass
+     AND a.attname = e.key AND a.attnum > 0 AND NOT a.attisdropped
+$$;
+
+-- Whether one column differs between two rows, compared natively.
+CREATE FUNCTION private.save_observation_column_changed(p_new public.observations, p_old public.observations, p_column pg_catalog.text)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SET search_path = ''
+AS $$
+DECLARE
+  v_changed boolean;
+BEGIN
+  -- p_column is always an allow-listed column name (save_observation).
+  EXECUTE pg_catalog.format('SELECT ($1).%I IS DISTINCT FROM ($2).%I', p_column, p_column)
+    INTO v_changed USING p_new, p_old;
+  RETURN v_changed;
 END
 $$;
 
@@ -510,9 +604,9 @@ STABLE
 SET search_path = ''
 AS $$
 DECLARE
-  v_action text;
-  v_provider jsonb;
-  v_id jsonb;
+  v_action pg_catalog.text;
+  v_provider pg_catalog.jsonb;
+  v_id pg_catalog.jsonb;
 BEGIN
   IF p_identity IS NULL THEN
     RETURN NULL;
@@ -545,7 +639,7 @@ BEGIN
   IF v_action = 'set_sporely' THEN
     v_id := p_identity -> 'sporely_taxon_id';
     IF v_id IS NULL OR pg_catalog.jsonb_typeof(v_id) <> 'number'
-       OR NOT private.save_observation_value_ok('bigint', true, v_id)
+       OR NOT private.save_observation_value_ok('int8', true, v_id)
        OR (v_id #>> '{}')::numeric <= 0 THEN
       RETURN 'set_sporely needs a positive integer sporely_taxon_id';
     END IF;
@@ -573,7 +667,7 @@ BEGIN
 
   IF p_identity ? 'fallback' THEN
     IF v_action <> 'set_sporely' OR NOT p_identity ? 'provider'
-       OR p_identity -> 'fallback' IS DISTINCT FROM '"external_unresolved"'::jsonb THEN
+       OR p_identity -> 'fallback' IS DISTINCT FROM '"external_unresolved"'::pg_catalog.jsonb THEN
       RETURN 'fallback must be "external_unresolved", with set_sporely and a provider';
     END IF;
   END IF;
@@ -581,16 +675,18 @@ BEGIN
 END
 $$;
 
--- Whether a JSON value is a number or null, within [lo, hi] when given.
-CREATE FUNCTION private.save_observation_number_ok(p_value jsonb, p_lo numeric, p_hi numeric)
+-- Whether a JSON value is null, or a number that converts to p_type and
+-- lies within [lo, hi] when given.
+CREATE FUNCTION private.save_observation_number_ok(p_value jsonb, p_type pg_catalog.text, p_lo numeric, p_hi numeric)
 RETURNS boolean
 LANGUAGE sql
-IMMUTABLE
+STABLE
 SET search_path = ''
 AS $$
   SELECT CASE pg_catalog.jsonb_typeof(p_value)
     WHEN 'null' THEN true
-    WHEN 'number' THEN (p_lo IS NULL OR (p_value #>> '{}')::numeric >= p_lo)
+    WHEN 'number' THEN private.save_observation_value_ok(p_type, false, p_value)
+                   AND (p_lo IS NULL OR (p_value #>> '{}')::numeric >= p_lo)
                    AND (p_hi IS NULL OR (p_value #>> '{}')::numeric <= p_hi)
     ELSE false
   END
@@ -600,16 +696,16 @@ $$;
 CREATE FUNCTION private.save_observation_location_error(p_location jsonb)
 RETURNS text
 LANGUAGE plpgsql
-IMMUTABLE
+STABLE
 SET search_path = ''
 AS $$
 DECLARE
-  v_op text;
+  v_op pg_catalog.text;
   v_has_point boolean;
-  v_source text;
-  v_status text;
-  v_at jsonb;
-  v_pair jsonb;
+  v_source pg_catalog.text;
+  v_status pg_catalog.text;
+  v_at pg_catalog.jsonb;
+  v_pair pg_catalog.jsonb;
 BEGIN
   IF p_location IS NULL THEN
     RETURN NULL;
@@ -635,10 +731,10 @@ BEGIN
                AND p_location ? 'accuracy' AND p_location ? 'source' AND p_location ? 'status') THEN
       RETURN 'set_point needs exactly latitude, longitude, altitude, accuracy, source, status and an optional country_code';
     END IF;
-    IF NOT private.save_observation_number_ok(p_location -> 'latitude', -90, 90)
-       OR NOT private.save_observation_number_ok(p_location -> 'longitude', -180, 180)
-       OR NOT private.save_observation_number_ok(p_location -> 'altitude', -1e6, 1e6)
-       OR NOT private.save_observation_number_ok(p_location -> 'accuracy', 0, 1e7) THEN
+    IF NOT private.save_observation_number_ok(p_location -> 'latitude', 'float8', -90, 90)
+       OR NOT private.save_observation_number_ok(p_location -> 'longitude', 'float8', -180, 180)
+       OR NOT private.save_observation_number_ok(p_location -> 'altitude', 'float4', NULL, NULL)
+       OR NOT private.save_observation_number_ok(p_location -> 'accuracy', 'float4', 0, NULL) THEN
       RETURN 'set_point coordinates must be numbers in range, or null';
     END IF;
     IF (pg_catalog.jsonb_typeof(p_location -> 'latitude') = 'null')
@@ -682,8 +778,8 @@ BEGIN
           IS DISTINCT FROM ARRAY['latitude', 'longitude']
        OR pg_catalog.jsonb_typeof(v_at -> 'latitude') <> 'number'
        OR pg_catalog.jsonb_typeof(v_at -> 'longitude') <> 'number'
-       OR NOT private.save_observation_number_ok(v_at -> 'latitude', -90, 90)
-       OR NOT private.save_observation_number_ok(v_at -> 'longitude', -180, 180) THEN
+       OR NOT private.save_observation_number_ok(v_at -> 'latitude', 'float8', -90, 90)
+       OR NOT private.save_observation_number_ok(v_at -> 'longitude', 'float8', -180, 180) THEN
       RETURN 'at needs a latitude and a longitude in range';
     END IF;
     IF p_location ? 'pair' THEN
@@ -708,8 +804,12 @@ $$;
 REVOKE ALL ON FUNCTION private.save_observation_value_ok(text, boolean, jsonb) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION private.save_observation_changes_error(jsonb) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION private.save_observation_nonblank(jsonb) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION private.save_observation_changes_typed(jsonb) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION private.save_observation_canon(jsonb) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION private.save_observation_changes_canon(jsonb) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION private.save_observation_column_changed(public.observations, public.observations, text) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION private.save_observation_identity_error(jsonb) FROM PUBLIC, anon, authenticated, service_role;
-REVOKE ALL ON FUNCTION private.save_observation_number_ok(jsonb, numeric, numeric) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION private.save_observation_number_ok(jsonb, text, numeric, numeric) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION private.save_observation_location_error(jsonb) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION private.observation_column_dispositions() FROM PUBLIC, anon, authenticated, service_role;
 
@@ -795,12 +895,12 @@ COMMENT ON FUNCTION public.get_active_taxonomy_release() IS
 CREATE FUNCTION private.save_observation_caller()
 RETURNS uuid
 LANGUAGE plpgsql
-STABLE
+VOLATILE
 SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
-  v_uid uuid := auth.uid();
+  v_uid pg_catalog.uuid := auth.uid();
 BEGIN
   IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
     RAISE EXCEPTION 'save_observation requires READ COMMITTED isolation (got %). Nothing was changed in the cloud.',
@@ -809,6 +909,14 @@ BEGIN
   END IF;
   IF v_uid IS NULL THEN
     RAISE EXCEPTION 'Observation not available.' USING ERRCODE = '42501', HINT = 'not_owner';
+  END IF;
+  -- An earlier statement of the same transaction may have left an HTTP
+  -- status (a 429) behind; this call's answer decides its own.
+  IF COALESCE(pg_catalog.current_setting('response.status', true), '') <> '' THEN
+    PERFORM pg_catalog.set_config('response.status', '200', true);
+  END IF;
+  IF COALESCE(pg_catalog.current_setting('response.headers', true), '') <> '' THEN
+    PERFORM pg_catalog.set_config('response.headers', '[]', true);
   END IF;
   RETURN v_uid;
 END
@@ -837,7 +945,7 @@ BEGIN
     RAISE EXCEPTION 'Observation not available.' USING ERRCODE = '42501', HINT = 'not_owner';
   END IF;
   PERFORM pg_catalog.pg_advisory_xact_lock(
-    pg_catalog.hashtextextended(p_user::text || ':' || p_mutation_id::text, 7741));
+    pg_catalog.hashtextextended(p_user::pg_catalog.text || ':' || p_mutation_id::pg_catalog.text, 7741));
   PERFORM private.save_observation_writer_check(p_user);
 END
 $$;
@@ -857,14 +965,14 @@ AS $$
 $$;
 
 -- The original answer a receipt records, as the replay envelope carries it.
-CREATE FUNCTION private.save_observation_original(p_receipt private.observation_save_receipts)
+CREATE FUNCTION private.save_observation_original(p_receipt private.observation_save_receipts, p_now timestamptz)
 RETURNS jsonb
 LANGUAGE plpgsql
 STABLE
 SET search_path = ''
 AS $$
 DECLARE
-  v jsonb := pg_catalog.jsonb_build_object(
+  v pg_catalog.jsonb := pg_catalog.jsonb_build_object(
     'status', p_receipt.original_status,
     'reason', p_receipt.original_reason,
     'identity_outcome', p_receipt.identity_outcome,
@@ -874,7 +982,7 @@ BEGIN
   -- Present only when it was stored and is at most 30 days old (§3.6 rule 3,
   -- §6 image expiry).
   IF p_receipt.acknowledged_image IS NOT NULL
-     AND p_receipt.created_at >= pg_catalog.now() - interval '30 days' THEN
+     AND p_receipt.created_at >= p_now - interval '30 days' THEN
     v := v || pg_catalog.jsonb_build_object('acknowledged_image', p_receipt.acknowledged_image);
   END IF;
   RETURN v;
@@ -884,7 +992,7 @@ $$;
 -- Step 7: create the budget row empty if missing, then lock it. A concurrent
 -- first INSERT makes this one wait for it to commit, so there is always a
 -- row to lock. Returns the locked row; charges nothing.
-CREATE FUNCTION private.save_observation_budget_lock(p_user uuid)
+CREATE FUNCTION private.save_observation_budget_lock(p_user uuid, p_now timestamptz)
 RETURNS private.observation_save_budget
 LANGUAGE plpgsql
 VOLATILE
@@ -895,7 +1003,7 @@ DECLARE
   v_budget private.observation_save_budget%ROWTYPE;
 BEGIN
   INSERT INTO private.observation_save_budget (user_id, window_start, admitted, image_window_start, image_bytes)
-  VALUES (p_user, pg_catalog.now(), 0, pg_catalog.now(), 0)
+  VALUES (p_user, p_now, 0, p_now, 0)
   ON CONFLICT (user_id) DO NOTHING;
   SELECT * INTO STRICT v_budget FROM private.observation_save_budget b
    WHERE b.user_id = p_user FOR UPDATE;
@@ -904,17 +1012,17 @@ END
 $$;
 
 -- Seconds until one more receipt fits, or 0 when it fits now.
-CREATE FUNCTION private.save_observation_budget_wait(p_budget private.observation_save_budget)
+CREATE FUNCTION private.save_observation_budget_wait(p_budget private.observation_save_budget, p_now timestamptz)
 RETURNS integer
 LANGUAGE sql
-VOLATILE
+IMMUTABLE
 SET search_path = ''
 AS $$
   SELECT CASE
-    WHEN p_budget.window_start <= pg_catalog.now() - interval '1 hour' THEN 0
+    WHEN p_budget.window_start <= p_now - interval '1 hour' THEN 0
     WHEN p_budget.admitted < 600 THEN 0
     ELSE GREATEST(1, pg_catalog.ceil(EXTRACT(epoch FROM
-      (p_budget.window_start + interval '1 hour' - pg_catalog.clock_timestamp())))::integer)
+      (p_budget.window_start + interval '1 hour' - p_now)))::integer)
   END
 $$;
 
@@ -933,7 +1041,8 @@ CREATE FUNCTION private.save_observation_record_receipt(
   p_release_id text,
   p_row_version bigint,
   p_image jsonb,
-  p_budget private.observation_save_budget
+  p_budget private.observation_save_budget,
+  p_now timestamptz
 )
 RETURNS void
 LANGUAGE plpgsql
@@ -942,9 +1051,9 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
-  v_bytes integer := CASE WHEN p_image IS NULL THEN 0 ELSE pg_catalog.octet_length(p_image::text) END;
-  v_window_fresh boolean := p_budget.window_start <= pg_catalog.now() - interval '1 hour';
-  v_image_window_fresh boolean := p_budget.image_window_start <= pg_catalog.now() - interval '30 days';
+  v_bytes integer := CASE WHEN p_image IS NULL THEN 0 ELSE pg_catalog.octet_length(p_image::pg_catalog.text) END;
+  v_window_fresh boolean := p_budget.window_start <= p_now - interval '1 hour';
+  v_image_window_fresh boolean := p_budget.image_window_start <= p_now - interval '30 days';
 BEGIN
   -- Candidates are capped from the partial index before any row lock, so a
   -- concurrent purge holding locked rows cannot make this scan further.
@@ -955,7 +1064,7 @@ BEGIN
       WHERE x.ctid = ANY (ARRAY(
               SELECT c.ctid FROM private.observation_save_receipts c
                WHERE c.user_id = p_user AND c.acknowledged_image IS NOT NULL
-                 AND c.created_at < pg_catalog.now() - interval '30 days'
+                 AND c.created_at < p_now - interval '30 days'
                ORDER BY c.created_at
                LIMIT 100))
         AND x.acknowledged_image IS NOT NULL
@@ -967,21 +1076,21 @@ BEGIN
       WHERE x.ctid = ANY (ARRAY(
               SELECT c.ctid FROM private.observation_save_receipts c
                WHERE c.acknowledged_image IS NOT NULL
-                 AND c.created_at < pg_catalog.now() - interval '30 days'
+                 AND c.created_at < p_now - interval '30 days'
                ORDER BY c.created_at
                LIMIT 100))
         AND x.acknowledged_image IS NOT NULL
       FOR UPDATE SKIP LOCKED));
   INSERT INTO private.observation_save_receipts (
     user_id, mutation_id, observation_id, fingerprint, original_status, original_reason,
-    identity_outcome, release_id, acknowledged_row_version, acknowledged_image, image_bytes)
+    identity_outcome, release_id, acknowledged_row_version, acknowledged_image, image_bytes, created_at)
   VALUES (
     p_user, p_mutation_id, p_observation_id, p_fingerprint, p_status, p_reason,
-    p_identity_outcome, p_release_id, p_row_version, p_image, v_bytes);
+    p_identity_outcome, p_release_id, p_row_version, p_image, v_bytes, p_now);
   UPDATE private.observation_save_budget b
-     SET window_start = CASE WHEN v_window_fresh THEN pg_catalog.now() ELSE b.window_start END,
+     SET window_start = CASE WHEN v_window_fresh THEN p_now ELSE b.window_start END,
          admitted = CASE WHEN v_window_fresh THEN 1 ELSE b.admitted + 1 END,
-         image_window_start = CASE WHEN v_image_window_fresh THEN pg_catalog.now() ELSE b.image_window_start END,
+         image_window_start = CASE WHEN v_image_window_fresh THEN p_now ELSE b.image_window_start END,
          image_bytes = CASE WHEN v_image_window_fresh THEN v_bytes ELSE b.image_bytes + v_bytes END
    WHERE b.user_id = p_user;
 END
@@ -990,11 +1099,11 @@ $$;
 REVOKE ALL ON FUNCTION private.save_observation_caller() FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION private.save_observation_lock(uuid, bigint, uuid) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION private.save_observation_receipt(uuid, uuid) FROM PUBLIC, anon, authenticated, service_role;
-REVOKE ALL ON FUNCTION private.save_observation_original(private.observation_save_receipts) FROM PUBLIC, anon, authenticated, service_role;
-REVOKE ALL ON FUNCTION private.save_observation_budget_lock(uuid) FROM PUBLIC, anon, authenticated, service_role;
-REVOKE ALL ON FUNCTION private.save_observation_budget_wait(private.observation_save_budget) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION private.save_observation_original(private.observation_save_receipts, timestamptz) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION private.save_observation_budget_lock(uuid, timestamptz) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION private.save_observation_budget_wait(private.observation_save_budget, timestamptz) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION private.save_observation_record_receipt(
-  uuid, uuid, bigint, bytea, text, text, text, text, bigint, jsonb, private.observation_save_budget
+  uuid, uuid, bigint, bytea, text, text, text, text, bigint, jsonb, private.observation_save_budget, timestamptz
 ) FROM PUBLIC, anon, authenticated, service_role;
 
 -- =============================================================
@@ -1018,33 +1127,34 @@ AS $$
 DECLARE
   c_image_max constant integer := 65536;
   c_owner_image_max constant bigint := 8388608;
-  v_uid uuid;
+  v_uid pg_catalog.uuid;
   -- Omitted and JSON null both mean "no operation".
-  v_identity jsonb := CASE WHEN pg_catalog.jsonb_typeof(p_identity) = 'null' THEN NULL ELSE p_identity END;
-  v_location jsonb := CASE WHEN pg_catalog.jsonb_typeof(p_location) = 'null' THEN NULL ELSE p_location END;
-  v_error text;
+  v_identity pg_catalog.jsonb := CASE WHEN pg_catalog.jsonb_typeof(p_identity) = 'null' THEN NULL ELSE p_identity END;
+  v_location pg_catalog.jsonb := CASE WHEN pg_catalog.jsonb_typeof(p_location) = 'null' THEN NULL ELSE p_location END;
+  v_error pg_catalog.text;
   v_row public.observations%ROWTYPE;
   v_new public.observations%ROWTYPE;
   v_final public.observations%ROWTYPE;
-  v_fingerprint bytea;
+  v_fingerprint pg_catalog.bytea;
   v_receipt private.observation_save_receipts%ROWTYPE;
   v_budget private.observation_save_budget%ROWTYPE;
   v_retry integer;
-  v_patch jsonb;
-  v_action text;
-  v_req jsonb;
-  v_cur jsonb;
-  v_outcome text := 'none';
-  v_release text;
+  v_patch pg_catalog.jsonb;
+  v_action pg_catalog.text;
+  v_req pg_catalog.jsonb;
+  v_cur pg_catalog.jsonb;
+  v_outcome pg_catalog.text := 'none';
+  v_release pg_catalog.text;
   v_in_release boolean;
-  v_op text;
-  v_pair_source text;
-  v_pair_status text;
+  v_op pg_catalog.text;
+  v_pair_source pg_catalog.text;
+  v_pair_status pg_catalog.text;
   v_set_pair boolean := false;
-  v_changed text[];
+  v_changed pg_catalog.text[];
   v_count bigint;
-  v_image jsonb;
+  v_image pg_catalog.jsonb;
   v_image_bytes integer;
+  v_now pg_catalog.timestamptz;
 BEGIN
   -- Isolation and step 1.
   v_uid := private.save_observation_caller();
@@ -1067,11 +1177,16 @@ BEGIN
   -- 3 to 5. Owner row lock, mutation lock, writer checks.
   PERFORM private.save_observation_lock(v_uid, p_observation_id, p_mutation_id);
   SELECT * INTO STRICT v_row FROM public.observations o WHERE o.id = p_observation_id;
+  -- One decision time, taken after the locks were granted (§6): image
+  -- serving, budget admission and the charge all use it.
+  v_now := pg_catalog.clock_timestamp();
 
   -- 6. Replay.
   v_fingerprint := pg_catalog.sha256(pg_catalog.convert_to(
     pg_catalog.jsonb_build_array('save_observation', p_observation_id, p_expected_row_version,
-                                 p_changes, v_identity, v_location)::text, 'UTF8'));
+                                 private.save_observation_changes_canon(p_changes),
+                                 private.save_observation_canon(v_identity),
+                                 private.save_observation_canon(v_location))::pg_catalog.text, 'UTF8'));
   v_receipt := private.save_observation_receipt(v_uid, p_mutation_id);
   IF v_receipt.user_id IS NOT NULL THEN
     IF v_receipt.original_status <> 'abandoned' AND v_receipt.fingerprint <> v_fingerprint THEN
@@ -1085,13 +1200,13 @@ BEGIN
     END IF;
     RETURN pg_catalog.jsonb_build_object(
       'status', 'replay',
-      'original', private.save_observation_original(v_receipt),
+      'original', private.save_observation_original(v_receipt, v_now),
       'row', pg_catalog.to_jsonb(v_row));
   END IF;
 
   -- 7. Budget check under the row lock; nothing is charged here.
-  v_budget := private.save_observation_budget_lock(v_uid);
-  v_retry := private.save_observation_budget_wait(v_budget);
+  v_budget := private.save_observation_budget_lock(v_uid, v_now);
+  v_retry := private.save_observation_budget_wait(v_budget, v_now);
   IF v_retry > 0 THEN
     RETURN private.shared_reference_rate_limited_result(v_retry)
       || pg_catalog.jsonb_build_object('reason', 'save_budget');
@@ -1100,6 +1215,15 @@ BEGIN
   -- 8. Version check.
   IF v_row.row_version <> p_expected_row_version THEN
     RETURN pg_catalog.jsonb_build_object('status', 'conflict', 'row', pg_catalog.to_jsonb(v_row));
+  END IF;
+
+  -- The sync-identity guard (20261013210000) refuses every UPDATE of a row
+  -- that carries both a sync_key and a desktop_id, unless the caller is a
+  -- trusted role. Inside this definer the UPDATE runs as postgres, so mirror
+  -- the caller-facing rule here, before anything is written or recorded.
+  IF v_row.sync_key IS NOT NULL AND v_row.desktop_id IS NOT NULL THEN
+    RAISE EXCEPTION 'A record with a Sporely sync key cannot also carry a desktop link. Nothing was changed in the cloud.'
+      USING ERRCODE = 'P0001', HINT = 'sporely_sync_identity_refused';
   END IF;
 
   -- 9.1 The assessment requirement (§4.4), decided on the request.
@@ -1112,14 +1236,14 @@ BEGIN
       'species', v_identity -> 'species',
       'common_name', v_identity -> 'common_name',
       'selected_sporely_taxon_id', CASE WHEN v_action = 'set_sporely'
-        THEN pg_catalog.to_jsonb((v_identity ->> 'sporely_taxon_id')::numeric::bigint) ELSE 'null'::jsonb END,
-      'taxon_identity_state', CASE v_action WHEN 'set_sporely' THEN '"sporely_v2"'::jsonb
-                                            WHEN 'set_external_unresolved' THEN '"external_unresolved"'::jsonb
-                                            ELSE 'null'::jsonb END,
-      'taxon_identity_source_system', COALESCE(v_identity #> '{provider,source_system}', 'null'::jsonb),
-      'taxon_identity_namespace', COALESCE(v_identity #> '{provider,namespace}', 'null'::jsonb),
-      'taxon_identity_external_id', COALESCE(v_identity #> '{provider,external_id}', 'null'::jsonb),
-      'taxon_identity_raw_external_id', COALESCE(v_identity #> '{provider,raw_external_id}', 'null'::jsonb));
+        THEN pg_catalog.to_jsonb((v_identity ->> 'sporely_taxon_id')::numeric::bigint) ELSE 'null'::pg_catalog.jsonb END,
+      'taxon_identity_state', CASE v_action WHEN 'set_sporely' THEN '"sporely_v2"'::pg_catalog.jsonb
+                                            WHEN 'set_external_unresolved' THEN '"external_unresolved"'::pg_catalog.jsonb
+                                            ELSE 'null'::pg_catalog.jsonb END,
+      'taxon_identity_source_system', COALESCE(v_identity #> '{provider,source_system}', 'null'::pg_catalog.jsonb),
+      'taxon_identity_namespace', COALESCE(v_identity #> '{provider,namespace}', 'null'::pg_catalog.jsonb),
+      'taxon_identity_external_id', COALESCE(v_identity #> '{provider,external_id}', 'null'::pg_catalog.jsonb),
+      'taxon_identity_raw_external_id', COALESCE(v_identity #> '{provider,raw_external_id}', 'null'::pg_catalog.jsonb));
     v_cur := pg_catalog.jsonb_build_object(
       'genus', v_row.genus,
       'species', v_row.species,
@@ -1156,7 +1280,7 @@ BEGIN
     FROM (SELECT 1) AS one
     LEFT JOIN public.taxonomy_v2_releases r ON r.status = 'active';
 
-  v_patch := p_changes;
+  v_patch := private.save_observation_changes_typed(p_changes);
 
   IF v_identity IS NOT NULL THEN
     IF v_action = 'set_sporely' AND NOT v_in_release THEN
@@ -1168,13 +1292,13 @@ BEGIN
         -- §4.2 case 2.
         v_outcome := 'preserved_unresolved';
         v_req := v_req || pg_catalog.jsonb_build_object(
-          'selected_sporely_taxon_id', 'null'::jsonb,
-          'taxon_identity_state', '"external_unresolved"'::jsonb);
+          'selected_sporely_taxon_id', 'null'::pg_catalog.jsonb,
+          'taxon_identity_state', '"external_unresolved"'::pg_catalog.jsonb);
       ELSE
         -- §4.2 case 3: refused, nothing written; the receipt is charged.
         PERFORM private.save_observation_record_receipt(
           v_uid, p_mutation_id, p_observation_id, v_fingerprint, 'refused', 'not_in_release',
-          'refused', v_release, v_row.row_version, NULL, v_budget);
+          'refused', v_release, v_row.row_version, NULL, v_budget, v_now);
         RETURN pg_catalog.jsonb_build_object(
           'status', 'refused', 'reason', 'not_in_release',
           'identity_outcome', 'refused', 'release_id', v_release);
@@ -1188,7 +1312,7 @@ BEGIN
       v_patch := v_patch || v_req || pg_catalog.jsonb_build_object(
         'species_guess',
         CASE WHEN pg_catalog.btrim(COALESCE(v_req ->> 'genus', '')) = ''
-               OR pg_catalog.btrim(COALESCE(v_req ->> 'species', '')) = '' THEN 'null'::jsonb
+               OR pg_catalog.btrim(COALESCE(v_req ->> 'species', '')) = '' THEN 'null'::pg_catalog.jsonb
              ELSE pg_catalog.to_jsonb(pg_catalog.btrim(v_req ->> 'genus') || ' ' || pg_catalog.btrim(v_req ->> 'species'))
         END);
     END IF;
@@ -1210,13 +1334,13 @@ BEGIN
        IS DISTINCT FROM ((v_location ->> 'latitude')::double precision, (v_location ->> 'longitude')::double precision) THEN
       -- A horizontal move: country as supplied (or NULL), region NULL.
       v_patch := v_patch || pg_catalog.jsonb_build_object(
-        'country_code', COALESCE(v_location -> 'country_code', 'null'::jsonb),
-        'region_id', 'null'::jsonb);
+        'country_code', COALESCE(v_location -> 'country_code', 'null'::pg_catalog.jsonb),
+        'region_id', 'null'::pg_catalog.jsonb);
     ELSIF v_location ? 'country_code' THEN
       -- Same point: the region survives unless the country changes.
       v_patch := v_patch || pg_catalog.jsonb_build_object('country_code', v_location -> 'country_code');
       IF v_row.country_code IS DISTINCT FROM (v_location ->> 'country_code') THEN
-        v_patch := v_patch || pg_catalog.jsonb_build_object('region_id', 'null'::jsonb);
+        v_patch := v_patch || pg_catalog.jsonb_build_object('region_id', 'null'::pg_catalog.jsonb);
       END IF;
     END IF;
   ELSIF v_op = 'annotate_point' THEN
@@ -1231,7 +1355,7 @@ BEGIN
     IF v_location ? 'country_code' THEN
       v_patch := v_patch || pg_catalog.jsonb_build_object('country_code', v_location -> 'country_code');
       IF v_row.country_code IS DISTINCT FROM (v_location ->> 'country_code') THEN
-        v_patch := v_patch || pg_catalog.jsonb_build_object('region_id', 'null'::jsonb);
+        v_patch := v_patch || pg_catalog.jsonb_build_object('region_id', 'null'::pg_catalog.jsonb);
       END IF;
     END IF;
   END IF;
@@ -1242,12 +1366,12 @@ BEGIN
   v_new := pg_catalog.jsonb_populate_record(v_row, v_patch);
   SELECT pg_catalog.array_agg(k ORDER BY k) INTO v_changed
     FROM pg_catalog.jsonb_object_keys(v_patch) k
-   WHERE (pg_catalog.to_jsonb(v_new) -> k) IS DISTINCT FROM (pg_catalog.to_jsonb(v_row) -> k);
+   WHERE private.save_observation_column_changed(v_new, v_row, k);
 
   IF v_changed IS NULL THEN
     PERFORM private.save_observation_record_receipt(
       v_uid, p_mutation_id, p_observation_id, v_fingerprint, 'no_change', NULL,
-      v_outcome, v_release, v_row.row_version, NULL, v_budget);
+      v_outcome, v_release, v_row.row_version, NULL, v_budget, v_now);
     RETURN pg_catalog.jsonb_build_object(
       'status', 'no_change', 'row', pg_catalog.to_jsonb(v_row),
       'identity_outcome', v_outcome, 'release_id', v_release);
@@ -1266,7 +1390,7 @@ BEGIN
       -- The guard set HTTP 429 and Retry-After. Only its bucket count was
       -- written; no receipt, no charge.
       v_retry := GREATEST(1, COALESCE(
-        (NULLIF(pg_catalog.current_setting('response.headers', true), '')::jsonb -> 0 ->> 'Retry-After')::integer, 60));
+        (NULLIF(pg_catalog.current_setting('response.headers', true), '')::pg_catalog.jsonb -> 0 ->> 'Retry-After')::integer, 60));
       RETURN private.shared_reference_rate_limited_result(v_retry)
         || pg_catalog.jsonb_build_object('reason', 'taxon_rate');
     END IF;
@@ -1292,15 +1416,15 @@ BEGIN
     OPERATOR(pg_catalog.-) (SELECT pg_catalog.array_agg(d.column_name)
                               FROM private.observation_column_dispositions() d
                              WHERE d.disposition IN ('server', 'outside'));
-  v_image_bytes := pg_catalog.octet_length(v_image::text);
+  v_image_bytes := pg_catalog.octet_length(v_image::pg_catalog.text);
   IF v_image_bytes > c_image_max
-     OR (CASE WHEN v_budget.image_window_start <= pg_catalog.now() - interval '30 days'
+     OR (CASE WHEN v_budget.image_window_start <= v_now - interval '30 days'
               THEN 0 ELSE v_budget.image_bytes END) + v_image_bytes > c_owner_image_max THEN
     v_image := NULL;
   END IF;
   PERFORM private.save_observation_record_receipt(
     v_uid, p_mutation_id, p_observation_id, v_fingerprint, 'updated', NULL,
-    v_outcome, v_release, v_final.row_version, v_image, v_budget);
+    v_outcome, v_release, v_final.row_version, v_image, v_budget, v_now);
   RETURN pg_catalog.jsonb_build_object(
     'status', 'updated', 'row', pg_catalog.to_jsonb(v_final),
     'identity_outcome', v_outcome, 'release_id', v_release);
@@ -1332,11 +1456,12 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
-  v_uid uuid;
+  v_uid pg_catalog.uuid;
   v_row public.observations%ROWTYPE;
   v_receipt private.observation_save_receipts%ROWTYPE;
   v_budget private.observation_save_budget%ROWTYPE;
   v_retry integer;
+  v_now pg_catalog.timestamptz;
 BEGIN
   v_uid := private.save_observation_caller();
   IF p_observation_id IS NULL OR p_mutation_id IS NULL THEN
@@ -1345,6 +1470,9 @@ BEGIN
   END IF;
   PERFORM private.save_observation_lock(v_uid, p_observation_id, p_mutation_id);
   SELECT * INTO STRICT v_row FROM public.observations o WHERE o.id = p_observation_id;
+  -- One decision time, taken after the locks were granted (§6): image
+  -- serving, budget admission and the charge all use it.
+  v_now := pg_catalog.clock_timestamp();
 
   v_receipt := private.save_observation_receipt(v_uid, p_mutation_id);
   IF v_receipt.user_id IS NOT NULL THEN
@@ -1354,19 +1482,19 @@ BEGIN
     END IF;
     RETURN pg_catalog.jsonb_build_object(
       'status', 'receipt',
-      'original', private.save_observation_original(v_receipt),
+      'original', private.save_observation_original(v_receipt, v_now),
       'row', pg_catalog.to_jsonb(v_row));
   END IF;
 
-  v_budget := private.save_observation_budget_lock(v_uid);
-  v_retry := private.save_observation_budget_wait(v_budget);
+  v_budget := private.save_observation_budget_lock(v_uid, v_now);
+  v_retry := private.save_observation_budget_wait(v_budget, v_now);
   IF v_retry > 0 THEN
     RETURN private.shared_reference_rate_limited_result(v_retry)
       || pg_catalog.jsonb_build_object('reason', 'save_budget');
   END IF;
   PERFORM private.save_observation_record_receipt(
     v_uid, p_mutation_id, p_observation_id, NULL, 'abandoned', NULL,
-    'none', NULL, v_row.row_version, NULL, v_budget);
+    'none', NULL, v_row.row_version, NULL, v_budget, v_now);
   RETURN pg_catalog.jsonb_build_object('status', 'abandoned', 'row', pg_catalog.to_jsonb(v_row));
 END
 $$;
@@ -1464,5 +1592,50 @@ AS $$
     END AS x
   ) c;
 $$;
+
+-- =============================================================
+-- 12. The two media-version cascades: scope the child UPDATE to the
+--     observation's owner. An authenticated PATCH already reaches only the
+--     owner's children (RLS); save_observation runs as its definer, so
+--     without the scope a visibility change would reach a foreign-owned
+--     legacy child, whose ownership guard then refuses the save and names
+--     the other owner. 20260804120000's bodies verbatim, plus the scope.
+-- =============================================================
+
+CREATE OR REPLACE FUNCTION public._media_bump_child_images_on_obs()
+  RETURNS TRIGGER LANGUAGE plpgsql SET search_path='public,pg_catalog'
+AS $$
+BEGIN
+  IF (TG_OP = 'UPDATE')
+     AND NEW.visibility IS NOT DISTINCT FROM OLD.visibility
+     AND NEW.is_draft   IS NOT DISTINCT FROM OLD.is_draft
+     AND NEW.user_id    IS NOT DISTINCT FROM OLD.user_id THEN
+    RETURN NULL;
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended(NEW.user_id::text, 42));
+  UPDATE public.observation_images
+     SET media_version = media_version + 1
+   WHERE observation_id = NEW.id
+     AND user_id = NEW.user_id;
+  RETURN NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION public._media_bump_mosaics_on_obs()
+  RETURNS TRIGGER LANGUAGE plpgsql SET search_path='public,pg_catalog'
+AS $$
+BEGIN
+  IF (TG_OP = 'UPDATE')
+     AND NEW.visibility            IS NOT DISTINCT FROM OLD.visibility
+     AND NEW.is_draft              IS NOT DISTINCT FROM OLD.is_draft
+     AND NEW.spore_data_visibility IS NOT DISTINCT FROM OLD.spore_data_visibility
+     AND NEW.user_id               IS NOT DISTINCT FROM OLD.user_id THEN
+    RETURN NULL;
+  END IF;
+  UPDATE public.spore_measurement_mosaics
+     SET media_version = media_version + 1
+   WHERE observation_id = NEW.id
+     AND user_id = NEW.user_id;
+  RETURN NULL;
+END $$;
 
 COMMIT;
