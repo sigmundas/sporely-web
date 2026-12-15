@@ -265,7 +265,7 @@ AS $$
 DECLARE
   v_cleared integer;
   -- One cutoff, taken at invocation, usable as an index range.
-  v_cutoff timestamptz := pg_catalog.clock_timestamp() - interval '720 hours';
+  v_cutoff pg_catalog.timestamptz := pg_catalog.clock_timestamp() - interval '720 hours';
 BEGIN
   UPDATE private.observation_save_receipts
      SET acknowledged_image = NULL, image_bytes = 0
@@ -1354,9 +1354,11 @@ BEGIN
     IF v_req <> v_cur THEN
       v_patch := v_patch || v_req || pg_catalog.jsonb_build_object(
         'species_guess',
-        CASE WHEN pg_catalog.btrim(COALESCE(v_req ->> 'genus', '')) = ''
-               OR pg_catalog.btrim(COALESCE(v_req ->> 'species', '')) = '' THEN 'null'::pg_catalog.jsonb
-             ELSE pg_catalog.to_jsonb(pg_catalog.btrim(v_req ->> 'genus') || ' ' || pg_catalog.btrim(v_req ->> 'species'))
+        CASE WHEN COALESCE(v_req ->> 'genus', '') !~ '[^[:space:]]'
+               OR COALESCE(v_req ->> 'species', '') !~ '[^[:space:]]' THEN 'null'::pg_catalog.jsonb
+             ELSE pg_catalog.to_jsonb(
+                    pg_catalog.regexp_replace(v_req ->> 'genus', '^[[:space:]]+|[[:space:]]+$', '', 'g') || ' ' ||
+                    pg_catalog.regexp_replace(v_req ->> 'species', '^[[:space:]]+|[[:space:]]+$', '', 'g'))
         END);
     END IF;
   END IF;
@@ -1425,7 +1427,8 @@ BEGIN
   PERFORM pg_catalog.set_config('sporely.reference_rate_limited', '', true);
   -- Marks this UPDATE for the image cascade, which then refuses what an
   -- authenticated cascade would (§3.5, section 12 below). Cleared after.
-  PERFORM pg_catalog.set_config('sporely.save_observation_user', v_uid::pg_catalog.text, true);
+  PERFORM pg_catalog.set_config('sporely.save_observation_user',
+    v_uid::pg_catalog.text || ':' || p_observation_id::pg_catalog.text || ':' || pg_catalog.txid_current()::pg_catalog.text, true);
   EXECUTE pg_catalog.format(
     'UPDATE public.observations o SET %s FROM (SELECT ($1).*) n WHERE o.id = $2 AND o.user_id = $3',
     (SELECT pg_catalog.string_agg(pg_catalog.format('%I = n.%I', c, c), ', ') FROM pg_catalog.unnest(v_changed) c))
@@ -1669,11 +1672,13 @@ BEGIN
     RETURN NULL;
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended(NEW.user_id::text, 42));
-  -- The save branch needs the marker to name this row's owner and the owner
-  -- to be unchanged (a save never changes user_id), so an ownership
-  -- transfer always takes the ordinary cascade, marker or not.
+  -- The save branch needs the marker the RPC sets for this very UPDATE
+  -- (owner, observation and transaction) and an unchanged owner (a save
+  -- never changes user_id), so an ownership transfer, or another statement
+  -- with a stale or hand-set marker, takes the ordinary cascade.
   IF NEW.user_id IS DISTINCT FROM OLD.user_id
-     OR COALESCE(pg_catalog.current_setting('sporely.save_observation_user', true), '') <> NEW.user_id::pg_catalog.text THEN
+     OR COALESCE(pg_catalog.current_setting('sporely.save_observation_user', true), '')
+        <> NEW.user_id::pg_catalog.text || ':' || NEW.id::pg_catalog.text || ':' || pg_catalog.txid_current()::pg_catalog.text THEN
     -- Every other writer: 20260804120000's cascade, unchanged.
     UPDATE public.observation_images
        SET media_version = media_version + 1
@@ -1729,7 +1734,8 @@ BEGIN
      SET media_version = media_version + 1
    WHERE observation_id = NEW.id
      AND (NEW.user_id IS DISTINCT FROM OLD.user_id
-          OR COALESCE(pg_catalog.current_setting('sporely.save_observation_user', true), '') <> NEW.user_id::pg_catalog.text
+          OR COALESCE(pg_catalog.current_setting('sporely.save_observation_user', true), '')
+             <> NEW.user_id::pg_catalog.text || ':' || NEW.id::pg_catalog.text || ':' || pg_catalog.txid_current()::pg_catalog.text
           OR user_id = NEW.user_id);
   RETURN NULL;
 END $$;
@@ -1746,25 +1752,48 @@ END $$;
 LOCK TABLE public.spore_measurement_mosaics IN SHARE ROW EXCLUSIVE MODE;
 REVOKE TRIGGER ON TABLE public.spore_measurement_mosaics FROM anon, authenticated;
 
--- A trigger attached earlier would survive the revoke. Refuse to install the
--- RPC if any trigger on a table the save writes runs a function that is not
--- owned by postgres or supabase_admin (all the repository's are).
-DO $$
-DECLARE
-  v_bad text;
-BEGIN
-  SELECT pg_catalog.string_agg(pg_catalog.format('%s.%s -> %s', t.tgrelid::pg_catalog.regclass, t.tgname, t.tgfoid::pg_catalog.regprocedure), ', ')
-    INTO v_bad
+-- A trigger attached earlier would survive the revoke, and a trigger runs
+-- its WHEN predicate too. Refuse to install the RPC unless the complete
+-- trigger definitions on the tables the save writes are exactly the
+-- repository's (events, timing, predicates, functions, arguments). The
+-- fingerprint is the md5 of their pg_get_triggerdef text, ordered by table
+-- and name; save_observation_test.sql asserts the same value, so a later
+-- migration that changes a trigger on these tables must update both, which
+-- is a prompt to review that trigger under the definer.
+CREATE FUNCTION private.save_observation_trigger_fingerprint()
+RETURNS pg_catalog.text
+LANGUAGE sql
+STABLE
+SET search_path = ''
+AS $$
+  SELECT pg_catalog.md5(pg_catalog.string_agg(pg_catalog.pg_get_triggerdef(t.oid), E'\n'
+           ORDER BY t.tgrelid::pg_catalog.regclass::pg_catalog.text, t.tgname))
     FROM pg_catalog.pg_trigger t
-    JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
    WHERE t.tgrelid IN ('public.observations'::pg_catalog.regclass, 'public.observation_images'::pg_catalog.regclass,
                        'public.spore_measurement_mosaics'::pg_catalog.regclass,
                        'private.observation_save_receipts'::pg_catalog.regclass,
                        'private.observation_save_budget'::pg_catalog.regclass)
      AND NOT t.tgisinternal
-     AND p.proowner::pg_catalog.regrole::pg_catalog.text NOT IN ('postgres', 'supabase_admin');
-  IF v_bad IS NOT NULL THEN
-    RAISE EXCEPTION 'save_observation not installed: unexpected trigger functions on tables it writes: %', v_bad;
+$$;
+
+REVOKE ALL ON FUNCTION private.save_observation_trigger_fingerprint() FROM PUBLIC, anon, authenticated, service_role;
+
+DO $$
+DECLARE
+  v_actual pg_catalog.text := private.save_observation_trigger_fingerprint();
+  v_list pg_catalog.text;
+BEGIN
+  IF v_actual IS DISTINCT FROM 'c61e68c3201c98b4390ecb692837af57' THEN
+    SELECT pg_catalog.string_agg(pg_catalog.pg_get_triggerdef(t.oid), E'\n' ORDER BY t.tgrelid::pg_catalog.regclass::pg_catalog.text, t.tgname)
+      INTO v_list
+      FROM pg_catalog.pg_trigger t
+     WHERE t.tgrelid IN ('public.observations'::pg_catalog.regclass, 'public.observation_images'::pg_catalog.regclass,
+                         'public.spore_measurement_mosaics'::pg_catalog.regclass,
+                         'private.observation_save_receipts'::pg_catalog.regclass,
+                         'private.observation_save_budget'::pg_catalog.regclass)
+       AND NOT t.tgisinternal;
+    RAISE EXCEPTION 'save_observation not installed: the triggers on the tables it writes are not the expected set (fingerprint %).', v_actual
+      USING DETAIL = v_list;
   END IF;
 END
 $$;
