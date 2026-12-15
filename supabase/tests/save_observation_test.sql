@@ -372,14 +372,24 @@ SELECT ok(NOT has_table_privilege(r, t, 'TRIGGER'), t || ': ' || r || ' has no T
 -- The complete trigger definitions on the tables a save writes are the
 -- reviewed set (the migration refuses to install otherwise). A change to a
 -- trigger on these tables must update this value and the migration's.
-SELECT is(private.save_observation_trigger_fingerprint(), 'c61e68c3201c98b4390ecb692837af57',
+SELECT is(private.save_observation_trigger_fingerprint(), '97013158c83879aa3d8e2e768c7e7796',
           'the triggers on the tables a save writes are exactly the reviewed set');
+-- The same extra trigger with and without a WHEN predicate: only the
+-- predicate differs, and the fingerprint sees it. Its firing mode counts too.
 CREATE FUNCTION pg_temp.always_true(bigint) RETURNS boolean LANGUAGE sql AS $$ SELECT true $$;
 CREATE TRIGGER a_test_predicate BEFORE UPDATE ON public.spore_measurement_mosaics
-  FOR EACH ROW WHEN (pg_temp.always_true(NEW.id)) EXECUTE FUNCTION public.set_updated_at();
-SELECT isnt(private.save_observation_trigger_fingerprint(), 'c61e68c3201c98b4390ecb692837af57',
-            'a trusted trigger function with an unexpected WHEN predicate changes the fingerprint');
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+SELECT private.save_observation_trigger_fingerprint() AS fp_plain \gset
 DROP TRIGGER a_test_predicate ON public.spore_measurement_mosaics;
+CREATE TRIGGER a_test_predicate BEFORE UPDATE ON public.spore_measurement_mosaics
+  FOR EACH ROW WHEN (pg_temp.always_true(NEW.id)) EXECUTE FUNCTION public.set_updated_at();
+SELECT isnt(private.save_observation_trigger_fingerprint(), :'fp_plain',
+            'adding only a WHEN predicate to a trigger changes the fingerprint');
+DROP TRIGGER a_test_predicate ON public.spore_measurement_mosaics;
+ALTER TABLE public.observations DISABLE TRIGGER trg_observation_media_version_cascade;
+SELECT isnt(private.save_observation_trigger_fingerprint(), '97013158c83879aa3d8e2e768c7e7796',
+            'disabling a trigger changes the fingerprint');
+ALTER TABLE public.observations ENABLE TRIGGER trg_observation_media_version_cascade;
 
 -- Calls the ACL refuses before the function runs.
 SELECT is(pg_temp.save(NULL, 99140001, 1, pg_temp.m(1), '{}', p_role => 'anon') ->> 'error', '42501',
@@ -707,15 +717,19 @@ INSERT INTO public.spore_measurement_mosaics (observation_id, user_id, storage_k
 VALUES (99140012, '00000000-0000-4000-8000-0000000d1a02', '00000000-0000-4000-8000-0000000d1a02/mosaic-d1.png', 10, 10, 10);
 INSERT INTO public.observation_images (observation_id, user_id, image_type) VALUES
   (99140012, '00000000-0000-4000-8000-0000000d1a02', 'microscope');
-SELECT set_config('sporely.save_observation_user', '00000000-0000-4000-8000-0000000d1a01', true);
+-- The full marker a save would set for the new owner, this observation and
+-- this transaction: still the ordinary cascade, because the owner changes.
+SELECT set_config('sporely.save_observation_user',
+  '00000000-0000-4000-8000-0000000d1a01:99140012:' || txid_current()::text, true);
 UPDATE public.observations SET user_id = pg_temp.a() WHERE id = 99140012;
 SELECT set_config('sporely.save_observation_user', '', true);
 SELECT is((SELECT string_agg(media_version::text, ',' ORDER BY user_id) FROM public.observation_images WHERE observation_id = 99140012),
           '3,2', 'a pre-set marker does not narrow an ownership transfer: both owners'' images are bumped');
 SELECT is((SELECT media_version FROM public.spore_measurement_mosaics WHERE observation_id = 99140012), 2::bigint,
           'and the previous owner''s mosaic is bumped too');
--- A hand-set marker naming the owner does not narrow a trusted visibility
--- change either: only the marker a save sets for its own UPDATE does.
+-- A stale marker naming only the owner does not narrow a trusted visibility
+-- change. (A trusted SQL caller that deliberately forges the exact marker
+-- for its own UPDATE only narrows its own cascade.)
 SELECT set_config('sporely.save_observation_user', '00000000-0000-4000-8000-0000000d1a01', true);
 UPDATE public.observations SET visibility = 'friends' WHERE id = 99140012;
 SELECT set_config('sporely.save_observation_user', '', true);
@@ -891,6 +905,15 @@ SELECT is(pg_temp.save(pg_temp.a(), 99140002, pg_temp.ver(99140002), pg_temp.m(1
   '{"red_list_category": null, "red_list_categories_json": null}',
   '{"action": "clear", "genus": "\t", "species": "edulis", "common_name": null}') ->> 'status', 'updated', 'clear with a tab-only genus');
 SELECT is((SELECT species_guess FROM public.observations WHERE id = 99140002), NULL, 'gives a NULL species_guess');
+SELECT is(pg_temp.save(pg_temp.a(), 99140002, pg_temp.ver(99140002), pg_temp.m(157),
+  '{"red_list_category": null, "red_list_categories_json": null}',
+  jsonb_build_object('action', 'clear', 'genus', chr(160), 'species', 'edulis', 'common_name', NULL)) ->> 'status', 'updated',
+  'clear with a no-break-space genus');
+SELECT is((SELECT species_guess FROM public.observations WHERE id = 99140002), NULL, 'gives a NULL species_guess too');
+SELECT is(pg_temp.save(pg_temp.a(), 99140002, pg_temp.ver(99140002), pg_temp.m(158), '{}',
+  jsonb_build_object('action', 'set_external_unresolved', 'genus', 'A', 'species', 'b', 'common_name', NULL,
+    'provider', jsonb_build_object('source_system', 'x', 'namespace', 'n', 'external_id', chr(160), 'raw_external_id', NULL))) ->> 'hint',
+  'invalid_identity', 'a no-break-space external_id is blank');
 
 -- A legacy guess-only row keeps its guess when no identity operation runs.
 UPDATE public.observations SET species_guess = 'Legacy guess' WHERE id = 99140002;
