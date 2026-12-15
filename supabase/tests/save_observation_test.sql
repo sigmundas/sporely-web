@@ -326,12 +326,13 @@ SELECT ok(NOT EXISTS (SELECT 1 FROM pg_proc p, aclexplode(COALESCE(p.proacl, acl
   FROM unnest(ARRAY['public.save_observation(bigint,bigint,uuid,jsonb,jsonb,jsonb)',
                     'public.settle_save_attempt(bigint,uuid)',
                     'public.get_active_taxonomy_release()']) f;
-SELECT ok((SELECT prosecdef AND proowner = 'postgres'::regrole AND proconfig = ARRAY['search_path=""']
+SELECT ok((SELECT prosecdef AND proowner = 'postgres'::regrole AND proconfig = c
              FROM pg_proc WHERE oid = f::regprocedure),
-          f || ': SECURITY DEFINER, owned by postgres, empty search_path')
-  FROM unnest(ARRAY['public.save_observation(bigint,bigint,uuid,jsonb,jsonb,jsonb)',
-                    'public.settle_save_attempt(bigint,uuid)',
-                    'public.get_active_taxonomy_release()']) f;
+          f || ': SECURITY DEFINER, owned by postgres, ' || c::text)
+  FROM (VALUES
+    ('public.save_observation(bigint,bigint,uuid,jsonb,jsonb,jsonb)', ARRAY['search_path=""', 'extra_float_digits=1']),
+    ('public.settle_save_attempt(bigint,uuid)', ARRAY['search_path=""', 'extra_float_digits=1']),
+    ('public.get_active_taxonomy_release()', ARRAY['search_path=""'])) AS x(f, c);
 
 -- Every function this migration adds in private: no API role may run it.
 SELECT is(
@@ -350,7 +351,7 @@ SELECT is((SELECT count(*)::int FROM pg_proc p
               AND (p.proname LIKE 'save_observation%' OR p.proname LIKE 'save_writer%'
                    OR p.proname IN ('observation_column_dispositions', 'observations_row_version',
                                     'purge_observation_save_receipt_images'))),
-          25, 'the private D1 functions checked above are all there (25)');
+          26, 'the private D1 functions checked above are all there (26)');
 
 -- The two private tables: RLS on, no policy, no privilege for any API role.
 SELECT ok((SELECT relrowsecurity FROM pg_class WHERE oid = t::regclass), t || ' has RLS enabled')
@@ -482,6 +483,36 @@ SELECT is(pg_temp.save(pg_temp.a(), 99140001, 6, pg_temp.m(145), '{"spore_statis
 UPDATE public.observations SET spore_statistics = 'null'::jsonb WHERE id = 99140001;
 SELECT is(pg_temp.save(pg_temp.a(), 99140001, 8, pg_temp.m(146), '{"spore_statistics": null}') ->> 'status', 'updated',
           'the RPC sees JSON null to SQL NULL as a change, not no_change');
+-- Absolute temporal wire forms: the same date replays under another
+-- DateStyle; relative words and an instant without an offset are refused.
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, pg_temp.ver(99140001), pg_temp.m(150), '{"date": "2026-12-05"}') ->> 'status', 'updated', 'a date');
+SET LOCAL DateStyle = 'SQL, DMY';
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, pg_temp.ver(99140001) - 1, pg_temp.m(150), '{"date": "2026-12-05"}') ->> 'status', 'replay',
+          'the same date replays under another DateStyle');
+SET LOCAL DateStyle = 'ISO, MDY';
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, 1, pg_temp.m(151), c) ->> 'hint', 'invalid_input', 'temporal input refused: ' || c::text)
+  FROM unnest(ARRAY['{"date": "today"}', '{"date": "12/05/2026"}', '{"date": "2026-12-05 10:00"}',
+    '{"ai_selected_service": "s", "ai_selected_taxon_id": "1", "ai_selected_scientific_name": "n", "ai_selected_probability": 0.5, "ai_selected_at": "now"}',
+    '{"ai_selected_service": "s", "ai_selected_taxon_id": "1", "ai_selected_scientific_name": "n", "ai_selected_probability": 0.5, "ai_selected_at": "2026-12-14T10:00:00"}'
+  ]::jsonb[]) c;
+
+-- Round-trip floats: under extra_float_digits = 0 the answer still carries
+-- the exact stored point, so annotating it does not report point_moved. The
+-- latitude is 0.1 + 0.2 in float8, which prints as 0.3 at the lower setting.
+INSERT INTO r VALUES ('flin', jsonb_build_object('lat', (0.1::float8 + 0.2::float8)));
+SET LOCAL extra_float_digits = 0;
+INSERT INTO r VALUES ('fl', pg_temp.save(pg_temp.a(), 99140001, pg_temp.ver(99140001), pg_temp.m(152), '{}', NULL,
+  jsonb_build_object('op', 'set_point', 'latitude', (SELECT v -> 'lat' FROM r WHERE k = 'flin'), 'longitude', 10.5,
+                     'altitude', NULL, 'accuracy', NULL, 'source', 'manual', 'status', 'acquired')));
+SELECT is((SELECT v #> '{row,gps_latitude}' FROM r WHERE k = 'fl'), (SELECT v -> 'lat' FROM r WHERE k = 'flin'),
+          'the answer carries the exact latitude, not its 15-digit print');
+SELECT is(pg_temp.save(pg_temp.a(), 99140001, pg_temp.ver(99140001), pg_temp.m(153), '{}', NULL,
+  jsonb_build_object('op', 'annotate_point', 'at', jsonb_build_object('latitude', (SELECT v #> '{row,gps_latitude}' FROM r WHERE k = 'fl'),
+                                                                     'longitude', (SELECT v #> '{row,gps_longitude}' FROM r WHERE k = 'fl')),
+                     'country_code', 'NO')) ->> 'status',
+  'updated', 'annotating the returned point is not point_moved');
+SET LOCAL extra_float_digits = 1;
+
 SELECT pg_temp.ver(99140001) AS v_core \gset
 
 -- A replay after a later edit carries the current row and the original image.
@@ -600,6 +631,29 @@ SELECT is((SELECT string_agg(media_version::text, ',' ORDER BY user_id) FROM pub
           '2,1', 'the owner''s child is bumped, the foreign child is not');
 SELECT is(pg_temp.save(pg_temp.a(), 99140004, pg_temp.ver(99140004), pg_temp.m(38), '{"visibility": "public"}') ->> 'status',
           'updated', 'and back');
+
+-- The owner's own children: where the cascade would be refused for an
+-- authenticated PATCH, the RPC refuses the same way, before writing.
+SELECT pg_temp.request(NULL, NULL);
+INSERT INTO public.observations (id, user_id, date, visibility, is_draft) OVERRIDING SYSTEM VALUE VALUES
+  (99140010, pg_temp.a(), '2026-12-01', 'public', false),
+  (99140011, pg_temp.a(), '2026-12-01', 'public', false);
+INSERT INTO public.observation_images (observation_id, user_id, image_type, sync_key, desktop_id) VALUES
+  (99140010, pg_temp.a(), 'microscope', 'd1000000-0000-4000-8000-00000000b001', 501);
+INSERT INTO public.observation_images (observation_id, user_id, image_type, storage_path) VALUES
+  (99140011, pg_temp.a(), 'field', '');
+SELECT is(pg_temp.dml(pg_temp.a(), '{"user-agent": "Mozilla/5.0"}', 'UPDATE public.observations SET visibility = ''friends'' WHERE id = 99140010'),
+          'P0001:sporely_sync_identity_refused', 'direct visibility PATCH with a dual-key child image is refused by the image guard');
+SELECT is(pg_temp.save(pg_temp.a(), 99140010, 1, pg_temp.m(147), '{"visibility": "friends"}') - 'message',
+          '{"error": "P0001", "hint": "sporely_sync_identity_refused"}', 'the RPC refuses it the same way');
+SELECT is(pg_temp.dml(pg_temp.a(), '{"user-agent": "Mozilla/5.0"}', 'UPDATE public.observations SET visibility = ''friends'' WHERE id = 99140011'),
+          '42501:', 'direct visibility PATCH with a legacy blank-path child fails the image policy');
+SELECT is(pg_temp.save(pg_temp.a(), 99140011, 1, pg_temp.m(148), '{"visibility": "friends"}') ->> 'error',
+          '42501', 'the RPC refuses it the same way');
+SELECT is(pg_temp.save(pg_temp.a(), 99140011, 1, pg_temp.m(149), '{"notes": "no cascade"}') ->> 'status',
+          'updated', 'a save that does not touch visibility is not affected');
+SELECT ok(NOT EXISTS (SELECT 1 FROM private.observation_save_receipts WHERE mutation_id IN (pg_temp.m(147), pg_temp.m(148))),
+          'the refused saves recorded nothing');
 
 -- Precedence cases that distinguish the RPC from direct DML.
 SELECT is(pg_temp.dml('00000000-0000-4000-8000-0000000d1a08', '{"user-agent": "Mozilla/5.0"}',

@@ -22,14 +22,15 @@
 #   7  REPEATABLE READ and SERIALIZABLE callers get
 #      sporely_requires_read_committed
 #   8  image cleanup with a candidate locked by another session: the save
-#      completes while the lock is held, skips that row, clears the others
+#      completes while the lock is held, skips that row without replacing it
 #   9  a caller's temporary types named like built-ins (pg_temp.jsonb, text,
 #      date, ...) are not picked up by D1's own code (search_path '' still
 #      searches pg_temp first for types, so every D1 body qualifies its types)
 #
-# Session A never holds its transaction for a fixed time: it waits at a
-# barrier (a row in race_barrier) that this script inserts only after it has
-# seen B waiting.
+# No step relies on timing. A lock holder waits at a barrier (a row in
+# race_barrier); the script starts the contender only after it has seen the
+# holder reach the barrier, and releases it only after it has seen the
+# contender waiting.
 #
 # Fixtures are COMMITTED (separate sessions need them), so run it only against
 # a freshly reset LOCAL database, as npm run test:db does:
@@ -41,9 +42,14 @@ P() { docker exec -i "$DB" psql -U postgres -v ON_ERROR_STOP=1 -qAt "$@"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok - $*"; }
 LOG="$(mktemp -d "${TMPDIR:-/tmp}/save_observation_race.XXXXXX")"
+# One run per database at a time: a second run must not clean up the first's
+# fixtures. Taken before the preflight; released on exit.
+RUN_LOCK="${TMPDIR:-/tmp}/save_observation_race-${DB}.lock"
+mkdir "$RUN_LOCK" 2>/dev/null || { echo "FAIL: another run holds $RUN_LOCK" >&2; exit 1; }
 U1=00000000-0000-4000-8000-0000000d1b01
 U2=00000000-0000-4000-8000-0000000d1b02
 
+trap 'rm -rf "$LOG"; rmdir "$RUN_LOCK" 2>/dev/null || true' EXIT
 [ "$(P -c "select count(*) from public.taxonomy_v2_releases where release_id = 'tax-2099.12.15-01'")" = 0 ] \
   || fail "fixtures exist; run against a freshly reset local database"
 
@@ -70,6 +76,7 @@ DELETE FROM public.taxonomy_v2_releases WHERE release_id = 'tax-2099.12.15-01';
 DROP TABLE IF EXISTS public.race_barrier;
 SQL
   rm -rf "$LOG"
+  rmdir "$RUN_LOCK" 2>/dev/null || true
 }
 trap cleanup EXIT
 CREATED=1
@@ -138,6 +145,20 @@ hold() {
   echo "DO \$\$ BEGIN FOR i IN 1..600 LOOP EXIT WHEN EXISTS (SELECT 1 FROM public.race_barrier WHERE name = '$1'); PERFORM pg_sleep(0.1); END LOOP; IF NOT EXISTS (SELECT 1 FROM public.race_barrier WHERE name = '$1') THEN RAISE EXCEPTION 'barrier $1 never released'; END IF; END \$\$;"
 }
 release() { P -c "INSERT INTO public.race_barrier VALUES ('$1')" >/dev/null; }
+# wait_for_holder <name> <pid>: waits until the session that will wait at
+# barrier <name> has reached it (so it holds its locks), failing if that
+# session exits first or does not get there within 20 s.
+wait_for_holder() {
+  local name="$1" pid="$2" i n
+  for i in $(seq 1 200); do
+    kill -0 "$pid" 2>/dev/null || fail "holder $name exited early: $(cat "$LOG"/* 2>/dev/null | tail -5)"
+    n="$(P -c "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%barrier $name never%' AND pid <> pg_backend_pid()")" \
+      || fail "wait_for_holder: probe failed"
+    [ "$n" != 0 ] && return 0
+    sleep 0.1
+  done
+  fail "holder $name never reached its barrier"
+}
 
 M1=00000000-0000-4000-9000-00000000d101
 M2=00000000-0000-4000-9000-00000000d102
@@ -148,7 +169,7 @@ BAR=case1
 { as_user "$U1"; echo "BEGIN;"; save_sql "$U1" 99150001 1 "$M1" '{"notes": "a1"}'; hold "$BAR"; echo "COMMIT;"; } \
   | P >"$LOG/1a" 2>&1 &
 A=$!
-sleep 0.5
+wait_for_holder "$BAR" $A
 { as_user "$U1"; save_sql "$U1" 99150002 1 "$M1" '{"notes": "b1"}'; } | P >"$LOG/1b" 2>&1 &
 B=$!
 wait_for_waiter "99150002, 1, " || fail "case 1: B did not wait on the mutation lock"
@@ -164,7 +185,7 @@ BAR=case2
 { as_user "$U1"; echo "BEGIN;"; save_sql "$U1" 99150002 1 "$M2" '{"notes": "a2"}'; hold "$BAR"; echo "COMMIT;"; } \
   | P >"$LOG/2a" 2>&1 &
 A=$!
-sleep 0.5
+wait_for_holder "$BAR" $A
 { as_user "$U1"; save_sql "$U1" 99150002 1 "$M2" '{"notes": "a2"}'; } | P >"$LOG/2b" 2>&1 &
 B=$!
 wait_for_waiter "$M2" || fail "case 2: B did not wait on the row lock"
@@ -182,7 +203,7 @@ BAR=case3
 { as_user "$U2"; echo "BEGIN;"; save_sql "$U2" 99150011 1 00000000-0000-4000-9000-00000000d131 '{"notes": "a3"}'; hold "$BAR"; echo "COMMIT;"; } \
   | P >"$LOG/3a" 2>&1 &
 A=$!
-sleep 0.5
+wait_for_holder "$BAR" $A
 { as_user "$U2"; save_sql "$U2" 99150012 1 00000000-0000-4000-9000-00000000d132 '{"notes": "b3"}'; } | P >"$LOG/3b" 2>&1 &
 B=$!
 wait_for_waiter "00000000-0000-4000-9000-00000000d132" || fail "case 3: B did not wait for A's budget row"
@@ -198,7 +219,7 @@ P -c "UPDATE private.observation_save_budget SET admitted = 599, window_start = 
 { as_user "$U2"; echo "BEGIN;"; save_sql "$U2" 99150011 2 00000000-0000-4000-9000-00000000d141 '{"notes": "a4"}'; hold "$BAR"; echo "COMMIT;"; } \
   | P >"$LOG/4a" 2>&1 &
 A=$!
-sleep 0.5
+wait_for_holder "$BAR" $A
 { as_user "$U2"; save_sql "$U2" 99150012 2 00000000-0000-4000-9000-00000000d142 '{"notes": "b4"}'; } | P >"$LOG/4b" 2>&1 &
 B=$!
 wait_for_waiter "00000000-0000-4000-9000-00000000d142" || fail "case 4: B did not wait on the budget row"
@@ -215,7 +236,7 @@ pass "4 at the limit: the second save waits, then is rate_limited; the count sto
 { echo "BEGIN; SELECT 1 FROM public.observations WHERE id = 99150001 FOR NO KEY UPDATE;"; hold case5; echo "COMMIT;"; } \
   | P >"$LOG/5x" 2>&1 &
 X=$!
-sleep 0.5
+wait_for_holder case5 $X
 { as_user "$U1"; echo "SELECT public.settle_save_attempt(99150001, '$M5');"; } | P >"$LOG/5s" 2>&1 &
 S=$!
 wait_for_waiter "settle_save_attempt(99150001" || fail "case 5: settle did not wait"
@@ -249,7 +270,7 @@ while [ "$(date +%S | sed 's/^0//')" -gt 50 ]; do sleep 1; done
   echo "INSERT INTO public.comments (observation_id, user_id, body) VALUES (99150001, '$U1', 'race');"
   echo "COMMIT;"; } | P >"$LOG/6r" 2>&1 &
 R=$!
-sleep 0.5
+wait_for_holder case6 $R
 { as_user "$U1"; save_sql "$U1" 99150001 2 00000000-0000-4000-9000-00000000d161 \
     '{"red_list_category": "LC", "red_list_categories_json": {}}' \
     "'{\"action\": \"set_sporely\", \"genus\": \"Amanita\", \"species\": \"muscaria\", \"common_name\": null, \"sporely_taxon_id\": 991501}'::jsonb"; } \
@@ -276,30 +297,32 @@ done
 pass "7 REPEATABLE READ and SERIALIZABLE callers are refused"
 
 # --- 8. Image cleanup skips a row another session holds -----------------------
+# The other owner has 101 expired images; the oldest is locked by X. The
+# caller has none. The global pass takes the 100 oldest as candidates, skips
+# the locked one and does not replace it: 99 clear, and the 101st (newest)
+# keeps its image too. The save must not wait for X.
 P >/dev/null <<SQL
 INSERT INTO private.observation_save_receipts (user_id, mutation_id, observation_id, fingerprint, original_status,
   identity_outcome, acknowledged_row_version, acknowledged_image, image_bytes, created_at)
-SELECT '$U1', ('00000000-0000-4000-9000-0000000e' || lpad(g::text, 4, '0'))::uuid, 99150002,
-       sha256(convert_to(g::text, 'UTF8')), 'updated', 'none', 1, '{"x": 1}', 8, now() - interval '40 days' - g * interval '1 second'
-  FROM generate_series(1, 5) g;
+SELECT '$U2', ('00000000-0000-4000-9000-0000000e' || lpad(g::text, 4, '0'))::uuid, 99150012,
+       sha256(convert_to(g::text, 'UTF8')), 'updated', 'none', 1, '{"x": 1}', 8, now() - interval '40 days' - (102 - g) * interval '1 second'
+  FROM generate_series(1, 101) g;
 SQL
-{ echo "BEGIN; SELECT 1 FROM private.observation_save_receipts WHERE mutation_id = '00000000-0000-4000-9000-0000000e0005' FOR UPDATE;"; hold case8; echo "COMMIT;"; } \
+{ echo "BEGIN; SELECT 1 FROM private.observation_save_receipts WHERE mutation_id = '00000000-0000-4000-9000-0000000e0001' FOR UPDATE;"; hold case8; echo "COMMIT;"; } \
   | P >"$LOG/8x" 2>&1 &
 X=$!
-until [ "$(P -c "select count(*) from pg_locks l join pg_stat_activity a using (pid) where a.query like '%race_barrier%' and l.locktype = 'transactionid'")" != 0 ]; do sleep 0.1; done
+wait_for_holder case8 $X
 { as_user "$U1"; save_sql "$U1" 99150002 2 00000000-0000-4000-9000-00000000d181 '{"notes": "cleanup"}'; } | P >"$LOG/8s" 2>&1 &
 S=$!
 for i in $(seq 1 100); do kill -0 $S 2>/dev/null || break; sleep 0.1; done
 kill -0 $S 2>/dev/null && fail "case 8: the save waited for the locked candidate"
 wait $S
 grep -q '"status": "updated"' "$LOG/8s" || fail "case 8: $(cat "$LOG/8s")"
-[ "$(P -c "select count(*) from private.observation_save_receipts where user_id = '$U1' and acknowledged_image is not null and created_at < now() - interval '30 days'")" = 1 ] \
-  || fail "case 8: expected only the locked candidate to keep its image"
-[ "$(P -c "select acknowledged_image is not null from private.observation_save_receipts where mutation_id = '00000000-0000-4000-9000-0000000e0005'")" = t ] \
-  || fail "case 8: the locked candidate was touched"
+[ "$(P -c "select string_agg(right(mutation_id::text, 4), ',' order by mutation_id) from private.observation_save_receipts where user_id = '$U2' and acknowledged_image is not null and created_at < now() - interval '30 days'")" = "0001,0101" ] \
+  || fail "case 8: expected exactly the locked oldest and the newest to keep their images"
 release case8
 wait $X
-pass "8 image cleanup skips a row another session holds, and does not wait for it"
+pass "8 image cleanup skips a locked candidate without replacing it, and does not wait"
 
 # --- 9. Temporary types named like built-ins are not used --------------------
 # Only D1's own code: a stale-version save runs every step up to the version
@@ -320,6 +343,15 @@ out="$({ echo "BEGIN;"
 echo "$out" | grep -q '"status": "conflict"' || fail "case 9: save_observation picked up a temporary type: $out"
 echo "$out" | grep -q '"status": "abandoned"' || fail "case 9: settle_save_attempt picked up a temporary type: $out"
 echo "$out" | grep -q 'tax-2099.12.15-01' || fail "case 9: get_active_taxonomy_release: $out"
-pass "9 D1's own code ignores temporary types named like built-ins"
+out="$({ echo "BEGIN;"
+  echo "UPDATE private.observation_save_budget SET admitted = 600, window_start = now() WHERE user_id = '$U1';"
+  as_user "$U1"
+  for t in jsonb text date timestamptz regclass bytea; do
+    echo "CREATE DOMAIN pg_temp.$t AS pg_catalog.$t CHECK (false);"
+  done
+  echo "SELECT public.save_observation(99150002, 3, '00000000-0000-4000-9000-00000000d193', '{\"notes\": \"over\"}'::pg_catalog.jsonb);"
+  echo "ROLLBACK;"; } | P 2>&1 || true)"
+echo "$out" | grep -q '"status": "rate_limited"' || fail "case 9: the budget refusal picked up a temporary type: $out"
+pass "9 D1's own code ignores temporary types named like built-ins, the budget refusal included"
 
 echo "save_observation_concurrency_test: all cases passed"
