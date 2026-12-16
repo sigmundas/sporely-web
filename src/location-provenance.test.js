@@ -13,19 +13,13 @@ import {
   startLocationWatch,
 } from './geo.js'
 import {
-  LOCATION_SOURCE,
-  LOCATION_STATUS,
   applyLocationProvenanceToPayload,
-  buildSetObservationLocationArgs,
   exifGpsSourceForIngest,
   isCompatibleLocationProvenance,
-  isMissingLocationProvenanceError,
   locationOutcomeFromGeoError,
   resolveSaveLocationProvenance,
   sanitizeQueuedLocationProvenance,
-  setObservationLocation,
   withLocationSource,
-  withoutLocationProvenance,
 } from './location-provenance.js'
 
 // ── Pure contract helpers ────────────────────────────────────────────────────
@@ -112,102 +106,6 @@ test('queue sanitizer leaves legacy payloads untouched and drops half/incompatib
   assert.equal('location_status' in wrong, false)
   const good = sanitizeQueuedLocationProvenance({ gps_latitude: null, gps_longitude: null, location_source: 'none', location_status: 'timeout' })
   assert.equal(good.location_status, 'timeout')
-  assert.deepEqual(withoutLocationProvenance({ a: 1, location_source: 'x', location_status: 'y' }), { a: 1 })
-})
-
-test('missing-schema detection covers absent columns and the absent RPC only', () => {
-  assert.equal(isMissingLocationProvenanceError({ code: 'PGRST204', message: "Could not find the 'location_source' column of 'observations' in the schema cache" }), true)
-  assert.equal(isMissingLocationProvenanceError({ code: '42703', message: 'column "location_status" of relation "observations" does not exist' }), true)
-  assert.equal(isMissingLocationProvenanceError({ code: 'PGRST202', message: 'Could not find the function public.set_observation_location(p_gps_accuracy, ...) in the schema cache' }), true)
-  assert.equal(isMissingLocationProvenanceError({ code: 'PGRST204', message: "Could not find the 'captured_at' column" }), false)
-  assert.equal(isMissingLocationProvenanceError({ code: '23514', message: 'violates check constraint observations_location_provenance_check' }), false)
-  assert.equal(isMissingLocationProvenanceError({ code: '42501', message: 'Observation not available to owner' }), false)
-})
-
-test('aware RPC request: complete seven arguments for manual assignment and deliberate clearing', () => {
-  assert.deepEqual(
-    buildSetObservationLocationArgs({ observationId: 7, lat: 63.4, lon: 10.4, source: 'manual', status: 'acquired' }),
-    {
-      p_observation_id: 7,
-      p_gps_latitude: 63.4,
-      p_gps_longitude: 10.4,
-      p_gps_altitude: null,
-      p_gps_accuracy: null,
-      p_location_source: 'manual',
-      p_location_status: 'acquired',
-    },
-  )
-  assert.deepEqual(
-    buildSetObservationLocationArgs({ observationId: 7, source: LOCATION_SOURCE.NONE, status: LOCATION_STATUS.SKIPPED }),
-    {
-      p_observation_id: 7,
-      p_gps_latitude: null,
-      p_gps_longitude: null,
-      p_gps_altitude: null,
-      p_gps_accuracy: null,
-      p_location_source: 'none',
-      p_location_status: 'skipped',
-    },
-  )
-  // Same enum pair for a new fix is allowed (device_gps → new device_gps).
-  assert.equal(buildSetObservationLocationArgs({ observationId: 7, lat: 1, lon: 2, source: 'device_gps', status: 'acquired' }).p_location_source, 'device_gps')
-  assert.equal(buildSetObservationLocationArgs({ observationId: 7, lat: 1, lon: 2, source: 'none', status: 'skipped' }), null)
-  assert.equal(buildSetObservationLocationArgs({ observationId: 7, source: 'manual', status: 'acquired' }), null)
-  assert.equal(buildSetObservationLocationArgs({ observationId: 7, lat: 1, lon: 2, source: 'manual' }), null)
-  assert.equal(buildSetObservationLocationArgs({ lat: 1, lon: 2, source: 'manual', status: 'acquired' }), null)
-})
-
-function _fakeClient({ rpcError = null, updateError = null } = {}) {
-  const calls = []
-  return {
-    calls,
-    async rpc(name, args) {
-      calls.push({ kind: 'rpc', name, args })
-      return { data: args.p_observation_id, error: rpcError }
-    },
-    from(table) {
-      const call = { kind: 'update', table, patch: null, filters: [] }
-      calls.push(call)
-      const builder = {
-        update(patch) { call.patch = patch; return builder },
-        eq(column, value) {
-          call.filters.push([column, value])
-          return call.filters.length >= 2 ? Promise.resolve({ error: updateError }) : builder
-        },
-      }
-      return builder
-    },
-  }
-}
-
-test('setObservationLocation writes through the RPC only', async () => {
-  const client = _fakeClient()
-  const result = await setObservationLocation(client, { observationId: 9, userId: 'u1', lat: 1, lon: 2, source: 'manual', status: 'acquired' })
-  assert.deepEqual(result, { error: null, legacyFallback: false })
-  assert.equal(client.calls.length, 1)
-  assert.equal(client.calls[0].name, 'set_observation_location')
-  assert.equal(client.calls[0].args.p_location_source, 'manual')
-})
-
-test('setObservationLocation falls back to a plain coordinate update only when the RPC is absent', async () => {
-  const missing = _fakeClient({ rpcError: { code: 'PGRST202', message: 'Could not find the function public.set_observation_location' } })
-  const result = await setObservationLocation(missing, { observationId: 9, userId: 'u1', lat: 1, lon: 2, source: 'manual', status: 'acquired' })
-  assert.deepEqual(result, { error: null, legacyFallback: true })
-  assert.deepEqual(missing.calls[1].patch, { gps_latitude: 1, gps_longitude: 2, gps_altitude: null, gps_accuracy: null })
-  assert.deepEqual(missing.calls[1].filters, [['id', 9], ['user_id', 'u1']])
-  assert.equal('location_source' in missing.calls[1].patch, false)
-
-  // A real refusal (non-owner, CHECK) is surfaced, never retried as a legacy write.
-  const denied = _fakeClient({ rpcError: { code: '42501', message: 'Observation not available to owner' } })
-  const deniedResult = await setObservationLocation(denied, { observationId: 9, userId: 'u1', lat: 1, lon: 2, source: 'manual', status: 'acquired' })
-  assert.equal(deniedResult.error.code, '42501')
-  assert.equal(denied.calls.length, 1)
-
-  // Invalid bundle never reaches the server.
-  const invalid = _fakeClient()
-  const invalidResult = await setObservationLocation(invalid, { observationId: 9, lat: 1, lon: 2, source: 'none', status: 'skipped' })
-  assert.ok(invalidResult.error)
-  assert.equal(invalid.calls.length, 0)
 })
 
 test('EXIF GPS source: original images are image_exif; Sporely Cam EXIF carries the written source', () => {

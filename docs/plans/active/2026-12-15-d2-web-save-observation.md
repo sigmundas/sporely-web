@@ -143,12 +143,29 @@ the RPC, with no UI change.
     left for follow-ups; replaying a receipt after a later edit elsewhere is
     correct for the queue, which keeps no baseline.
 
-**Stage 3 — the rest.** Remove `taxonomy-v2.js`'s narrow fallback
-(`set_observation_selected_taxon_v2` when the atomic RPC is missing, `:397`,
-`:485`) and the queue's column-drop retries (`sync-queue.js:606`, `:1439`,
-`:1443`). The media-key fills (`images.js:1660`; `image_key`/`thumb_key` are
-server-owned, not versioned) and `_delete` stay direct writes: deletion has
-its own design (D0 §9), and D5 decides the table grant.
+**Stage 3 — done: the superseded fallbacks are gone.**
+- `taxonomy-v2.js`: `persistObservationTaxonomySelection` (the narrow
+  `set_observation_selected_taxon_v2` writer), `persistObservationIdentification`
+  (`set_observation_identification_v2`) and `isUnavailableIdentificationRpc`.
+- `location-provenance.js`: `setObservationLocation` with its legacy
+  coordinate UPDATE, `buildSetObservationLocationArgs`,
+  `isMissingLocationProvenanceError`, `withoutLocationProvenance` and
+  `SET_OBSERVATION_LOCATION_RPC`.
+- The queue's INSERT column-drop retries went with stage 2 (a frozen payload
+  is sent as frozen).
+- Tests: `atomic-identification.test.js` and the writer cases in
+  `taxonomy-v2.test.js` and `location-provenance.test.js` are removed; the
+  capture-identity cases now check the phase-2 identity (`identityForSave`).
+  No production code names the old RPCs any more.
+- Kept, as planned: the media-key fills (`image_key`/`thumb_key` are
+  server-owned and not versioned), `_delete` (deletion has its own design,
+  D0 §9; D5 decides the table grant), and the non-owner detail views'
+  column-missing read fallbacks (reads, not writes).
+- Verification: `node --test src/` 1617 pass; ESLint adds nothing.
+
+**Release.** #97 stays a draft until D4. At merge, the contract section
+"Web observation writes through `save_observation` (D2)" goes to sporely-py
+unchanged.
 
 ## Write-site inventory (2026-12-15, at #96 + #94)
 

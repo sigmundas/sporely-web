@@ -565,10 +565,10 @@ const DETAIL_AI_SELECTION_REDLIST_FIELDS = [
   'red_list_categories_json',
 ]
 // Taxonomy-v2 closeout Stage 2 Part B. `selected_sporely_taxon_id` is read
-// (never written here — only set_observation_selected_taxon_v2 may write it)
-// so the client can tell a resolved identity from a preserved-but-unresolved
-// one. The provenance columns land in a separate additive migration, so every
-// read and write degrades gracefully while a deployment still lacks them.
+// (written only through save_observation's identity unit) so the client can
+// tell a resolved identity from a preserved-but-unresolved one. The non-owner
+// detail views may still lack the provenance columns, so their reads degrade
+// gracefully.
 const DETAIL_TAXON_IDENTITY_FIELDS = [
   'selected_sporely_taxon_id',
   ...TAXON_IDENTITY_COLUMNS,
