@@ -687,3 +687,38 @@ test('a refused enrichment saves the rest but says the name was not changed', as
     assert.equal(__getDetailObservationForTests().notes, 'n12')
   })
 })
+
+test('save: the attempt id is stored before dispatch, so a reload still settles it before the next save', async () => {
+  // A Map-backed localStorage for this test; the page's memory is reset
+  // between the two Saves, as a reload resets it.
+  const store = new Map()
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: k => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k) },
+  })
+  state.user = { id: OWNER }
+  const obs = loadedObservation()
+  const restoreDom = installDetailForm(obs, { notes: 'n9' })
+  let seenBeforeDispatch = null
+  const recorder = recordSupabase({ saveAnswers: [
+    () => { seenBeforeDispatch = [...store.values()]; return { data: null, error: { message: 'TypeError: Failed to fetch' }, status: 0 } },
+    transportFailure, transportFailure, transportFailure, transportFailure,
+    { data: { status: 'abandoned', row: obs }, error: null, status: 200 },
+  ] })
+  __setDetailPublishTestState({ obs, isOwner: true, publishNoticeOptions: { showDialog: async () => true } })
+  try {
+    await __saveDetailForTests()
+    const mutationId = recorder.saves()[0].p_mutation_id
+    assert.deepEqual(seenBeforeDispatch, [mutationId], 'persisted before the request left')
+    // "Reload": the page's in-memory state is gone; storage is not.
+    __setDetailPublishTestState({ obs, isOwner: true, publishNoticeOptions: { showDialog: async () => true } })
+    await __saveDetailForTests()
+    const settles = recorder.rpcs.filter(r => r.name === 'settle_save_attempt').map(r => r.args.p_mutation_id)
+    assert.ok(settles.includes(mutationId), 'the stored attempt is settled before anything new is sent')
+  } finally {
+    restoreDom(); recorder.restore(); __setDetailPublishTestState()
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous)
+    else delete globalThis.localStorage
+  }
+})

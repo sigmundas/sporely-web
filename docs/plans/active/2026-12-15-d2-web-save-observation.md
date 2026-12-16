@@ -161,7 +161,32 @@ the RPC, with no UI change.
   server-owned and not versioned), `_delete` (deletion has its own design,
   D0 §9; D5 decides the table grant), and the non-owner detail views'
   column-missing read fallbacks (reads, not writes).
-- Verification: `node --test src/` 1617 pass; ESLint adds nothing.
+- Verification: `node --test src/` 1617 pass; ESLint adds nothing. After the
+  second review: 1622 pass, and the DB-backed client check passes.
+
+**Second Codex challenge (`gpt-6.2-astra`) of the stage-2 fixes and stage 3,**
+14 findings and one low, verified:
+- **Fixed (11):** a legacy item gets phase 2 only at version 1 with the
+  units as its INSERT left them (values restored at a later version go to
+  review); every phase-2 answer updates the marker only while it holds the
+  attempt it answers, so a second consumer's stale answer reloads instead
+  of replacing a newer attempt; a pre-key item whose keyless INSERT could
+  not be linked is create uncertain instead of INSERTed again under a key;
+  `PGRST0xx` (no database connection) is ambiguous; a recorded legacy
+  target counts as done only with the INSERT's name, assessment and
+  `species_guess`; a busy lock, an enqueue during a pass and Upload again
+  each schedule another pass; a blocked upgrade of the queue database fails
+  and is retried instead of hanging; adoption treats a reused id from
+  settle as decided by the row; every 429 an answer carries is kept, by
+  scope, in the queue and on the detail page; a failed key backfill is
+  retried; the detail page stores its attempt id before dispatch, so a
+  reload settles it before the next save (a stage 1b gap); queue changes
+  are broadcast to the other tabs. Each has a test.
+- **Not changed:** a marker from the first stage-2 commit without
+  `firstDispatchedAt` (never released); the deadline inside one call
+  (seconds); a deterministic INSERT rejection still halts the pass, as every
+  queue error did before; the comparator's date normalisation of text
+  columns (pre-existing).
 
 **Release.** #97 stays a draft until D4. At merge, the contract section
 "Web observation writes through `save_observation` (D2)" goes to sporely-py

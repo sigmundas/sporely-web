@@ -53,7 +53,7 @@ import { prepareImageBlobForUpload } from '../image_crop.js'
 import { INGEST_METHOD, isBlob, normalizeCoordinatePair } from '../observation-shapes.js'
 import { focusObservationOnMapScreen, openMapLocationPickerScreen } from '../map-loader.js'
 import { LOCATION_SOURCE, LOCATION_STATUS } from '../location-provenance.js'
-import { identityForSave, saveObservation, settleSaveAttempt } from '../save-observation.js'
+import { identityForSave, newMutationId, saveObservation, settleSaveAttempt } from '../save-observation.js'
 import { planDetailConflictMerge } from '../detail-save-conflict.js'
 import { buildExternalMapUrl, MAP_LINK_SERVICES } from '../map-links.js'
 import { confirmPublishIfNeeded, loadExistingObservationFacts } from '../publish-notice.js'
@@ -1467,6 +1467,36 @@ const detailTaxonRatePause = new Map()      // observation id -> until
 // Attempts whose outcome is unknown, per owner and observation. Each is
 // settled before anything new is sent for that observation (D0 §3.4, §3.6).
 const detailPendingAttempts = new Map()     // `${userId}:${observationId}` -> mutation id
+// The same ids in localStorage, written before each dispatch: a reload
+// while a save is in flight still settles it before the next save.
+const DETAIL_PENDING_PREFIX = 'sporely-detail-pending-save:'
+
+function _getDetailPending(key) {
+  if (detailPendingAttempts.has(key)) return detailPendingAttempts.get(key)
+  try {
+    return globalThis.localStorage?.getItem(`${DETAIL_PENDING_PREFIX}${key}`) || null
+  } catch {
+    return null
+  }
+}
+
+function _setDetailPending(key, mutationId) {
+  detailPendingAttempts.set(key, mutationId)
+  try {
+    globalThis.localStorage?.setItem(`${DETAIL_PENDING_PREFIX}${key}`, mutationId)
+  } catch (error) {
+    console.warn('[detail] could not persist the pending save', error?.message || error)
+  }
+}
+
+function _deleteDetailPending(key) {
+  detailPendingAttempts.delete(key)
+  try {
+    globalThis.localStorage?.removeItem(`${DETAIL_PENDING_PREFIX}${key}`)
+  } catch {
+    // Settled already; a stale entry is settled again harmlessly.
+  }
+}
 
 /** The observation a save is for, captured before the save's first await. */
 function _detailSaveTarget(obs = currentObs) {
@@ -1483,12 +1513,17 @@ function _pendingKey(target) {
 }
 
 function _recordDetailSavePause(target, outcome) {
-  const limited = outcome?.kind === 'rate_limited' ? outcome
-    : outcome?.blockedBy?.kind === 'rate_limited' ? outcome.blockedBy : null
-  if (!limited) return
-  const until = Date.now() + (limited.retryAfterSeconds || 1) * 1000
-  if (limited.reason === 'taxon_rate') detailTaxonRatePause.set(String(target.id), until)
-  else detailSaveBudgetPause = { userId: target.userId, until }
+  // Every 429 the outcome carries, including one a settle followed; each
+  // scope keeps its later deadline.
+  for (const limited of [outcome, outcome?.blockedBy, outcome?.rateLimited]) {
+    if (limited?.kind !== 'rate_limited') continue
+    const until = Date.now() + (limited.retryAfterSeconds || 1) * 1000
+    if (limited.reason === 'taxon_rate') {
+      detailTaxonRatePause.set(String(target.id), Math.max(until, detailTaxonRatePause.get(String(target.id)) || 0))
+    } else if (!(detailSaveBudgetPause?.userId === target.userId && detailSaveBudgetPause.until > until)) {
+      detailSaveBudgetPause = { userId: target.userId, until }
+    }
+  }
 }
 
 function _activeDetailSavePause(target) {
@@ -1511,14 +1546,16 @@ function _activeDetailSavePause(target) {
  */
 async function _settleDetailPending(target) {
   const key = _pendingKey(target)
-  const mutationId = detailPendingAttempts.get(key)
+  const mutationId = _getDetailPending(key)
   if (!mutationId) return null
   const settled = await settleSaveAttempt(supabase, target.id, mutationId)
   if (settled.kind === 'unknown') {
     _recordDetailSavePause(target, settled)
+    // A reused id is never settled again (D0 §3.4): the row decides.
+    if (settled.blockedBy?.reused) _deleteDetailPending(key)
     return settled
   }
-  detailPendingAttempts.delete(key)
+  _deleteDetailPending(key)
   if (settled.row && Number(settled.row.row_version) !== Number(target.rowVersion)) {
     return { kind: 'conflict', reason: 'settled', row: settled.row }
   }
@@ -1535,6 +1572,9 @@ async function _sendDetailSave(target, { changes = {}, identity = null, location
   if (paused) return paused
   const pending = await _settleDetailPending(target)
   if (pending) return pending
+  const key = _pendingKey(target)
+  const mutationId = newMutationId()
+  _setDetailPending(key, mutationId)
   let outcome
   try {
     outcome = await saveObservation(supabase, {
@@ -1543,13 +1583,13 @@ async function _sendDetailSave(target, { changes = {}, identity = null, location
       changes,
       identity,
       location,
-    })
+    }, { mutationId })
   } catch (error) {
+    // Thrown before any request (invalid arguments): nothing was sent.
+    _deleteDetailPending(key)
     return { kind: 'error', code: null, hint: null, message: String(error?.message || error) }
   }
-  if (outcome.kind === 'unknown' && !outcome.reused) {
-    detailPendingAttempts.set(_pendingKey(target), outcome.mutationId)
-  }
+  if (outcome.kind !== 'unknown' || outcome.reused) _deleteDetailPending(key)
   _recordDetailSavePause(target, outcome)
   return outcome
 }

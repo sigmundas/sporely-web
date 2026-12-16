@@ -15,7 +15,7 @@ import {
 } from './images.js'
 import { CreateUncertainError, CREATE_UNCERTAIN_CODE, classifyQueueSyncError, _fieldsWrittenAfterInsert, _withQueuedSyncKeys } from './sync-queue.js'
 import { identityForSave, newMutationId, saveObservation, settleSaveAttempt } from './save-observation.js'
-import { buildCreateMarker, classifyFoundRow, isDefiniteInsertFailure, phase2UnitsState, reclassifyPhase2 } from './queue-create.js'
+import { buildCreateMarker, classifyFoundRow, isDefiniteInsertFailure, phase1Image, phase2UnitsState, reclassifyPhase2, sameColumns } from './queue-create.js'
 import { normalizeIngestMethod } from './observation-shapes.js'
 import * as syncKeyModule from './sync-key.js'
 import {
@@ -382,7 +382,7 @@ const processor = [
   '_saveOutcomeError', '_saveBudgetPauseUntil', '_recordSaveBudgetPause', '_savePauseMessage', '_activePhase2Pause',
   '_limitedOutcome', '_updateCreatePhase2', '_freezeCreateMarker', '_adoptCreatedObservation', '_runCreatePhase2',
   'recreateQueuedObservation', '_recordPhase2Limit', '_missingRemote', '_missingRemoteError', '_freshPhase2Attempt',
-  '_readOwnObservation', '_rowHoldsLegacyTarget', '_verifyLegacyPhase2', '_readQueueItem',
+  '_readOwnObservation', '_rowHoldsLegacyTarget', '_verifyLegacyPhase2', '_readQueueItem', '_limitedOutcomes',
 ].map(functionSource).join('\n') + ['SAVE_BLOCKING_HINTS', 'SAVE_BUDGET_PAUSE_PREFIX', '_memorySaveBudgetPause', 'SAVE_ATTEMPT_DEADLINE_MS'].map(name => {
   const line = queueSource.match(new RegExp(`^const ${name} = .*$`, 'm'))
   assert.ok(line, `Missing production constant ${name}`)
@@ -404,7 +404,7 @@ function queueHarness(cloud, item, overrides = {}) {
       ...syncKeyModule, toCloudVisibility, normalizeObservationGeography, sanitizeQueuedLocationProvenance,
       localStorage: { getItem: key => (storage.has(key) ? storage.get(key) : null), setItem: (key, value) => storage.set(key, String(value)) },
       CreateUncertainError, CREATE_UNCERTAIN_CODE, identityForSave, newMutationId, saveObservation, settleSaveAttempt,
-      buildCreateMarker, classifyFoundRow, isDefiniteInsertFailure, phase2UnitsState, reclassifyPhase2, triggerSync: noop,
+      buildCreateMarker, classifyFoundRow, isDefiniteInsertFailure, phase1Image, phase2UnitsState, reclassifyPhase2, sameColumns, triggerSync: noop,
       isBlob: value => value instanceof Blob, normalizeIngestMethod,
       getVariantPath, imageExtensionForMimeType, buildObservationImageStoragePath, classifyQueueSyncError,
       BLOCKED_QUEUE_STAGE: 'blocked', _cloudPlanCache: new Map(),
@@ -615,23 +615,30 @@ test('queue: a pre-key item links its equal keyless row and never writes it, acr
   assert.deepEqual(cloud.tables.observations[0], before, 'the matched observation is unchanged, cover included')
 })
 
-test('queue: a pre-key item never links a keyless row whose cover was set; its cover stays unchanged', async () => {
+test('queue: a pre-key item that cannot link its keyless row is create uncertain; Upload again inserts a keyed row', async () => {
   const cloud = fakeCloud()
   cloud.tables.observations.push(legacyObservation({ image_key: `${USER}/42/cover.webp`, thumb_key: `${USER}/42/thumb_cover.webp` }))
   const before = structuredClone(cloud.tables.observations[0])
   const h = queueHarness(cloud, legacyItem())
   await h.pass()
+  assert.equal(h.queue.syncErrorCode, CREATE_UNCERTAIN_CODE, 'its keyless INSERT may have landed: never a second row automatically')
+  assert.equal(cloud.inserts('observations').length, 0)
+  await h.recreate()
+  await h.pass()
   assert.equal(h.queue, null)
-  assert.equal(cloud.tables.observations.length, 2, 'a new keyed row instead')
+  assert.equal(cloud.tables.observations.length, 2, 'a new keyed row, by the user\'s choice')
   assert.deepEqual(cloud.tables.observations[0], before, 'the existing cover values are untouched')
   cloud.assertOnlyOwnMediaKeyPatches(cloud.tables.observations[1].id)
 })
 
-test('queue: a pre-key item with a taxonomy identity to write is not linked; phase 2 targets only its new row', async () => {
+test('queue: a pre-key item with a taxonomy identity to write is not linked; after Upload again phase 2 targets only its new row', async () => {
   const cloud = fakeCloud()
   cloud.tables.observations.push(legacyObservation())
   const before = structuredClone(cloud.tables.observations[0])
   const h = queueHarness(cloud, legacyItem({ taxonomySelection: SELECTION }))
+  await h.pass()
+  assert.equal(h.queue.syncErrorCode, CREATE_UNCERTAIN_CODE)
+  await h.recreate()
   await h.pass()
   assert.equal(h.queue, null)
   assert.equal(cloud.tables.observations.length, 2)
@@ -642,11 +649,14 @@ test('queue: a pre-key item with a taxonomy identity to write is not linked; pha
   assert.equal(saves[0].payload.p_expected_row_version, 1)
 })
 
-test('queue: a pre-key item with AI identification runs is not linked', async () => {
+test('queue: a pre-key item with AI identification runs is not linked; its runs go to the row the user chose to create', async () => {
   const cloud = fakeCloud()
   cloud.tables.observations.push(legacyObservation())
   const run = { service: 'artsorakel', requestFingerprint: 'f', status: 'success', results: [] }
   const h = queueHarness(cloud, legacyItem({ aiIdentificationRuns: [run] }))
+  await h.pass()
+  assert.equal(h.queue.syncErrorCode, CREATE_UNCERTAIN_CODE)
+  await h.recreate()
   await h.pass()
   assert.equal(h.queue, null)
   assert.equal(cloud.tables.observations.length, 2)
@@ -794,7 +804,7 @@ test('queue: keyed adoption fails visibly when the populated cover is not this i
   assert.deepEqual(cloud.tables.observations[0], before)
 })
 
-test('queue: a pre-key item whose keyless match differs inserts a new keyed row instead', async () => {
+test('queue: a pre-key item whose keyless match differs is create uncertain, and the matched row is never written', async () => {
   const cloud = fakeCloud()
   cloud.tables.observations.push({
     id: 42, user_id: USER, sync_key: null, date: '2026-10-16', captured_at: '2026-10-16T10:00:00+00:00', notes: 'another device', visibility: 'public',
@@ -802,6 +812,9 @@ test('queue: a pre-key item whose keyless match differs inserts a new keyed row 
   const legacy = queuedItem({ syncInsertAttemptedAt: 5 })
   delete legacy.obsPayload.sync_key
   const h = queueHarness(cloud, legacy)
+  await h.pass()
+  assert.equal(h.queue.syncErrorCode, CREATE_UNCERTAIN_CODE)
+  await h.recreate()
   await h.pass()
   assert.equal(h.queue, null)
   assert.equal(cloud.tables.observations.length, 2)
@@ -1208,15 +1221,22 @@ test('challenge 1: a legacy row edited before D1 still reads version 1, and is n
   assert.deepEqual(cloud.tables.observations[0], before)
 })
 
-test('challenge 1: a legacy row as its INSERT left it gets phase 2 at its current version', async () => {
+test('challenge 1: a legacy row as its INSERT left it gets phase 2 at version 1 only; a later version is for review', async () => {
   const cloud = fakeCloud()
-  cloud.tables.observations.push(legacyLinkedRow({ row_version: 4, notes: 'cap' }))
+  cloud.tables.observations.push(legacyLinkedRow())
   const h = queueHarness(cloud, legacyLinkedItem())
   await h.pass()
   assert.equal(h.queue, null)
-  const [save] = cloud.rpcs('save_observation')
-  assert.equal(save.payload.p_expected_row_version, 4)
+  assert.equal(cloud.rpcs('save_observation')[0].payload.p_expected_row_version, 1)
   assert.equal(String(cloud.tables.observations[0].selected_sporely_taxon_id), '167')
+
+  // The same values restored at a later version (bound, then cleared back).
+  const later = fakeCloud()
+  later.tables.observations.push(legacyLinkedRow({ row_version: 3 }))
+  const h2 = queueHarness(later, legacyLinkedItem())
+  await h2.pass()
+  assert.equal(h2.queue.syncErrorCode, 'sync_identity_conflict')
+  assert.equal(later.rpcs('save_observation').length, 0)
 })
 
 test('challenge 1: a legacy identity write that landed is recognised and not repeated', async () => {
@@ -1316,4 +1336,66 @@ test('challenge 15: an attempt past its 25-day deadline is settled, not sent aga
   assert.deepEqual(cloud.rpcs('settle_save_attempt').map(call => call.payload.p_mutation_id), [oldId])
   const saves = cloud.rpcs('save_observation')
   assert.notEqual(saves.at(-1).payload.p_mutation_id, oldId, 'the edit goes again as a new attempt')
+})
+
+// ── Codex challenge, second round ───────────────────────────────────────────
+
+test('challenge 2b: a stale answer never replaces a newer attempt', async () => {
+  // Two consumers without Web Locks: B answers abandoned for M after A has
+  // already installed and sent M1. B's answer must not replace M1.
+  const cloud = fakeCloud()
+  let blackout = true
+  cloud.inject(op => (op.op === 'rpc' && blackout ? { error: { message: 'TypeError: Failed to fetch' } } : null))
+  const h = queueHarness(cloud, namedItem())
+  await h.pass()
+  const m = h.queue.createMarker.phase2.mutationId
+  blackout = false
+  let replaced = false
+  cloud.inject(op => {
+    // While B's settle of M is on the wire, A has moved on to M1.
+    if (op.op === 'rpc' && op.table === 'settle_save_attempt' && !replaced) {
+      replaced = true
+      h.queue.createMarker.phase2 = { ...h.queue.createMarker.phase2, mutationId: 'm1-installed-by-a', dispatchedAt: Date.now() }
+    }
+    return null
+  })
+  await h.pass()
+  // B's stale answer for M did not install a new attempt over M1: B reloaded,
+  // settled A's M1 first (so a late M1 can never write), and only then sent
+  // the edit again under a fresh id. One outstanding save at any time.
+  const rpcs = cloud.calls.filter(call => call.op === 'rpc')
+  const settleM1 = rpcs.findIndex(call => call.table === 'settle_save_attempt' && call.payload.p_mutation_id === 'm1-installed-by-a')
+  const firstNew = rpcs.findIndex(call => call.table === 'save_observation' && ![m, 'm1-installed-by-a'].includes(call.payload.p_mutation_id))
+  assert.ok(settleM1 >= 0, 'A\'s attempt is settled')
+  assert.ok(firstNew === -1 || firstNew > settleM1, 'no new attempt before A\'s is settled')
+  assert.equal(cloud.tables.observations[0].row_version, h.queue ? 1 : 2)
+})
+
+test('challenge 5b: a legacy tuple with a changed name or assessment is for review', async () => {
+  const cloud = fakeCloud()
+  cloud.tables.observations.push(legacyLinkedRow({
+    common_name: 'renamed elsewhere', red_list_category: 'VU',
+    selected_sporely_taxon_id: '167', taxon_identity_state: 'sporely_v2', taxon_identity_source_system: 'sporely',
+    taxon_identity_namespace: 'sporely_taxon_id', taxon_identity_external_id: '167',
+  }))
+  const h = queueHarness(cloud, legacyLinkedItem({ taxonomyWriteTargets: [SELECTION] }))
+  await h.pass()
+  assert.equal(h.queue.syncErrorCode, 'sync_identity_conflict')
+})
+
+test('challenge 4b: a PostgREST connection failure never re-arms the INSERT', () => {
+  assert.equal(isDefiniteInsertFailure({ code: 'PGRST001', message: 'connection' }, 503), false)
+  assert.equal(isDefiniteInsertFailure({ code: 'PGRST204', message: 'column' }, 400), true)
+})
+
+test('challenge 11b: an item whose key backfill failed is retried, not dropped from the pass', async () => {
+  const cloud = fakeCloud()
+  const item = queuedItem()
+  delete item.obsPayload.sync_key
+  // The key backfill's write fails: the item stays keyless for this pass.
+  const h = queueHarness(cloud, item, { run: context => { context._ensureQueuedSyncKeys = async () => {}; return context._runSyncQueue() } })
+  await h.pass()
+  assert.equal(h.queue.syncStage, 'retrying')
+  assert.equal(h.queue.createMarker, undefined)
+  assert.equal(cloud.inserts('observations').length, 0)
 })

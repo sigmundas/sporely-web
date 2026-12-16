@@ -149,13 +149,13 @@ function phase2Images(phase2) {
 
 // The three units as phase 1 left them: what the frozen INSERT carried (an
 // omitted column is NULL).
-function phase1Image(marker) {
+export function phase1Image(marker) {
   const image = {}
   for (const column of PHASE2_COLUMNS) image[column] = marker.phase1?.[column] ?? null
   return image
 }
 
-function sameColumns(expected, row) {
+export function sameColumns(expected, row) {
   // A column the row does not carry cannot be proven: never "equal".
   for (const column of Object.keys(expected)) {
     if (!row || !Object.prototype.hasOwnProperty.call(row, column)) return false
@@ -244,6 +244,8 @@ export function isDefiniteInsertFailure(error, status = null) {
   if (!error) return false
   const code = String(error.code || '')
   if (isUnknownCompletionCode(code)) return false
+  // PGRST0xx: PostgREST lost or never had its database connection.
+  if (/^PGRST0/.test(code)) return false
   if (/^[0-9A-Z]{5}$/.test(code) || /^PGRST/.test(code)) return true
   const httpStatus = Number(status ?? error.status)
   return httpStatus >= 400 && httpStatus < 500
