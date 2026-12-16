@@ -3086,6 +3086,24 @@ function _findsChangedSurvivors(list, survivors) {
   return changed
 }
 
+// What a queued card's action buttons depend on.
+function _pendingCardSignature(obs) {
+  return obs?._syncStage === 'blocked' ? `blocked:${obs._syncErrorCode || ''}` : 'pending'
+}
+
+function _findsPendingActionsChanged(list, survivors) {
+  const cards = new Map()
+  for (const card of list.querySelectorAll('.find-card[data-id]') || []) {
+    const id = card?.dataset?.id
+    if (id != null && !cards.has(String(id))) cards.set(String(id), card)
+  }
+  return (survivors || []).some(obs => obs?._pendingSync
+    && cards.get(String(obs.id))?.dataset?.pendingSig !== undefined
+    && cards.get(String(obs.id)).dataset.pendingSig !== _pendingCardSignature(obs))
+}
+
+export const _findsPendingActionsChangedForTests = (list, survivors) => _findsPendingActionsChanged(list, survivors)
+
 function _repaintChangedFindsSurvivors(changed, variant) {
   const compact = variant === 'two' || variant === 'three'
   const repainted = []
@@ -3549,7 +3567,10 @@ async function _reconcileFindsList(list, outer, targetList, { variant, sort, cur
   // authoritatively rather than patching a card into the wrong group — the same
   // escape hatch the append planner uses below.
   const changedSurvivors = _findsChangedSurvivors(list, survivors)
-  if (sort === 'species' && changedSurvivors.length) {
+  // A queued card whose actions changed (it became blocked, or create
+  // uncertain with its Upload again button) is rebuilt: the name repaint
+  // below would keep its old buttons.
+  if ((sort === 'species' && changedSurvivors.length) || _findsPendingActionsChanged(list, survivors)) {
     _renderedFindsView = null
     return _applyFilter()
   }
@@ -3690,7 +3711,7 @@ function _findsCardHtml(obs, { variant = 'cards', mode = 'date', imageData = {} 
   // reconcile path's survivor-change detection.
   const identity = findsCardIdentityPresentation(obs)
   const { latin, isUnknown, nameHtml, compactNameHtml } = identity
-  const identitySignatureAttr = ` data-name-sig="${identity.signature}"`
+  const identitySignatureAttr = ` data-name-sig="${identity.signature}"${obs._pendingSync ? ` data-pending-sig="${_esc(_pendingCardSignature(obs))}"` : ''}`
 
   const loc = obs.location || (obs.gps_latitude && obs.gps_longitude
     ? `${obs.gps_latitude.toFixed(3)}° N, ${obs.gps_longitude.toFixed(3)}° E`

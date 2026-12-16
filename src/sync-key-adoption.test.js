@@ -381,8 +381,9 @@ const processor = [
   '_fieldsWrittenAfterInsert', '_persistQueuedObservationIdentifications', '_coverIsOwnFirstImage', '_resolveTaxonomyWriteTarget',
   '_saveOutcomeError', '_saveBudgetPauseUntil', '_recordSaveBudgetPause', '_savePauseMessage', '_activePhase2Pause',
   '_limitedOutcome', '_updateCreatePhase2', '_freezeCreateMarker', '_adoptCreatedObservation', '_runCreatePhase2',
-  'recreateQueuedObservation',
-].map(functionSource).join('\n') + ['SAVE_BLOCKING_HINTS', 'SAVE_BUDGET_PAUSE_PREFIX'].map(name => {
+  'recreateQueuedObservation', '_recordPhase2Limit', '_missingRemote', '_missingRemoteError', '_freshPhase2Attempt',
+  '_readOwnObservation', '_rowHoldsLegacyTarget', '_verifyLegacyPhase2', '_readQueueItem',
+].map(functionSource).join('\n') + ['SAVE_BLOCKING_HINTS', 'SAVE_BUDGET_PAUSE_PREFIX', '_memorySaveBudgetPause', 'SAVE_ATTEMPT_DEADLINE_MS'].map(name => {
   const line = queueSource.match(new RegExp(`^const ${name} = .*$`, 'm'))
   assert.ok(line, `Missing production constant ${name}`)
   return `\n${line[0]}`
@@ -1176,4 +1177,143 @@ test('queue: classification keeps create-uncertain blocked and non-retryable', (
   assert.equal(classified.isBlocked, true)
   assert.equal(classified.isRetryable, false)
   assert.equal(classified.syncErrorCode, CREATE_UNCERTAIN_CODE)
+})
+
+// ── Codex challenge of D2 stage 2: regression tests ─────────────────────────
+
+// An item an older version INSERTed with its name (before D1 numbered rows),
+// whose identity write was still pending.
+function legacyLinkedItem(extra = {}) {
+  const item = namedItem()
+  return { ...item, remoteObservationId: LINKED_OBS, syncInsertAttemptedAt: 5, ...extra }
+}
+function legacyLinkedRow(extra = {}) {
+  const row = {
+    id: LINKED_OBS, user_id: USER, sync_key: OBS_KEY, date: '2026-10-16', captured_at: '2026-10-16T10:00:00.000Z',
+    notes: 'cap', visibility: 'public', genus: 'Amanita', species: 'muscaria', common_name: 'rød fluesopp', row_version: 1,
+  }
+  for (const column of OBSERVATION_NULL_DEFAULTS) if (!(column in row)) row[column] = null
+  return { ...row, ...extra }
+}
+
+test('challenge 1: a legacy row edited before D1 still reads version 1, and is never overwritten', async () => {
+  const cloud = fakeCloud()
+  cloud.tables.observations.push(legacyLinkedRow({ genus: 'Boletus', species: 'edulis', common_name: null, red_list_category: 'VU', ...OTHER_IDENTITY }))
+  const before = structuredClone(cloud.tables.observations[0])
+  const h = queueHarness(cloud, legacyLinkedItem())
+  await h.pass()
+  assert.equal(h.queue.syncStage, 'blocked')
+  assert.equal(h.queue.syncErrorCode, 'sync_identity_conflict')
+  assert.equal(cloud.rpcs('save_observation').length, 0)
+  assert.deepEqual(cloud.tables.observations[0], before)
+})
+
+test('challenge 1: a legacy row as its INSERT left it gets phase 2 at its current version', async () => {
+  const cloud = fakeCloud()
+  cloud.tables.observations.push(legacyLinkedRow({ row_version: 4, notes: 'cap' }))
+  const h = queueHarness(cloud, legacyLinkedItem())
+  await h.pass()
+  assert.equal(h.queue, null)
+  const [save] = cloud.rpcs('save_observation')
+  assert.equal(save.payload.p_expected_row_version, 4)
+  assert.equal(String(cloud.tables.observations[0].selected_sporely_taxon_id), '167')
+})
+
+test('challenge 1: a legacy identity write that landed is recognised and not repeated', async () => {
+  const cloud = fakeCloud()
+  cloud.tables.observations.push(legacyLinkedRow({
+    selected_sporely_taxon_id: '167', taxon_identity_state: 'sporely_v2', taxon_identity_source_system: 'sporely',
+    taxon_identity_namespace: 'sporely_taxon_id', taxon_identity_external_id: '167',
+  }))
+  const h = queueHarness(cloud, legacyLinkedItem({ taxonomyWriteTargets: [SELECTION] }))
+  await h.pass()
+  assert.equal(h.queue, null)
+  assert.equal(cloud.rpcs('save_observation').length, 0)
+})
+
+test('challenge 2: two concurrent passes send the INSERT and phase 2 once', async () => {
+  const cloud = fakeCloud()
+  const h = queueHarness(cloud, namedItem())
+  await Promise.all([h.pass(), h.pass()])
+  assert.equal(cloud.inserts('observations').length, 1)
+  assert.equal(new Set(cloud.rpcs('save_observation').map(call => call.payload.p_mutation_id)).size, 1)
+  assert.equal(cloud.tables.observations.length, 1)
+})
+
+test('challenge 3: the queue database is fenced from older versions by its version', () => {
+  assert.match(queueSource, /const DB_VERSION = 2\n/)
+  assert.match(queueSource, /indexedDB\.open\(DB_NAME, DB_VERSION\)/)
+})
+
+test('challenge 5: Upload again on an older item sends the two-phase INSERT and still recognises the old one', async () => {
+  const cloud = fakeCloud()
+  const item = namedItem()
+  item.syncInsertAttemptedAt = 5 // an older version sent it with the name; its outcome is unknown
+  const h = queueHarness(cloud, item)
+  await h.pass()
+  assert.equal(h.queue.syncErrorCode, CREATE_UNCERTAIN_CODE)
+  assert.equal(h.queue.createMarker.phase1.genus, 'Amanita', 'the old payload, for recognition')
+  await h.recreate()
+  assert.equal(h.queue.createMarker.phase1.genus, null)
+  assert.equal(h.queue.createMarker.priorPhase1[0].genus, 'Amanita')
+  await h.pass()
+  assert.equal(h.queue, null)
+  assert.equal(cloud.inserts('observations')[0].payload.genus, null)
+  assert.equal(cloud.tables.observations[0].genus, 'Amanita', 'written by phase 2')
+})
+
+test('challenge 8: a find deleted elsewhere while phase 2 is unresolved is blocked, not retried forever', async () => {
+  const cloud = fakeCloud()
+  let blackout = true
+  cloud.inject(op => (op.op === 'rpc' && blackout ? { error: { message: 'TypeError: Failed to fetch' } } : null))
+  const h = queueHarness(cloud, namedItem())
+  await h.pass()
+  assert.ok(h.queue.createMarker.phase2.dispatchedAt > 0)
+  blackout = false
+  cloud.tables.observations.splice(0, 1)
+  await h.pass()
+  assert.equal(h.queue.syncStage, 'blocked')
+  assert.equal(h.queue.syncErrorCode, 'save_refused')
+})
+
+test('challenge 9: a reused mutation id is recorded and never settled', async () => {
+  const cloud = fakeCloud()
+  cloud.inject(op => (op.op === 'rpc' && op.table === 'save_observation' ? { error: { code: '22023', hint: 'mutation_id_reused', message: 'reused' } } : null))
+  let failRead = true
+  cloud.inject(op => (op.op === 'select' && op.table === 'observations' && op.filters.some(([column]) => column === 'id') && failRead
+    ? { error: { message: 'TypeError: Failed to fetch' } } : null))
+  const h = queueHarness(cloud, namedItem())
+  await h.pass()
+  assert.equal(h.queue.createMarker.phase2.reused, true, 'persisted before the read')
+  failRead = false
+  await h.pass()
+  assert.equal(cloud.rpcs('settle_save_attempt').length, 0)
+  assert.equal(h.queue.syncStage, 'blocked')
+})
+
+test('challenge 13: a one-phase row whose assessment changed is not adopted', () => {
+  const marker = buildCreateMarker({ user_id: USER, sync_key: OBS_KEY, notes: 'n', genus: 'Amanita' }, { identity: null })
+  const row = { id: 1, user_id: USER, sync_key: OBS_KEY, notes: 'n', genus: 'Amanita', row_version: 2 }
+  for (const column of OBSERVATION_NULL_DEFAULTS) if (!(column in row)) row[column] = null
+  assert.deepEqual(classifyFoundRow(marker, row), { action: 'adopt' })
+  assert.equal(classifyFoundRow(marker, { ...row, red_list_category: 'VU' }).action, 'review')
+})
+
+test('challenge 15: an attempt past its 25-day deadline is settled, not sent again', async () => {
+  const cloud = fakeCloud()
+  let limited = true
+  cloud.inject(op => (op.op === 'rpc' && op.table === 'save_observation' && limited
+    ? { error: { status: 'rate_limited', retry_after_seconds: 1, reason: 'taxon_rate' } } : null))
+  const h = queueHarness(cloud, namedItem())
+  await h.pass()
+  const oldId = h.queue.createMarker.phase2.mutationId
+  // Long gone: the deadline has passed and the pause with it.
+  h.queue.createMarker.phase2.firstDispatchedAt = Date.now() - 26 * 24 * 3600 * 1000
+  h.queue.createMarker.phase2.notBefore = 0
+  limited = false
+  await h.pass()
+  assert.equal(h.queue, null)
+  assert.deepEqual(cloud.rpcs('settle_save_attempt').map(call => call.payload.p_mutation_id), [oldId])
+  const saves = cloud.rpcs('save_observation')
+  assert.notEqual(saves.at(-1).payload.p_mutation_id, oldId, 'the edit goes again as a new attempt')
 })

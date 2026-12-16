@@ -265,3 +265,18 @@ test('identityForSave: external unresolved and clear', () => {
   // A blank provider field is no provider.
   assert.throws(() => identityForSave({ columns: { ...columns, taxon_identity_external_id: '   ' } }), /provider/)
 })
+
+test('a statement whose completion is unknown (08xxx, 40003, 57P01) is ambiguous, not a definite error', async () => {
+  for (const code of ['08006', '08007', '40003', '57P01']) {
+    assert.equal(classifySaveResponse(pgError(code, null, 500)).kind, 'transport', code)
+  }
+  assert.equal(classifySaveResponse(pgError('23514', 'sporely_privacy_quota')).kind, 'error')
+})
+
+test('a 429 after an ambiguous delivery is settled first, and its wait travels with the settle result', async () => {
+  const limited = { data: null, error: { status: 'rate_limited', retry_after_seconds: 300, reason: 'taxon_rate' }, status: 429 }
+  const client = fakeClient([lost(), limited, ok({ status: 'abandoned', row: ROW })])
+  const out = await saveObservation(client, request, { mutationId: MUT })
+  assert.equal(out.kind, 'abandoned')
+  assert.deepEqual([out.rateLimited.kind, out.rateLimited.retryAfterSeconds, out.rateLimited.reason], ['rate_limited', 300, 'taxon_rate'])
+})

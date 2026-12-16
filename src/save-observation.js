@@ -29,6 +29,9 @@
 //                payload's receipt; reload the row and decide the edit
 //                field by field (D0 §3.4).
 //
+// A settle that followed a 429 carries that 429 as `rateLimited`: its wait
+// still applies to whatever is sent next.
+//
 // `saved`, `refused` and `abandoned` from a replay or a settle also carry
 // `original` (the receipt: status, acknowledged_row_version, the
 // acknowledged image while it is served), since `row` is the current row and
@@ -47,6 +50,17 @@ const CHANGEABLE_HINTS = new Set([
 ])
 
 const ABORT_CODES = new Set(['40P01', '40001'])
+
+/**
+ * SQLSTATEs that do not tell whether the statement committed: a connection
+ * exception (class 08, `08007` transaction_resolution_unknown included),
+ * `40003` statement_completion_unknown, and an operator or crash shutdown
+ * (`57P01`-`57P03`). They are ambiguous, like a lost answer.
+ */
+export function isUnknownCompletionCode(code) {
+  const text = String(code || '')
+  return /^08[0-9A-Z]{3}$/.test(text) || text === '40003' || /^57P0[1-3]$/.test(text)
+}
 // A Postgres error (SQLSTATE) means the transaction rolled back: definite.
 const SQLSTATE = /^[0-9A-Z]{5}$/
 
@@ -138,7 +152,9 @@ export async function saveObservation(client, {
     if (outcome.kind === 'transport') { ambiguous = true; continue }
     if (outcome.kind === 'aborted') continue
     if (ambiguous && recordsNothingAndCanChange(outcome)) {
-      return settleSaveAttempt(client, observationId, mutationId)
+      const settled = await settleSaveAttempt(client, observationId, mutationId)
+      // The 429's wait still applies to whatever is sent next.
+      return outcome.kind === 'rate_limited' ? { ...settled, rateLimited: outcome } : settled
     }
     return { ...outcome, mutationId }
   }
@@ -188,6 +204,9 @@ export function classifySaveResponse(response) {
   }
   if (error && !body) {
     if (ABORT_CODES.has(error.code)) return { kind: 'aborted', code: error.code }
+    if (isUnknownCompletionCode(error.code)) {
+      return { kind: 'transport', message: String(error.message || error.code) }
+    }
     // Only a Postgres error is definite. A network failure, a gateway error,
     // or an unreadable 2xx reply may follow a committed save.
     if (!SQLSTATE.test(String(error.code || '')) && !(status >= 400 && status < 500)) {

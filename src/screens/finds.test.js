@@ -51,6 +51,7 @@ import {
   _setFindsIntersectionObserverForTests,
   _pendingStatusTextForTests,
   _queuedCardButtonsForTests,
+  _findsPendingActionsChangedForTests,
 } from './finds.js'
 import { loadDetailObservation } from './find_detail.js'
 import { resetObservationIdentificationsTableAvailabilityForTests } from '../ai-identification.js'
@@ -5019,4 +5020,14 @@ test('a create-uncertain queued find says so and offers Upload again beside Dele
   assert.equal(_pendingStatusTextForTests(other), 'server text')
   assert.doesNotMatch(_queuedCardButtonsForTests(other), /data-recreate-id/)
   assert.doesNotMatch(_queuedCardButtonsForTests({ ...uncertain, _syncStage: 'retrying' }), /data-recreate-id/)
+})
+
+test('a queued card on screen is rebuilt when it becomes create uncertain, so Upload again appears', () => {
+  const card = sig => ({ dataset: { id: 'queued-7', pendingSig: sig } })
+  const list = cards => ({ querySelectorAll: () => cards })
+  const obs = { id: 'queued-7', _pendingSync: true, _syncStage: 'blocked', _syncErrorCode: 'create_uncertain' }
+  assert.equal(_findsPendingActionsChangedForTests(list([card('pending')]), [obs]), true)
+  assert.equal(_findsPendingActionsChangedForTests(list([card('blocked:create_uncertain')]), [obs]), false)
+  assert.equal(_findsPendingActionsChangedForTests(list([card('pending')]), [{ ...obs, _syncStage: 'uploading-image' }]), false,
+    'upload progress does not rebuild the card')
 })

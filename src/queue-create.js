@@ -22,6 +22,7 @@
 // (classifyFoundRow), never with the current local item.
 
 import { syncRowDifferences } from './sync-key.js'
+import { isUnknownCompletionCode } from './save-observation.js'
 
 export const CREATE_MARKER_VERSION = 1
 
@@ -49,7 +50,7 @@ const PHASE2_COLUMN_SET = new Set(PHASE2_COLUMNS)
 export function buildCreateMarker(insertPayload, { identity = null, mutationId, now = Date.now(), legacyInsert = false } = {}) {
   const payload = structuredClone(insertPayload || {})
   if (!identity) {
-    return { version: CREATE_MARKER_VERSION, frozenAt: now, phase1: payload, phase2: null }
+    return { version: CREATE_MARKER_VERSION, frozenAt: now, legacyInsert, phase1: payload, phase2: null }
   }
   if (!mutationId) throw new Error('a phase 2 needs its mutation id before it is frozen')
   const changes = {
@@ -68,6 +69,7 @@ export function buildCreateMarker(insertPayload, { identity = null, mutationId, 
   return {
     version: CREATE_MARKER_VERSION,
     frozenAt: now,
+    legacyInsert,
     phase1,
     phase2: {
       mutationId,
@@ -116,10 +118,17 @@ export function identityColumnsForOperation(identity, { fallback = false } = {})
   }
 }
 
+// The characters the server trims when it derives species_guess: POSIX
+// [:space:] plus the Unicode spaces and separators the migration lists
+// (20261214120000, step 9). Not JavaScript's trim(), which keeps U+0085 and
+// U+001C-U+001F and strips U+FEFF.
+const SQL_SPACE = '[\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\x1c-\\x1f]'
+const SQL_TRIM = new RegExp(`^${SQL_SPACE}+|${SQL_SPACE}+$`, 'g')
+
 /** `species_guess` as the server derives it from an accepted name (D0 §1.4). */
 export function derivedSpeciesGuess(genus, species) {
-  const g = String(genus ?? '').trim()
-  const s = String(species ?? '').trim()
+  const g = String(genus ?? '').replace(SQL_TRIM, '')
+  const s = String(species ?? '').replace(SQL_TRIM, '')
   return g && s ? `${g} ${s}` : null
 }
 
@@ -161,6 +170,10 @@ function sameColumns(expected, row) {
  */
 export function phase2UnitsState(marker, row) {
   if (!marker?.phase2) return 'other'
+  if (Array.isArray(marker.priorPhase1) && marker.priorPhase1.length) {
+    const states = [marker.phase1, ...marker.priorPhase1].map(phase1 => phase2UnitsState({ ...marker, phase1, priorPhase1: null }, row))
+    return states.includes('phase2') ? 'phase2' : (states.includes('phase1') ? 'phase1' : 'other')
+  }
   if (phase2Images(marker.phase2).some(image => sameColumns(image, row))) return 'phase2'
   if (sameColumns(phase1Image(marker), row)) return 'phase1'
   return 'other'
@@ -176,9 +189,19 @@ export function phase2UnitsState(marker, row) {
  *   review           anything else (`fields` names what differs)
  */
 export function classifyFoundRow(marker, row) {
+  // A recreated item keeps the INSERT an older version sent: a late delivery
+  // of that payload is still recognised as this item's own.
+  if (Array.isArray(marker?.priorPhase1) && marker.priorPhase1.length) {
+    const variants = [marker.phase1, ...marker.priorPhase1].map(phase1 => ({ ...marker, phase1, priorPhase1: null }))
+    const decisions = variants.map(variant => classifyFoundRow(variant, row))
+    return decisions.find(decision => decision.action !== 'review') || decisions[0]
+  }
   if (!marker?.phase1 || !row) return { action: 'review', fields: ['row'] }
   if (!marker.phase2) {
+    // Every column of the INSERT, the name, assessment and species_guess
+    // included even where the payload omitted them (NULL), must be the row's.
     const fields = syncRowDifferences(marker.phase1, row, { table: 'observations' })
+    if (!sameColumns(phase1Image(marker), row)) fields.push('taxon_identity')
     return fields.length ? { action: 'review', fields } : { action: 'adopt' }
   }
   const rest = {}
@@ -220,7 +243,9 @@ export function reclassifyPhase2(marker, row) {
 export function isDefiniteInsertFailure(error, status = null) {
   if (!error) return false
   const code = String(error.code || '')
+  if (isUnknownCompletionCode(code)) return false
   if (/^[0-9A-Z]{5}$/.test(code) || /^PGRST/.test(code)) return true
   const httpStatus = Number(status ?? error.status)
   return httpStatus >= 400 && httpStatus < 500
 }
+

@@ -214,7 +214,7 @@ test('sync queue freezes the create marker before the insert and writes the iden
   // phase 2 through save_observation, after the observation exists.
   const freezeIndex = indexOfAnchor(loop, '_freezeCreateMarker(item, repairedPayload, queuedTaxonomySelection)', './sync-queue.js')
   const insertIndex = indexOfAnchor(loop, "supabase.from('observations').insert(marker.phase1)", './sync-queue.js')
-  const phase2Index = indexOfAnchor(loop, '_runCreatePhase2(item.id, obsId, marker, authUserId)', './sync-queue.js')
+  const phase2Index = indexOfAnchor(loop, '_runCreatePhase2(item.id, obsId, marker, authUserId, item)', './sync-queue.js')
   assert.ok(freezeIndex < insertIndex)
   assert.ok(insertIndex < phase2Index)
   // No identity RPC other than save_observation remains in the queue.
@@ -364,7 +364,7 @@ test('sync queue: empty-queue check runs before the auth session refresh in _run
   const body = sliceBetweenAnchors(
     source,
     'async function _runSyncQueue()',
-    '\nexport async function triggerSync()',
+    '\nlet _syncRerunRequested = false',
     './sync-queue.js',
   )
 
@@ -390,7 +390,7 @@ test('sync queue: session-refresh catch block classifies the error instead of ha
   const body = sliceBetweenAnchors(
     source,
     'async function _runSyncQueue()',
-    '\nexport async function triggerSync()',
+    '\nlet _syncRerunRequested = false',
     './sync-queue.js',
   )
 

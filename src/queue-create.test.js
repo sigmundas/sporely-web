@@ -121,3 +121,22 @@ test('only a Postgres, PostgREST or 4xx error proves an INSERT wrote nothing', (
   assert.equal(isDefiniteInsertFailure({ code: '', message: 'x' }, 0), false)
   assert.equal(isDefiniteInsertFailure(null), false)
 })
+
+test('species_guess is trimmed with the server\'s character set, not JavaScript\'s', () => {
+  assert.equal(derivedSpeciesGuess('\u0085Amanita\x1c', ' muscaria　'), 'Amanita muscaria')
+  assert.equal(derivedSpeciesGuess('﻿A', 'b'), '﻿A b', 'the server keeps U+FEFF')
+})
+
+test('unknown-completion SQLSTATEs never prove an INSERT wrote nothing', () => {
+  for (const code of ['08000', '08006', '08007', '40003', '57P01']) assert.equal(isDefiniteInsertFailure({ code }), false, code)
+})
+
+test('a recreated marker recognises the older INSERT as well as its own', () => {
+  const legacy = buildCreateMarker(PAYLOAD, { identity: IDENTITY, mutationId: 'm1', legacyInsert: true })
+  const fresh = buildCreateMarker(PAYLOAD, { identity: IDENTITY, mutationId: 'm1' })
+  const recreated = { ...fresh, priorPhase1: [legacy.phase1] }
+  const oldRow = { ...phase1Row(), genus: 'Amanita', species: 'muscaria', common_name: 'rød fluesopp' }
+  assert.deepEqual(classifyFoundRow(recreated, oldRow), { action: 'adopt_phase2' })
+  assert.deepEqual(classifyFoundRow(recreated, phase1Row()), { action: 'adopt_phase2' })
+  assert.equal(phase2UnitsState(recreated, oldRow), 'phase1')
+})

@@ -108,7 +108,7 @@ the RPC, with no UI change.
   keeps the identifier) are now queue tests.
 - Items queued by an older version get a marker on their next pass; one
   already INSERTed with its name keeps that payload as phase 1.
-- Verification: `node --test src/` 1615 pass (the queue harness's fake
+- Verification: `node --test src/` 1631 pass after the review fixes (the queue harness's fake
   cloud now implements receipts, `row_version`, release refusal and the
   assessment rule; new: `queue-create.test.js`, new and rewritten queue
   cases, the finds card); the DB-backed client check adds the creation path against the real
@@ -116,6 +116,32 @@ the RPC, with no UI change.
   under both release outcomes, and a refused phase 2 writes nothing.
 - Contract: a new section in `docs/supabase-sync-contract.md` covers stages
   1b and 2 (with the same text going to sporely-py when this PR merges).
+- Codex challenge (`gpt-6.2-astra`), 16 findings, verified:
+  - **Fixed (11):** a legacy item linked before D1 is verified against its
+    row before phase 2 and sent at the row's version, never blindly at 1
+    (a pre-D1 edit reads version 1); the INSERT and each phase-2 dispatch
+    are claimed in the IndexedDB transaction that reads them, and passes
+    are serialised across tabs with Web Locks where available; the queue
+    database is version 2, so an older build cannot consume a two-phase
+    item; Upload again on an older item sends the two-phase INSERT and keeps
+    the old payload to recognise a late delivery; `not_owner` from a settle
+    blocks the item instead of halting the queue; a reused id is persisted
+    before anything else and never settled; markers are frozen only with a
+    committed key and queue updates are strict-durability; `08xxx`,
+    `40003` and `57P01`-`57P03` are ambiguous; a one-phase adoption
+    compares the name, assessment and `species_guess` too, and
+    `species_guess` uses the server's trim set; a 429 before a settle keeps
+    its wait; the 25-day attempt deadline settles instead of sending; a
+    queued card that turns create-uncertain is rebuilt, and Upload again
+    during a pass schedules another. Each has a regression test (the
+    concurrent-pass test fails with the claim removed).
+  - **Not changed:** a refused phase 2 still uploads without a name (owner
+    decision pending, see the report); the pre-key keyless duplicate path,
+    the capture screens not sending the Red List pair, the comparator's
+    date normalisation of text columns, separate pause stores for the
+    detail page and the queue, and no request timeouts are pre-existing and
+    left for follow-ups; replaying a receipt after a later edit elsewhere is
+    correct for the queue, which keeps no baseline.
 
 **Stage 3 — the rest.** Remove `taxonomy-v2.js`'s narrow fallback
 (`set_observation_selected_taxon_v2` when the atomic RPC is missing, `:397`,
