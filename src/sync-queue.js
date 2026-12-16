@@ -22,7 +22,7 @@ import { canPerformCloudMutation } from './capabilities.js'
 import { sanitizeQueuedLocationProvenance } from './location-provenance.js'
 import { SYNC_IDENTITY_CONFLICT_CODE, SYNC_IDENTITY_CONFLICT_USER_MESSAGE, SyncIdentityConflictError, ensureSyncKey, isSyncKey, isSyncKeyConflict, syncRowDifferences } from './sync-key.js'
 import { identityForSave, newMutationId, saveObservation, settleSaveAttempt } from './save-observation.js'
-import { buildCreateMarker, classifyFoundRow, isDefiniteInsertFailure, phase1Image, phase2UnitsState, reclassifyPhase2, sameColumns } from './queue-create.js'
+import { buildCreateMarker, classifyFoundRow, isDefiniteInsertFailure, phase1Image, phase2UnitsState, reclassifyPhase2, rowHoldsRefusedIdentity, sameColumns } from './queue-create.js'
 
 const DB_NAME = 'sporely_sync'
 const STORE_NAME = 'offline_queue'
@@ -952,8 +952,9 @@ async function _finalizeSyncedQueueItem(item, obsId, queuedImages, reason = 'loc
     observationId: obsId,
     imageCount: expectedImageCount,
     reason,
-    // Phase 2 was refused: the find was uploaded without its name.
-    ...(options.identityRefused ? { identityRefused: true } : {}),
+    // Phase 2 was refused: the find was uploaded with its name only, or
+    // with no name when it had none to keep.
+    ...(options.identityRefused ? { identityRefused: true, nameKept: options.identityRefused.nameKept === true } : {}),
   })
 }
 
@@ -1267,7 +1268,17 @@ async function _adoptCreatedObservation(item, marker, userId, claimedRemoteIds, 
   const fields = decision.action === 'review' ? [...decision.fields] : []
   const coverSet = _fieldsWrittenAfterInsert(row).some(field => field === 'image_key' || field === 'thumb_key')
   if (coverSet && !await _coverIsOwnFirstImage(row, userId, firstImageSyncKey)) fields.push('cover')
-  if (fields.length) throw new SyncIdentityConflictError('observations', 'content', { fields })
+  if (fields.length) {
+    // A second consumer (no Web Locks) may have adopted this row and moved
+    // phase 2 on since this snapshot: its writes are this item's own. Resume
+    // from the current item instead of calling them a conflict.
+    const current = await _readQueueItem(item.id)
+    if (current && (current.remoteObservationId
+      || current.createMarker?.phase2?.mutationId !== marker.phase2?.mutationId)) {
+      throw new Error('This upload was taken further by another tab; it will resume from there')
+    }
+    throw new SyncIdentityConflictError('observations', 'content', { fields })
+  }
 
   if (decision.action === 'adopt') return { id: row.id, phase2Done: true }
   if (decision.action === 'adopt_phase2') return { id: row.id, phase2Done: false }
@@ -1419,20 +1430,44 @@ async function _runCreatePhase2(itemId, observationId, marker, userId, item = nu
         marker = next.marker
         if (next.stale) continue
         return { marker }
-      case 'refused':
-        // The concept is not in the active release and there is no
-        // fallback: nothing was written, so the find has no name in the
-        // cloud. The rest of the upload goes on; the user is told.
-        next = await answer({ done: true, refused: true, releaseId: outcome.releaseId ?? null })
+      case 'refused': {
+        // The concept is not in the active release and there is no provider
+        // tuple to fall back on: nothing was written. The chosen name is
+        // kept (owner, 2026-12-16): one follow-up save writes it as a plain
+        // name, with no concept, so the find arrives named and the taxon can
+        // be chosen again on its page. The user is told.
+        const refusedIdentity = phase2.identity
+        const plain = { action: 'clear', genus: refusedIdentity?.genus ?? null, species: refusedIdentity?.species ?? null, common_name: refusedIdentity?.common_name ?? null }
+        const hasName = Boolean(plain.genus || plain.species || plain.common_name)
+        if (refusedIdentity?.action !== 'clear' && hasName) {
+          // The refused taxon's assessment is withheld (D0 §4.4); the
+          // replacement still carries the pair, both NULL.
+          next = await answer({
+            ..._freshPhase2Attempt(),
+            identity: plain,
+            changes: { red_list_category: null, red_list_categories_json: null },
+            refused: true,
+            nameKept: true,
+            refusedIdentity,
+            releaseId: outcome.releaseId ?? null,
+          })
+          if (next.gone) return next
+          marker = next.marker
+          continue
+        }
+        next = await answer({ done: true, refused: true, nameKept: false, releaseId: outcome.releaseId ?? null })
         if (next.gone) return next
         marker = next.marker
         if (next.stale) continue
         return { marker }
+      }
       case 'conflict':
       case 'abandoned': {
         const verdict = reclassifyPhase2(marker, outcome.row)
         if (verdict === 'done') {
-          next = await answer({ done: true, identityOutcome: 'none' })
+          // Another client wrote the identity that was refused here: the
+          // find has it, so nothing was refused for the user.
+          next = await answer({ done: true, identityOutcome: 'none', ...(rowHoldsRefusedIdentity(marker, outcome.row) ? { refused: false } : {}) })
         } else if (verdict === 'resend' && phase2.expectedRowVersion === 1) {
           // Still version 1, as phase 1 left it: the same request as a new
           // attempt with a fresh id (D0 §3.4), after any 429 that preceded it.
@@ -1882,6 +1917,8 @@ async function _runSyncQueue() {
         marker = phase2.marker || marker
       }
       const identityRefused = marker?.phase2?.refused === true
+        ? { nameKept: marker.phase2.nameKept === true }
+        : null
 
 
       // 2. Reconcile against remote state so a stale local queue can heal itself.

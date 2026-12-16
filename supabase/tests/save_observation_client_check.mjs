@@ -121,6 +121,21 @@ assert.equal(phase2UnitsState(refused.marker, after.data), 'phase1', 'a refused 
 assert.equal(after.data.row_version, 1)
 step('queue create: a refused phase 2 writes nothing')
 
+// The queue then keeps the chosen name: one plain-name save (no concept) as
+// a new attempt at version 1, with the assessment pair of the replacement.
+const { genus, species, common_name } = refused.marker.phase2.identity
+const named2 = await saveObservation(client, {
+  observationId: refused.id, expectedRowVersion: 1, changes: refused.marker.phase2.changes,
+  identity: { action: 'clear', genus, species, common_name },
+})
+assert.deepEqual([named2.kind, named2.status], ['saved', 'updated'], JSON.stringify(named2))
+assert.deepEqual([named2.row.genus, named2.row.species, named2.row.common_name, named2.row.species_guess],
+  ['Amanita', 'muscaria', 'rød fluesopp', 'Amanita muscaria'])
+assert.equal(named2.row.selected_sporely_taxon_id, null)
+assert.equal(named2.row.taxon_identity_state, null)
+assert.equal(named2.row.row_version, 2)
+step('queue create: after a refusal the chosen name is kept as a plain name')
+
 const { execSync } = await import('node:child_process')
 execSync(FILL_BUDGET_CMD, { stdio: 'inherit' })
 const limited = await saveObservation(client, { observationId: obs, expectedRowVersion: v, changes: { notes: 'over budget' } })

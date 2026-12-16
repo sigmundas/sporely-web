@@ -133,17 +133,42 @@ export function derivedSpeciesGuess(genus, species) {
 }
 
 // Every way phase 2 can leave the row: as sent, or under the release fallback
-// of D0 §4.2 case 2 (`preserved_unresolved`).
-function phase2Images(phase2) {
+// of D0 §4.2 case 2 (`preserved_unresolved`). An identity that leaves the
+// unit as the INSERT wrote it is a no-op on the server, which then keeps the
+// INSERT's species_guess (an older version's INSERT may carry the name with
+// no guess).
+function phase2Images(phase2, phase1 = null) {
   const variants = [false]
   if (phase2.identity?.action === 'set_sporely' && phase2.identity?.fallback === 'external_unresolved') variants.push(true)
-  return variants.map(fallback => {
+  const images = variants.map(fallback => {
     const unit = identityColumnsForOperation(phase2.identity, { fallback })
     return {
       ...unit,
       ...phase2.changes,
       species_guess: derivedSpeciesGuess(unit.genus, unit.species),
     }
+  })
+  if (phase1) {
+    const unit = identityColumnsForOperation(phase2.identity)
+    const unchanged = IDENTITY_UNIT_COLUMNS.every(column => String(unit[column] ?? '') === String(phase1[column] ?? ''))
+    if (unchanged) images.push({ ...unit, ...phase2.changes, species_guess: phase1.species_guess ?? null })
+  }
+  return images
+}
+
+/**
+ * Whether the row holds the identity a refused phase 2 asked for (another
+ * client wrote it since): then nothing is left to keep, and the find is not
+ * "uploaded with its name only".
+ */
+export function rowHoldsRefusedIdentity(marker, row) {
+  const refused = marker?.phase2?.refusedIdentity
+  if (!refused) return false
+  return phase2Images({ identity: refused, changes: {} }).some(image => {
+    const expected = { ...image }
+    // Any assessment counts: the one that belongs to that taxon is the other
+    // client's to write.
+    return sameColumns(expected, row)
   })
 }
 
@@ -174,7 +199,8 @@ export function phase2UnitsState(marker, row) {
     const states = [marker.phase1, ...marker.priorPhase1].map(phase1 => phase2UnitsState({ ...marker, phase1, priorPhase1: null }, row))
     return states.includes('phase2') ? 'phase2' : (states.includes('phase1') ? 'phase1' : 'other')
   }
-  if (phase2Images(marker.phase2).some(image => sameColumns(image, row))) return 'phase2'
+  if (phase2Images(marker.phase2, phase1Image(marker)).some(image => sameColumns(image, row))) return 'phase2'
+  if (rowHoldsRefusedIdentity(marker, row)) return 'phase2'
   if (sameColumns(phase1Image(marker), row)) return 'phase1'
   return 'other'
 }

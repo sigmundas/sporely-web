@@ -95,8 +95,17 @@ the RPC, with no UI change.
   dispatched by an earlier pass is settled, never resent (D0 §3.6 rule 2).
   `save_budget` 429s pause every save of the owner (localStorage), a
   `taxon_rate` 429 only the item; input errors block the item. A refused
-  phase 2 uploads the find without a name and shows a toast (en, nb, sv,
-  de).
+  phase 2 keeps the chosen name (owner decision, 2026-12-16): one more save,
+  a new attempt at version 1, writes it as a plain name (`clear` with the
+  name, no concept), and a toast asks the user to choose the taxon again
+  (en, nb, sv, de). The DB-backed check runs that save on the real server.
+  Its Codex review (`gpt-6.2-astra`), 5 findings, all fixed: the refused
+  taxon's assessment is withheld (the pair is sent NULL, D0 §4.4); a row
+  another client gave the refused concept since is done, with no refusal
+  reported; with no name to keep the toast says so; an older item's row
+  that already carries the name without a guess is recognised; and a second
+  consumer's stale adoption resumes instead of blocking an item another tab
+  moved on (no test: the interleaving cannot be forced in the harness).
 - Deleted with the old path: `_persistQueuedTaxonomyIdentity`,
   `_adoptObservationBySyncKey`, `_reconcileObservationIdentity`, the
   identity-state helpers, `taxonomyWriteTargets`/`taxonomyIdentityDone`
@@ -135,8 +144,9 @@ the RPC, with no UI change.
     queued card that turns create-uncertain is rebuilt, and Upload again
     during a pass schedules another. Each has a regression test (the
     concurrent-pass test fails with the claim removed).
-  - **Not changed:** a refused phase 2 still uploads without a name (owner
-    decision pending, see the report); the pre-key keyless duplicate path,
+  - **Not changed:** a refused phase 2 uploaded the find without a name
+    (since changed by the owner's decision of 2026-12-16, above); the
+    pre-key keyless duplicate path,
     the capture screens not sending the Red List pair, the comparator's
     date normalisation of text columns, separate pause stores for the
     detail page and the queue, and no request timeouts are pre-existing and
