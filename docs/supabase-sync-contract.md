@@ -482,7 +482,7 @@ committed `cloud_id`.
 | L0 | POST with `sync_key` → 201 | commit `cloud_id` | L2 |
 | L0 | `23505` naming the table's `*_user_sync_key_uidx` | GET by key and owner; parent check; tombstone → existing deletion/restore flow; content equal → link silently; content differs → sync conflict, never PATCH | L2 or conflict |
 | L0 | `23505` on any other constraint, `23503`, `42501`, any other 4xx | plain error; row stays dirty | L0 |
-| L0 | timeout, network error, crash | nothing; the retry repeats the same POST | L0 |
+| L0 | timeout, network error, crash | nothing; the retry repeats the same POST (web queue observations from D2: look up by key instead, never repeat; see "Web observation writes through `save_observation` (D2)") | L0 |
 | L0 or L2 | `P0001` with hint `sporely_upgrade_required` or `sporely_sync_identity_refused`, or a media 426 with `X-Sporely-Error-Code: sporely_upgrade_required` | stop the upload phase for this run; keep rows dirty and downloads working; persistent banner "This version of Sporely can no longer upload. Please install the latest version."; log it as a server/client mismatch | unchanged |
 | L2 (`cloud_id`) | edit | verify `cloud_id`; PATCH by id; never send `sync_key` or `desktop_id` | L2 |
 
@@ -833,6 +833,119 @@ revision 4.1); the rules below are its client-visible summary.
 - Block automatic push and pull for that observation.
 - Show affected categories: details, images, measurements, calibrations, or deletion.
 - Offer "use this device," "use Sporely Cloud," or a future field-level merge.
+
+### Web observation writes (find detail)
+
+The web find-detail page writes an existing observation through three paths.
+Since sync-integrity package B1 (2026-12-14) the scalar PATCH no longer echoes
+a column the user did not change on that page:
+
+- **Identification** (genus, species, common name with the taxon identity) is
+  one atomic operation through `set_observation_identification_v2`. Save sends
+  it when the user picked a taxon or typed a different name; the name columns
+  are then removed from the PATCH. An AI comparison run sends it whenever its
+  selected candidate is accepted, including a run that re-selects the stored
+  candidate (see the open points).
+- **Location** (coordinates with provenance) is one operation through
+  `set_observation_location`, from the map picker.
+- **Scalar columns** go in one owner-filtered PATCH, built by
+  `diffObservationScalars` (`src/observation-scalar-diff.js`) against the
+  observation as loaded or last saved on the page. Only the columns that differ
+  are sent; a save with no changed column sends no PATCH. The Save button's
+  columns (`location`, `habitat`, `notes`, `uncertain`, `visibility`,
+  `is_draft`, `location_precision`) are compared in the form's own
+  representation, so a control whose value is unchanged is not written on its
+  own account (a group may still carry it, below), even where it cannot show
+  the stored value (a NULL `uncertain`, a cloud `draft` visibility, a NULL
+  precision, a stored `hidden` or `region` precision, line
+  breaks a single-line input drops). Blank text, NULL and whitespace-only text
+  compare equal, and CRLF reads as LF. A place name the page fills into an
+  empty location field from the coordinates is a change and is saved. A column
+  the page did not load is written as before, since there is no value to
+  compare it with. The owner read loads the Red List pair for this comparison
+  and drops only that pair on a backend without it.
+- **Groups.** `ai_selected_*` (five columns), `red_list_category` /
+  `red_list_categories_json`, and `visibility` / `is_draft` /
+  `location_precision` are each written whole when any member changed, and not
+  at all otherwise. The privacy triple goes together because the publish
+  notice judges the three together: a lone `is_draft: false` could otherwise
+  publish under a visibility the notice never evaluated. A save that changes
+  no privacy control writes none of the three and shows no notice; one that
+  does judges the notice against the server's current triple, read just
+  before the write (the loaded values if that read fails). A fresh
+  `ai_selected_at` alone is not a change; clearing it is.
+- `ai_selected_*` and the Red List pair are never copied from the loaded row.
+  They are proposed only by the AI-selection flow (a new AI comparison, or Save
+  after picking a taxon) or cleared by a typed name. They follow the name: when
+  the save writes a different name, the values it proposes for them are sent
+  even where they equal the loaded ones, so an assessment stored since the
+  page loaded is not left beside the new name.
+- The column-missing retries for older deployments drop only the columns the
+  error names, from the smaller patch, and repeat while each error names
+  another droppable column, in any order.
+
+These PATCHes remain unconditional: a column the user did change still
+overwrites a concurrent desktop edit of that same column, and a privacy change
+still writes the whole triple as the page shows it, after a notice judged
+against the server's current values. The planned version-checked
+`save_observation` RPC closes that; the scalar diff is its `p_changes`.
+
+Open points, for the D0 decisions on taxon-dependent fields:
+- A rejected AI candidate (an unusable name) still writes that candidate's Red
+  List columns, so one taxon's assessment can sit beside another taxon's name.
+- Save after picking a taxon from the search writes the Red List of the cached
+  AI selection, which may be a different taxon (with a name change it is sent
+  even when it equals the stored pair).
+- An AI comparison run that re-selects the stored candidate re-applies its
+  identification, so it can restore a name the desktop has since corrected.
+
+### Web observation writes through `save_observation` (D2)
+
+Sync-integrity package D2 (sporely-web PR #97) replaces the find-detail paths
+above and the offline queue's identity write. It reaches users only with D4,
+after `save_observation` is live in production; until then the section above
+describes the released web app.
+
+- **Find detail.** Save, the AI selection and the map pick each make one
+  `save_observation` call against the `row_version` the page loaded: the B1
+  scalar diff as `p_changes`; the identity unit only when it differs from
+  the row's, always with its AI group and the Red List pair; a `set_point`
+  for a hand-placed point. A `conflict` adopts the newer row into every
+  control the user did not touch, keeps the user's edits, names the fields
+  both sides changed, and resends nothing. The column-missing retries are
+  gone.
+- **Offline queue creation** (D0 §10). Before anything is sent, the queue
+  freezes a create marker on the item: the INSERT payload and, when the
+  capture has a Sporely concept or a provider tuple, a phase-2 request with
+  its mutation id. Phase 1 is the direct INSERT with the `sync_key`; with a
+  phase 2 it carries the name, the identity unit, the Red List pair and
+  `species_guess` empty. Phase 2 is `save_observation(p_identity, p_changes
+  => the Red List pair, p_expected_row_version => 1)`. A capture with only a
+  plain name has no phase 2 and its INSERT carries the name.
+- **The INSERT is never repeated automatically.** After a timeout, network
+  error or crash the queue looks the row up by owner and `sync_key` and
+  compares it with the frozen marker, never with the current item: an equal
+  one-phase row is adopted; a two-phase row at version 1 with the three
+  units empty is adopted and phase 2 runs; a row that already holds phase
+  2's values is adopted after `settle_save_attempt` of the phase-2 id; any
+  other row is a sync conflict. When the lookup finds nothing, the item is
+  **create uncertain**: it waits, blocked, until the user chooses Upload
+  again (the same `sync_key`) or deletes it. A `23505` on
+  `observations_user_sync_key_uidx` takes the same lookup. An item queued
+  before sync keys whose keyless INSERT could not be linked is create
+  uncertain too: that INSERT may have landed under no key.
+- **Phase 2** runs automatically only against version 1. A `conflict` or an
+  `abandoned` settle is done when the row already holds phase 2's values,
+  is sent again as a new attempt with a fresh id while the row is still at
+  version 1 as phase 1 left it, and is otherwise a sync conflict. A phase 2
+  sent by an earlier pass has an unknown outcome and is settled, never
+  sent again. A `refused` phase 2 (a concept outside the active release
+  with no provider tuple to fall back on) writes nothing; the chosen name
+  is then kept by one more save, a new attempt that writes it as a plain
+  name (`clear` with the name, no concept, and the Red List pair NULL) at
+  version 1, and the user is told to choose the taxon again. A `save_budget` 429 pauses
+  every save of the owner, persisted, until `Retry-After`; a `taxon_rate`
+  429 pauses only that item. Input errors block the item visibly.
 
 ## Desired image sync
 
@@ -1438,7 +1551,10 @@ where acquisition was never observed. The full table is in
 - **Pre-migration targets.** A queue INSERT rejected for missing provenance
   columns is retried once without the pair; a missing RPC falls back to a plain
   owner-filtered coordinate update. Any other error (CHECK, non-owner) is
-  surfaced, never retried as a legacy write.
+  surfaced, never retried as a legacy write. D2 removes both fallbacks: the
+  queue sends its frozen INSERT once, and the map pick saves through
+  `save_observation` (see "Web observation writes through `save_observation`
+  (D2)").
 
 ### Desktop requirements (Stage 4 implements against this)
 

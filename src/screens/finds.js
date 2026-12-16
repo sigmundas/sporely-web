@@ -18,6 +18,7 @@ import {
   hasActiveSyncPass,
   isImageTooLargeForPlanError,
   isPrivacySlotLimitError,
+  recreateQueuedObservation,
   triggerSync,
 } from '../sync-queue.js'
 import { openFindDetail } from './find_detail.js'
@@ -2808,6 +2809,7 @@ function _pendingStatusText(obs) {
     case 'retrying':
       return obs._syncErrorMessage ? `${t('finds.pendingRetrying')}: ${obs._syncErrorMessage}` : t('finds.pendingRetrying')
     case 'blocked':
+      if (obs._syncErrorCode === 'create_uncertain') return t('finds.pendingCreateUncertain')
       if (obs._syncBlockedReason) return obs._syncBlockedReason
       if (obs._blockedReason) return obs._blockedReason
       if (obs._syncErrorCode === 'privacy_slot_limit' || isPrivacySlotLimitError(obs._syncErrorMessage)) return PRIVACY_SLOT_LIMIT_USER_MESSAGE
@@ -2820,7 +2822,15 @@ function _pendingStatusText(obs) {
 
 function _deleteQueueBtn(obs) {
   if (!obs._pendingSync) return ''
-  return `<button class="find-card-delete-btn" data-delete-id="${_esc(obs.id)}">` +
+  // An upload whose first attempt has an unknown outcome and whose find is
+  // not in the cloud: the user chooses to upload it again (D0 §10).
+  const again = obs._syncStage === 'blocked' && obs._syncErrorCode === 'create_uncertain'
+    ? `<button class="find-card-delete-btn find-card-retry-btn" data-recreate-id="${_esc(obs.id)}" title="${_esc(t('finds.uploadAgain'))}" aria-label="${_esc(t('finds.uploadAgain'))}">` +
+      `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">` +
+      `<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>` +
+      `</svg></button>`
+    : ''
+  return again + `<button class="find-card-delete-btn" data-delete-id="${_esc(obs.id)}">` +
     `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">` +
     `<polyline points="3 6 5 6 21 6"/>` +
     `<path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>` +
@@ -2829,7 +2839,18 @@ function _deleteQueueBtn(obs) {
     `</svg></button>`
 }
 
+export const _pendingStatusTextForTests = obs => _pendingStatusText(obs)
+export const _queuedCardButtonsForTests = obs => _deleteQueueBtn(obs)
+
 function _wireDeleteButtons(root) {
+  root.querySelectorAll('.find-card-retry-btn[data-recreate-id]').forEach(btn => {
+    btn.addEventListener('click', async e => {
+      e.stopPropagation()
+      _pendingScrollRestore = document.getElementById('screen-finds')?.scrollTop ?? null
+      await recreateQueuedObservation(btn.dataset.recreateId)
+      loadFinds()
+    })
+  })
   root.querySelectorAll('.find-card-delete-btn[data-delete-id]').forEach(btn => {
     btn.addEventListener('click', async e => {
       e.stopPropagation()
@@ -3064,6 +3085,24 @@ function _findsChangedSurvivors(list, survivors) {
   }
   return changed
 }
+
+// What a queued card's action buttons depend on.
+function _pendingCardSignature(obs) {
+  return obs?._syncStage === 'blocked' ? `blocked:${obs._syncErrorCode || ''}` : 'pending'
+}
+
+function _findsPendingActionsChanged(list, survivors) {
+  const cards = new Map()
+  for (const card of list.querySelectorAll('.find-card[data-id]') || []) {
+    const id = card?.dataset?.id
+    if (id != null && !cards.has(String(id))) cards.set(String(id), card)
+  }
+  return (survivors || []).some(obs => obs?._pendingSync
+    && cards.get(String(obs.id))?.dataset?.pendingSig !== undefined
+    && cards.get(String(obs.id)).dataset.pendingSig !== _pendingCardSignature(obs))
+}
+
+export const _findsPendingActionsChangedForTests = (list, survivors) => _findsPendingActionsChanged(list, survivors)
 
 function _repaintChangedFindsSurvivors(changed, variant) {
   const compact = variant === 'two' || variant === 'three'
@@ -3528,7 +3567,10 @@ async function _reconcileFindsList(list, outer, targetList, { variant, sort, cur
   // authoritatively rather than patching a card into the wrong group — the same
   // escape hatch the append planner uses below.
   const changedSurvivors = _findsChangedSurvivors(list, survivors)
-  if (sort === 'species' && changedSurvivors.length) {
+  // A queued card whose actions changed (it became blocked, or create
+  // uncertain with its Upload again button) is rebuilt: the name repaint
+  // below would keep its old buttons.
+  if ((sort === 'species' && changedSurvivors.length) || _findsPendingActionsChanged(list, survivors)) {
     _renderedFindsView = null
     return _applyFilter()
   }
@@ -3669,7 +3711,7 @@ function _findsCardHtml(obs, { variant = 'cards', mode = 'date', imageData = {} 
   // reconcile path's survivor-change detection.
   const identity = findsCardIdentityPresentation(obs)
   const { latin, isUnknown, nameHtml, compactNameHtml } = identity
-  const identitySignatureAttr = ` data-name-sig="${identity.signature}"`
+  const identitySignatureAttr = ` data-name-sig="${identity.signature}"${obs._pendingSync ? ` data-pending-sig="${_esc(_pendingCardSignature(obs))}"` : ''}`
 
   const loc = obs.location || (obs.gps_latitude && obs.gps_longitude
     ? `${obs.gps_latitude.toFixed(3)}° N, ${obs.gps_longitude.toFixed(3)}° E`
