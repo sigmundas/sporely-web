@@ -75,12 +75,47 @@ the RPC, with no UI change.
   check adds a real `set_point`. No layout change: the new messages use the
   existing toast.
 
-**Stage 2 — the offline queue.** `sync-queue.js` replays identity changes
-through `set_observation_identification_v2` (`:824`). A queued edit becomes a
-persisted attempt (mutation id and expected version stored with it); a
-restored queue settles an attempt it cannot prove is still current before
-sending anything new (D0 §3.4). Queue inserts (creation) stay direct; the
-identity of a new observation follows D0 §10 (phase 2 only at version 1).
+**Stage 2 — done: the offline queue creates in two phases (D0 §10).**
+- `src/queue-create.js` (pure): `buildCreateMarker` freezes, before anything
+  is sent, phase 1 (the INSERT; with a phase 2 the name, identity unit, Red
+  List pair and `species_guess` are sent empty) and phase 2 (the
+  `identityForSave` request, the Red List pair, expected version 1, its
+  mutation id). `classifyFoundRow` decides a row found by `sync_key` against
+  the frozen marker (adopt, adopt and run phase 2, settle phase 2 first, or
+  review); `reclassifyPhase2` decides after a `conflict` or `abandoned`
+  (done, a fresh attempt while still version 1 as phase 1 left it, or
+  review). A plain-name capture has one phase.
+- `sync-queue.js`: the identity is resolved once, at freeze time. The INSERT
+  is never repeated automatically: an attempt with an unknown outcome is
+  looked up by key on the next pass (as is a `23505` on the key index); a
+  definite error clears the attempt. Nothing found is **create uncertain**:
+  blocked until the user picks Upload again (finds card, same key) or
+  deletes it. Phase 2 goes through `saveObservation` with the persisted id;
+  `dispatchedAt` is persisted before each dispatch, and an attempt
+  dispatched by an earlier pass is settled, never resent (D0 §3.6 rule 2).
+  `save_budget` 429s pause every save of the owner (localStorage), a
+  `taxon_rate` 429 only the item; input errors block the item. A refused
+  phase 2 uploads the find without a name and shows a toast (en, nb, sv,
+  de).
+- Deleted with the old path: `_persistQueuedTaxonomyIdentity`,
+  `_adoptObservationBySyncKey`, `_reconcileObservationIdentity`, the
+  identity-state helpers, `taxonomyWriteTargets`/`taxonomyIdentityDone`
+  bookkeeping (kept only to mark an old item's identity done), and the
+  INSERT's column-drop retries (`captured_at`, `is_draft`/
+  `location_precision`, `_retryObservationInsertWithoutProvenance`): a frozen
+  payload is sent as frozen. `queue-identity-durability.test.js` tested the
+  removed writer; its properties (the tuple survives, a failed resolution
+  keeps the identifier) are now queue tests.
+- Items queued by an older version get a marker on their next pass; one
+  already INSERTed with its name keeps that payload as phase 1.
+- Verification: `node --test src/` 1615 pass (the queue harness's fake
+  cloud now implements receipts, `row_version`, release refusal and the
+  assessment rule; new: `queue-create.test.js`, new and rewritten queue
+  cases, the finds card); the DB-backed client check adds the creation path against the real
+  server: phase 2 writes exactly the units `phase2UnitsState` predicts,
+  under both release outcomes, and a refused phase 2 writes nothing.
+- Contract: a new section in `docs/supabase-sync-contract.md` covers stages
+  1b and 2 (with the same text going to sporely-py when this PR merges).
 
 **Stage 3 — the rest.** Remove `taxonomy-v2.js`'s narrow fallback
 (`set_observation_selected_taxon_v2` when the atomic RPC is missing, `:397`,

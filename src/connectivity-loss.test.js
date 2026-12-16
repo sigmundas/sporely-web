@@ -214,9 +214,8 @@ test('enqueueObservation is IndexedDB-only (no supabase/network before the commi
   const chunk = sliceBetweenAnchors(
     queue,
     'async function _enqueueObservation(',
-    // The next declaration. The provenance-retry helper that follows is called
-    // from the sync loop, not from _enqueueObservation.
-    'async function _retryObservationInsertWithoutProvenance(',
+    // The next declaration.
+    'export async function getQueuedObservations(',
     'sync-queue.js',
   )
   assert.equal(/supabase|fetch\(|getSharedAuthSession|fetchCloudPlanProfile/.test(chunk), false)
@@ -254,7 +253,8 @@ test('processor: attempt marker persists BEFORE the insert; new ids are claimed'
   const markerIdx = indexOfAnchor(chunk, 'syncInsertAttemptedAt: Date.now()', loopLabel)
   const insertIdx = indexOfAnchor(chunk, ".from('observations').insert(", loopLabel)
   assert.ok(insertIdx > markerIdx, 'attempt marker must persist before the insert request')
-  assert.match(chunk, /obsId = obsData\.id\s*\n\s*claimedRemoteIds\.add\(obsId\)/)
+  assert.match(chunk, /adopted = \{ id: obsData\.id, phase2Done: false \}/)
+  assert.match(chunk, /obsId = adopted\.id\s*\n\s*claimedRemoteIds\.add\(obsId\)/)
   // Recovery is gated and claim-aware.
   assert.match(chunk, /if \(!obsId && shouldAttemptRemoteRecovery\(item\)\)/)
   assert.match(chunk, /_findRemoteObservationForQueueItem\(\{[\s\S]*?\}, claimedRemoteIds, repairedPayload, /)

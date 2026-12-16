@@ -2,9 +2,10 @@
 // the real @supabase/supabase-js client against the LOCAL test stack's API.
 import assert from 'node:assert/strict'
 import { createClient } from '@supabase/supabase-js'
-import { saveObservation, settleSaveAttempt, identityForSave } from '../../src/save-observation.js'
+import { saveObservation, settleSaveAttempt, identityForSave, newMutationId } from '../../src/save-observation.js'
+import { buildCreateMarker, classifyFoundRow, phase2UnitsState } from '../../src/queue-create.js'
 
-const { API_URL, ANON_KEY, USER_JWT, OBS_ID, FILL_BUDGET_CMD } = process.env
+const { API_URL, ANON_KEY, USER_JWT, USER_ID, OBS_ID, FILL_BUDGET_CMD } = process.env
 if (!/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(API_URL || '')) throw new Error(`refusing API_URL ${API_URL}`)
 const client = createClient(API_URL, ANON_KEY, {
   auth: { persistSession: false, autoRefreshToken: false },
@@ -67,6 +68,58 @@ step('a hand-placed point is one set_point save with its provenance')
 const bad = await saveObservation(client, { observationId: obs, expectedRowVersion: v, changes: { no_such_column: 1 } })
 assert.deepEqual([bad.kind, bad.code, bad.hint], ['error', '22023', 'invalid_input'])
 step('an unknown column is invalid_input')
+
+// The offline queue's creation (D0 §10, src/queue-create.js): phase 1 is a
+// direct INSERT without the name, phase 2 the frozen identity at version 1.
+// The module must predict exactly what the real server writes.
+async function create(provider, sporelyTaxonId, { fallback = true } = {}) {
+  const syncKey = newMutationId()
+  const payload = { user_id: USER_ID, sync_key: syncKey, date: '2026-12-02',
+    visibility: 'public', is_draft: false, notes: 'queued', genus: 'Amanita', species: 'muscaria', common_name: 'rød fluesopp' }
+  const columns = {
+    taxon_identity_state: 'sporely_v2', taxon_identity_source_system: provider.source_system,
+    taxon_identity_namespace: provider.namespace, taxon_identity_external_id: provider.external_id,
+    taxon_identity_raw_external_id: provider.raw_external_id,
+  }
+  const identity = identityForSave({ columns, sporelyTaxonId, names: payload })
+  if (!fallback) delete identity.fallback
+  const marker = buildCreateMarker(payload, { identity, mutationId: newMutationId() })
+  const inserted = await client.from('observations').insert(marker.phase1).select('id, row_version').single()
+  assert.equal(inserted.error, null, JSON.stringify(inserted.error))
+  assert.equal(inserted.data.row_version, 1)
+  const read = await client.from('observations').select('*').eq('id', inserted.data.id).single()
+  assert.equal(phase2UnitsState(marker, read.data), 'phase1', 'phase 1 leaves the three units empty')
+  assert.deepEqual(classifyFoundRow(marker, read.data), { action: 'adopt_phase2' })
+  const { phase2 } = marker
+  const outcome = await saveObservation(client, {
+    observationId: inserted.data.id, expectedRowVersion: phase2.expectedRowVersion, changes: phase2.changes, identity: phase2.identity,
+  }, { mutationId: phase2.mutationId })
+  return { marker, id: inserted.data.id, outcome }
+}
+const NBIC = { source_system: 'nbic', namespace: 'nortaxa_taxon_id', external_id: '53482', raw_external_id: 'NBIC:53482' }
+
+const applied = await create(NBIC, 992501)
+assert.deepEqual([applied.outcome.kind, applied.outcome.status, applied.outcome.identityOutcome], ['saved', 'updated', 'applied'], JSON.stringify(applied.outcome))
+assert.equal(phase2UnitsState(applied.marker, applied.outcome.row), 'phase2', JSON.stringify(applied.outcome.row))
+assert.equal(applied.outcome.row.species_guess, 'Amanita muscaria')
+assert.equal(applied.outcome.row.row_version, 2)
+assert.deepEqual(classifyFoundRow(applied.marker, applied.outcome.row), { action: 'settle_phase2' })
+const receipt = await settleSaveAttempt(client, applied.id, applied.marker.phase2.mutationId)
+assert.deepEqual([receipt.kind, receipt.original?.status], ['saved', 'updated'])
+step('queue create: phase 2 writes exactly the predicted units; its settle finds the receipt')
+
+const preserved = await create(NBIC, 992509)
+assert.deepEqual([preserved.outcome.kind, preserved.outcome.identityOutcome], ['saved', 'preserved_unresolved'], JSON.stringify(preserved.outcome))
+assert.equal(phase2UnitsState(preserved.marker, preserved.outcome.row), 'phase2', 'the fallback image')
+assert.equal(preserved.outcome.row.taxon_identity_state, 'external_unresolved')
+step('queue create: a concept outside the release keeps the provider tuple')
+
+const refused = await create({ source_system: 'sporely', namespace: 'sporely_taxon_id', external_id: '992509', raw_external_id: null }, 992509, { fallback: false })
+assert.deepEqual([refused.outcome.kind, refused.outcome.reason], ['refused', 'not_in_release'], JSON.stringify(refused.outcome))
+const after = await client.from('observations').select('*').eq('id', refused.id).single()
+assert.equal(phase2UnitsState(refused.marker, after.data), 'phase1', 'a refused phase 2 leaves no half of an identity')
+assert.equal(after.data.row_version, 1)
+step('queue create: a refused phase 2 writes nothing')
 
 const { execSync } = await import('node:child_process')
 execSync(FILL_BUDGET_CMD, { stdio: 'inherit' })

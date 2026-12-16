@@ -18,6 +18,7 @@ import {
   hasActiveSyncPass,
   isImageTooLargeForPlanError,
   isPrivacySlotLimitError,
+  recreateQueuedObservation,
   triggerSync,
 } from '../sync-queue.js'
 import { openFindDetail } from './find_detail.js'
@@ -2808,6 +2809,7 @@ function _pendingStatusText(obs) {
     case 'retrying':
       return obs._syncErrorMessage ? `${t('finds.pendingRetrying')}: ${obs._syncErrorMessage}` : t('finds.pendingRetrying')
     case 'blocked':
+      if (obs._syncErrorCode === 'create_uncertain') return t('finds.pendingCreateUncertain')
       if (obs._syncBlockedReason) return obs._syncBlockedReason
       if (obs._blockedReason) return obs._blockedReason
       if (obs._syncErrorCode === 'privacy_slot_limit' || isPrivacySlotLimitError(obs._syncErrorMessage)) return PRIVACY_SLOT_LIMIT_USER_MESSAGE
@@ -2820,7 +2822,15 @@ function _pendingStatusText(obs) {
 
 function _deleteQueueBtn(obs) {
   if (!obs._pendingSync) return ''
-  return `<button class="find-card-delete-btn" data-delete-id="${_esc(obs.id)}">` +
+  // An upload whose first attempt has an unknown outcome and whose find is
+  // not in the cloud: the user chooses to upload it again (D0 §10).
+  const again = obs._syncStage === 'blocked' && obs._syncErrorCode === 'create_uncertain'
+    ? `<button class="find-card-delete-btn find-card-retry-btn" data-recreate-id="${_esc(obs.id)}" title="${_esc(t('finds.uploadAgain'))}" aria-label="${_esc(t('finds.uploadAgain'))}">` +
+      `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">` +
+      `<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>` +
+      `</svg></button>`
+    : ''
+  return again + `<button class="find-card-delete-btn" data-delete-id="${_esc(obs.id)}">` +
     `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">` +
     `<polyline points="3 6 5 6 21 6"/>` +
     `<path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>` +
@@ -2829,7 +2839,18 @@ function _deleteQueueBtn(obs) {
     `</svg></button>`
 }
 
+export const _pendingStatusTextForTests = obs => _pendingStatusText(obs)
+export const _queuedCardButtonsForTests = obs => _deleteQueueBtn(obs)
+
 function _wireDeleteButtons(root) {
+  root.querySelectorAll('.find-card-retry-btn[data-recreate-id]').forEach(btn => {
+    btn.addEventListener('click', async e => {
+      e.stopPropagation()
+      _pendingScrollRestore = document.getElementById('screen-finds')?.scrollTop ?? null
+      await recreateQueuedObservation(btn.dataset.recreateId)
+      loadFinds()
+    })
+  })
   root.querySelectorAll('.find-card-delete-btn[data-delete-id]').forEach(btn => {
     btn.addEventListener('click', async e => {
       e.stopPropagation()

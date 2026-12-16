@@ -205,53 +205,22 @@ test('sync queue repair path preserves resolved geography on observation inserts
   assert.match(source, /\.\.\.normalizeObservationGeography\(observationPayload\)/)
 })
 
-test('sync queue keeps old records compatible and persists new taxonomy identity after insert', () => {
+test('sync queue freezes the create marker before the insert and writes the identity in phase 2', () => {
   const source = fs.readFileSync(new URL('./sync-queue.js', import.meta.url), 'utf8')
   const extractIndex = indexOfAnchor(source, 'takeQueuedTaxonomySelection(observationPayload)', './sync-queue.js')
-  const insertIndex = indexOfAnchor(
-    source,
-    "supabase.from('observations').insert(repairedPayload)",
-    './sync-queue.js',
-  )
-  // Taxonomy-v2 closeout Stage 2 Part B renamed this call: the queue now goes
-  // through `_persistQueuedTaxonomyIdentity`, which resolves a preserved
-  // external identifier and writes identity + provenance atomically. The
-  // ordering property this test guards — identity is persisted AFTER the
-  // observation insert — is unchanged.
-  const persistIndex = indexOfAnchor(
-    source,
-    '_persistQueuedTaxonomyIdentity(obsId, target, { resolveExternal: async selection => selection })',
-    './sync-queue.js',
-  )
-
-  assert.ok(insertIndex > extractIndex)
-  assert.ok(persistIndex > insertIndex)
-  assert.match(source, /if \(queuedTaxonomySelection\) \{/)
-
-  // The queue must not hand an unresolved external selection straight to the
-  // narrow selected-taxon RPC: that returns false without persisting the
-  // (source_system, namespace, external_id) tuple, and the queue used to
-  // ignore the result, silently dropping the provider's identifier. The
-  // helper's collaborators are injectable for testing, so assert on the
-  // defaults it binds rather than on the call sites.
-  assert.match(source, /persistAtomic = deps\.persistAtomic \|\| persistObservationIdentification/)
-  assert.match(source, /resolveExternal = deps\.resolveExternal \|\| resolveExternalTaxonomySelection/)
-
-  // An unavailable atomic writer must NOT return normally for a selection
-  // carrying external provenance: `_finalizeSyncedQueueItem` confirms only
-  // observation and media, so returning would delete the queue item and lose
-  // the tuple. Throwing routes it into the retryable path instead.
-  assert.match(source, /if \(_selectionHasExternalProvenance\(resolved\)\) \{/)
-  const provenanceGuardIndex = indexOfAnchor(
-    source, 'if (_selectionHasExternalProvenance(resolved)) {', './sync-queue.js',
-  )
-  const narrowFallbackIndex = indexOfAnchor(
-    source, 'await persistNarrow(observationId, resolved)', './sync-queue.js',
-  )
-  assert.ok(
-    narrowFallbackIndex > provenanceGuardIndex,
-    'the narrow-RPC fallback must be reachable only after the external-provenance guard',
-  )
+  const loop = source.slice(extractIndex)
+  // D0 §10: the marker (both phases) is persisted before anything is sent,
+  // the INSERT sends its frozen phase 1, and the identity is written only by
+  // phase 2 through save_observation, after the observation exists.
+  const freezeIndex = indexOfAnchor(loop, '_freezeCreateMarker(item, repairedPayload, queuedTaxonomySelection)', './sync-queue.js')
+  const insertIndex = indexOfAnchor(loop, "supabase.from('observations').insert(marker.phase1)", './sync-queue.js')
+  const phase2Index = indexOfAnchor(loop, '_runCreatePhase2(item.id, obsId, marker, authUserId)', './sync-queue.js')
+  assert.ok(freezeIndex < insertIndex)
+  assert.ok(insertIndex < phase2Index)
+  // No identity RPC other than save_observation remains in the queue.
+  assert.equal(source.includes('set_observation_identification_v2'), false)
+  assert.equal(source.includes('persistObservationIdentification'), false)
+  assert.equal(source.includes('persistObservationTaxonomySelection'), false)
 })
 
 test('find_detail direct upload reserves row before upload', () => {

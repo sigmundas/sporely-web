@@ -2300,6 +2300,7 @@ html, body {
 }
 .find-card-delete-btn:hover, .find-card-delete-btn:active { opacity: 1; }
 .find-card-delete-btn svg { width: 16px; height: 16px; stroke: currentColor; }
+.find-card-retry-btn { color: var(--green-accent); }
 .find-card--two {
   border-radius: 14px;
   padding: 10px;

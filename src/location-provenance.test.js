@@ -1,7 +1,6 @@
 import test, { afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import vm from 'node:vm'
 
 import { state } from './state.js'
 import {
@@ -375,60 +374,15 @@ test('outcomes are not recorded outside a capture session', async () => {
 
 const queueSource = fs.readFileSync(new URL('./sync-queue.js', import.meta.url), 'utf8')
 
-function _queueFunction(name) {
-  const start = queueSource.search(new RegExp(`^(?:export )?(?:async )?function ${name}\\(`, 'm'))
-  assert.ok(start >= 0, `Missing production function ${name}`)
-  return queueSource.slice(start, queueSource.indexOf('\n}', start) + 2)
-}
-
-function _queueInsertRuntime(responses) {
-  const inserts = []
-  const context = vm.createContext({
-    console: { warn() {} },
-    isMissingLocationProvenanceError,
-    withoutLocationProvenance,
-    supabase: {
-      from(table) {
-        assert.equal(table, 'observations')
-        return {
-          insert(payload) {
-            inserts.push(structuredClone(payload))
-            const response = responses[inserts.length - 1]
-            return { select: () => ({ single: async () => response }) }
-          },
-        }
-      },
-    },
-  })
-  vm.runInContext(_queueFunction('_retryObservationInsertWithoutProvenance'), context)
-  return { context, inserts }
-}
-
-test('queue sanitizes provenance before the single observation insert', () => {
+test('queue sanitizes provenance before the frozen create marker and its single insert', () => {
+  // The INSERT sends the frozen marker's phase 1 (D0 §10): the pair is
+  // sanitized before the marker is built, and the INSERT is never retried
+  // with another payload.
   const sanitizeAt = queueSource.indexOf('sanitizeQueuedLocationProvenance(repairedPayload)')
-  const insertAt = queueSource.indexOf("supabase.from('observations').insert(repairedPayload)")
-  assert.ok(sanitizeAt > 0 && insertAt > sanitizeAt)
-})
-
-test('queue retries without the pair only when the target lacks the provenance columns', async () => {
-  const payload = { gps_latitude: 1, gps_longitude: 2, location_source: 'device_gps', location_status: 'acquired' }
-  const missing = { code: 'PGRST204', message: "Could not find the 'location_source' column of 'observations'" }
-  const { context, inserts } = _queueInsertRuntime([{ data: { id: 5 }, error: null }])
-  const result = await context._retryObservationInsertWithoutProvenance(missing, null, payload)
-  assert.equal(result.data.id, 5)
-  assert.equal(result.error, null)
-  assert.deepEqual(inserts, [{ gps_latitude: 1, gps_longitude: 2 }])
-  assert.deepEqual(result.payload, { gps_latitude: 1, gps_longitude: 2 })
-
-  // A CHECK refusal (or success) is not retried and keeps the payload.
-  const check = { code: '23514', message: 'violates check constraint "observations_location_provenance_check"' }
-  const second = _queueInsertRuntime([])
-  const refused = await second.context._retryObservationInsertWithoutProvenance(check, null, payload)
-  assert.equal(refused.error, check)
-  assert.equal(second.inserts.length, 0)
-  const ok = await second.context._retryObservationInsertWithoutProvenance(null, { id: 9 }, payload)
-  assert.equal(ok.payload, payload)
-  assert.equal(second.inserts.length, 0)
+  const freezeAt = queueSource.indexOf('_freezeCreateMarker(item, repairedPayload, queuedTaxonomySelection)')
+  const insertAt = queueSource.indexOf("supabase.from('observations').insert(marker.phase1)")
+  assert.ok(sanitizeAt > 0 && freezeAt > sanitizeAt && insertAt > freezeAt)
+  assert.equal(queueSource.indexOf('withoutLocationProvenance'), -1, 'no insert retry without the pair')
 })
 
 // Stale continuations must change neither the session outcome nor the

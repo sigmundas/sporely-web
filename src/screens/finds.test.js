@@ -49,13 +49,15 @@ import {
   _scheduleFindsSearchReload,
   _selectFindsDropdownValue,
   _setFindsIntersectionObserverForTests,
+  _pendingStatusTextForTests,
+  _queuedCardButtonsForTests,
 } from './finds.js'
 import { loadDetailObservation } from './find_detail.js'
 import { resetObservationIdentificationsTableAvailabilityForTests } from '../ai-identification.js'
 import { state } from '../state.js'
 import { AUTH_STATE, getAuthState, setAuthState } from '../auth-state.js'
 import { supabase } from '../supabase.js'
-import { formatDate, formatTime, getLocale, setLocale } from '../i18n.js'
+import { formatDate, formatTime, getLocale, setLocale, t } from '../i18n.js'
 
 function makeClassList(initial = []) {
   const values = new Set(initial)
@@ -5001,4 +5003,20 @@ test('card names escape owner-entered observation text', () => {
 test('species tiles escape the observation name', () => {
   const source = readFileSync(new URL('./finds.js', import.meta.url), 'utf8')
   assert.match(source, /<div class="find-tile-name">\$\{obs\.uncertain \? '\? ' : ''\}\$\{_esc\(name\)\}<\/div>/)
+})
+
+test('a create-uncertain queued find says so and offers Upload again beside Delete; other blocked finds do not', () => {
+  const uncertain = { id: 'queued-7', _pendingSync: true, _syncStage: 'blocked', _syncErrorCode: 'create_uncertain',
+    _syncBlockedReason: 'server text' }
+  assert.equal(_pendingStatusTextForTests(uncertain), t('finds.pendingCreateUncertain'))
+  const buttons = _queuedCardButtonsForTests(uncertain)
+  assert.match(buttons, /data-recreate-id="queued-7"/)
+  assert.match(buttons, /data-delete-id="queued-7"/)
+  assert.ok(buttons.indexOf('data-recreate-id') < buttons.indexOf('data-delete-id'))
+  assert.match(buttons, new RegExp(`aria-label="${t('finds.uploadAgain')}"`))
+
+  const other = { ...uncertain, _syncErrorCode: 'sync_identity_conflict' }
+  assert.equal(_pendingStatusTextForTests(other), 'server text')
+  assert.doesNotMatch(_queuedCardButtonsForTests(other), /data-recreate-id/)
+  assert.doesNotMatch(_queuedCardButtonsForTests({ ...uncertain, _syncStage: 'retrying' }), /data-recreate-id/)
 })
