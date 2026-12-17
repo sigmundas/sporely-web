@@ -156,7 +156,8 @@ op() {
     claim2) echo "$as_service SELECT 'claim2-status', public.claim_tombstoned_image_purge(gen_random_uuid(), $(fx $k t))->>'status'; RESET ROLE;" ;;
     restore) echo "$as_owner UPDATE public.observation_images SET deleted_at = NULL WHERE id = $(fx $k t); RESET ROLE;" ;;
     patch_same) echo "$as_owner UPDATE public.observation_images SET storage_path = '$d/f_n0nce.webp' WHERE id = $(fx $k i1); RESET ROLE;" ;;
-    visibility) echo "$as_owner UPDATE public.observations SET visibility = 'private' WHERE id = $(fx $k o1); RESET ROLE;" ;;
+    # Through save_observation: D5 (20261217120000) revoked the direct PATCH.
+    visibility) echo "$as_owner SELECT 'vis-status', public.save_observation($(fx $k o1), (SELECT row_version FROM public.observations WHERE id = $(fx $k o1)), gen_random_uuid(), '{\"visibility\": \"private\"}', NULL, NULL)->>'status'; RESET ROLE;" ;;
     touch_paused) echo "SET LOCAL test_barriers.pause = 'on'; $as_owner UPDATE public.observation_images SET notes = 'touched' WHERE id = $(fx $k i1); RESET ROLE;" ;;
     # Cross-row attachments of a family key ($d/thumb_f.webp or $d/thumb_t.webp).
     att_img_storage) echo "$as_owner UPDATE public.observation_images SET storage_path = '$d/thumb_${3:-f}.webp' WHERE id = $(fx $k i2); RESET ROLE;" ;;
@@ -240,10 +241,12 @@ echo "ok case 1: PATCH then release -> row_changed, no registry row"
 # --- Case 2: release vs the visibility cascade (observation -> lock 42 -> images).
 k=$((k+1)); seed $k; race $k release visibility lock
 out_has $k "rel-status|released" a
+out_has $k "vis-status|updated" b
 [ "$(q "select visibility from public.observations where id=$(fx $k o1)")" = private ] || fail "case 2a"
 echo "ok case 2: release then visibility cascade"
 k=$((k+1)); seed $k; race $k visibility release lock
 out_has $k "rel-status|released" b
+out_has $k "vis-status|updated" a
 echo "ok case 2: visibility cascade then release"
 
 # --- Case 3: image PATCH paused between the image update and the child touch,

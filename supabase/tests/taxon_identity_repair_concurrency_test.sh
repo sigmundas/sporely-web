@@ -129,7 +129,12 @@ P > /tmp/repair_race_s1.log 2>&1 <<SQL &
 BEGIN;
 SELECT set_config('request.jwt.claims', json_build_object('sub','$OWNER','role','authenticated')::text, true);
 SET LOCAL ROLE authenticated;
-SELECT public.set_observation_selected_taxon_v2(953000002, $Z);
+-- Through save_observation: D5 (20261217120000) revoked the old RPC from clients.
+SELECT 'save-status', public.save_observation(953000002,
+  (SELECT row_version FROM public.observations WHERE id = 953000002), gen_random_uuid(),
+  '{"red_list_category": null, "red_list_categories_json": null}',
+  json_build_object('action','set_sporely','genus','Fixtura','species','epsilon','common_name',NULL,'sporely_taxon_id',$Z)::jsonb,
+  NULL)->>'status';
 RESET ROLE;
 UPDATE public.observations SET notes = 'edited concurrently' WHERE id = 953000004;
 SELECT 'repair-race-s1-holding', pg_sleep(6);
@@ -157,6 +162,7 @@ done
 wait "$S1_PID" || { cat /tmp/repair_race_s1.log; fail "owner session failed"; }
 wait "$S2_PID" || { cat /tmp/repair_race_s2.log; fail "apply failed"; }
 ! grep -q "40P01\|deadlock" /tmp/repair_race_s1.log /tmp/repair_race_s2.log || fail "deadlock detected"
+grep -q "^save-status|updated$" /tmp/repair_race_s1.log || { cat /tmp/repair_race_s1.log; fail "the owner save did not update"; }
 
 [ "$(P -c "select taxon_identity_state from public.observations where id = 953000001")" = sporely_v2 ] || fail "A not promoted"
 [ "$(P -c "select taxon_identity_state from public.observations where id = 953000003")" = sporely_v2 ] || fail "A2 not promoted"

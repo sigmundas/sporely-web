@@ -27,6 +27,17 @@
 
 BEGIN;
 
+
+-- D5 (20261217120000_enforce_observation_save_rpc.sql) revokes table UPDATE
+-- on public.observations (except the cover pair) and EXECUTE on the old
+-- observation writers from client roles. The legacy paths this file pins stay
+-- installed, their guards still run for service_role and definer writes, and
+-- a D5 rollback restores them, so the file restores the pre-D5 grants inside
+-- its own rolled-back transaction. The enforced state is covered by
+-- observation_save_enforcement_test.sql.
+GRANT UPDATE ON TABLE public.observations TO authenticated;
+GRANT EXECUTE ON FUNCTION public.set_observation_location(bigint, double precision, double precision, real, real, text, text) TO authenticated;
+
 CREATE EXTENSION IF NOT EXISTS pgtap WITH SCHEMA extensions;
 
 SELECT plan(43);
@@ -35,8 +46,11 @@ SELECT plan(43);
 -- Migration left the table empty (checked before any test write).
 -- ---------------------------------------------------------------
 
-SELECT is((SELECT count(*)::int FROM private.sync_client_write_block), 0,
-  'the migration inserted no rows into private.sync_client_write_block');
+-- 20261014120000 created the table empty. The only rows a migration adds
+-- are D5's (20261217120000): the released desktops that predate D3.
+SELECT is((SELECT count(*)::int FROM private.sync_client_write_block
+            WHERE reason NOT LIKE 'D5 (20261217120000):%'), 0,
+  'no migration but D5 inserted rows into private.sync_client_write_block');
 
 -- ---------------------------------------------------------------
 -- Shape and privileges.

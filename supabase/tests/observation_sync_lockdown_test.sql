@@ -42,6 +42,19 @@
 -- supabase_db container (as documented in other pgTAP-style tests in
 -- this directory).
 
+-- One transaction, rolled back: the D5 grant fixture below never outlives
+-- the file, also when it is run on its own with psql -f.
+BEGIN;
+
+-- D5 (20261217120000_enforce_observation_save_rpc.sql) revokes table UPDATE
+-- on public.observations (except the cover pair) and EXECUTE on the old
+-- observation writers from client roles. The legacy paths this file pins stay
+-- installed, their guards still run for service_role and definer writes, and
+-- a D5 rollback restores them, so the file restores the pre-D5 grants inside
+-- its own rolled-back transaction. The enforced state is covered by
+-- observation_save_enforcement_test.sql.
+GRANT UPDATE ON TABLE public.observations TO authenticated;
+
 DO $$
 DECLARE
   owner_id    uuid := '00000000-0000-4000-8000-00000000bb01';
@@ -1050,3 +1063,5 @@ BEGIN
 
   RAISE NOTICE 'observation_sync_lockdown_test: OK';
 END $$;
+
+ROLLBACK;

@@ -2,6 +2,19 @@
 
 BEGIN;
 
+
+-- D5 (20261217120000_enforce_observation_save_rpc.sql) revokes table UPDATE
+-- on public.observations (except the cover pair) and EXECUTE on the old
+-- observation writers from client roles. The legacy paths this file pins stay
+-- installed, their guards still run for service_role and definer writes, and
+-- a D5 rollback restores them, so the file restores the pre-D5 grants inside
+-- its own rolled-back transaction. The enforced state is covered by
+-- observation_save_enforcement_test.sql.
+GRANT UPDATE ON TABLE public.observations TO authenticated;
+REVOKE EXECUTE ON FUNCTION public.set_observation_selected_taxon_v2(bigint, bigint) FROM service_role;
+GRANT EXECUTE ON FUNCTION public.set_observation_selected_taxon_v2(bigint, bigint) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.set_observation_selected_taxon_v2(bigint, bigint) TO service_role;
+
 DO $$
 DECLARE
   v_owner_id constant uuid := '00000000-0000-4000-8000-00000000cc01';

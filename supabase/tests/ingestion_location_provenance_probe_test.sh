@@ -2,7 +2,7 @@
 # Test of supabase/ingestion-location-provenance-probe.sql: the applied and
 # absent assertions pass on a correct target and fail on each tampered one.
 #
-# Expected output: eleven "ok" lines, then PASS.
+# Expected output: twelve "ok" lines, then PASS.
 #
 # Each case feeds the real probe to psql after a prefix that opens an outer
 # transaction and adds a fixture or a defect. The probe's own BEGIN then only
@@ -81,6 +81,10 @@ TRUNCATE public.observation_images CASCADE;" \
   'ilp_probe: access check failed'
 check anon-rpc-grant fail applied "$FIXTURE
 GRANT EXECUTE ON FUNCTION public.set_observation_location(bigint,double precision,double precision,real,real,text,text) TO anon;" \
+  'ilp_probe: readiness failed'
+# D5 (20261217120000) revoked the RPC from authenticated: a re-grant is a defect.
+check d5-authenticated-rpc-grant fail applied "$FIXTURE
+GRANT EXECUTE ON FUNCTION public.set_observation_location(bigint,double precision,double precision,real,real,text,text) TO authenticated;" \
   'ilp_probe: readiness failed'
 check exposing-view fail applied "$FIXTURE
 CREATE VIEW public.ilp_probe_negative AS SELECT id, location_source FROM public.observations;" \

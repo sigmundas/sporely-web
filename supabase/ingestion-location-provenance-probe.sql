@@ -21,6 +21,9 @@
 --
 -- Test: supabase/tests/ingestion_location_provenance_probe_test.sh.
 --
+-- After D5 (20261217120000_enforce_observation_save_rpc.sql) authenticated
+-- must NOT execute set_observation_location; before it, it must.
+--
 -- Output: booleans, integers, enum labels, migration versions and the names of
 -- catalog objects. Never a row id, user id, coordinate, storage key or row
 -- timestamp. One READ ONLY transaction that ends in ROLLBACK: it writes
@@ -59,7 +62,11 @@ WITH
       EXISTS (
         SELECT 1 FROM supabase_migrations.schema_migrations WHERE version = '20261012105630'
       ) AS recorded,
-      (SELECT max(version) FROM supabase_migrations.schema_migrations) AS latest
+      (SELECT max(version) FROM supabase_migrations.schema_migrations) AS latest,
+      -- D5 (20261217120000) revokes the RPC from authenticated on purpose.
+      EXISTS (
+        SELECT 1 FROM supabase_migrations.schema_migrations WHERE version = '20261217120000'
+      ) AS d5_enforced
   ),
   cols AS (
     SELECT
@@ -170,7 +177,7 @@ WITH
           AND prorettype = 'pg_catalog.int8'::pg_catalog.regtype
       ) AS rpc_invoker_shape,
       coalesce(
-        pg_catalog.has_function_privilege('authenticated', (SELECT oid FROM rpc), 'EXECUTE')
+        pg_catalog.has_function_privilege('authenticated', (SELECT oid FROM rpc), 'EXECUTE') <> m.d5_enforced
         AND NOT pg_catalog.has_function_privilege('anon', (SELECT oid FROM rpc), 'EXECUTE')
         AND NOT pg_catalog.has_function_privilege('service_role', (SELECT oid FROM rpc), 'EXECUTE')
         AND NOT rpc_public.execute,
