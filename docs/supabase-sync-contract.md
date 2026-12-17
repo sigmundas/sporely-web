@@ -1006,6 +1006,33 @@ direct writes and their own baselines until D6.
   save at version 1 writes them (D0 §10). A keyed row exactly as the INSERT
   left it (version 1, identity and assessment empty) is adopted after a
   lost answer.
+  <!-- D3 create marker (D0 §10), desktop: begin -->
+  **Create marker (desktop).** Before the INSERT is sent the desktop
+  persists a frozen create marker (`observation_sync_create_markers`): the
+  exact INSERT payload and, for a two-phase create, the phase-2 request with
+  its mutation id. The INSERT is sent once: the shared HTTP helper's
+  transport retry does not apply to it and no sync sends it again. After an
+  ambiguous answer, and on every sync while the marker is outstanding, the
+  row is looked up by owner and `sync_key` and compared with the marker,
+  never with the current local row: one phase found as sent is adopted as
+  settled; two phases at version 1 as phase 1 left them are adopted and
+  phase 2 is delivered with the frozen id; the phase-2 values present settle
+  the frozen id first (`settle_save_attempt`) and the row it returns is
+  rechecked and adopted; anything else is a review (unless the local row now
+  equals the found row: converged). A marker frozen under another account is
+  never judged under this one.
+  The row is never PATCHed. Nothing found makes the create **uncertain**: the
+  row stays unlinked and blocked (`sync_error_code = create_uncertain`) until
+  the user chooses Upload again in the Sync log (a new INSERT with the same
+  key) or a later lookup finds the row. A failed lookup decides nothing. The
+  link ends the marker and hands phase 2 over as the row's attempt in one
+  transaction; phase 2 runs automatically only against version 1, and a
+  phase 2 never delivered is dropped unsent when the row moved or the user
+  changed its units (with its units empty above version 1: an identity
+  review no automatic save decides). A `23505` answer proves the marker's own INSERT did not
+  run, so it keeps the pre-marker adoption against the local row, as do rows
+  created by older builds (they have no marker).
+  <!-- D3 create marker (D0 §10), desktop: end -->
 - **Pull.** A linked row is a candidate when its `row_version` differs from
   the baseline's (or either is unknown), or the child-change cursor names
   it. `updated_at` is no longer compared with the local `synced_at`.
@@ -1057,6 +1084,52 @@ direct writes and their own baselines until D6.
   the attempt (also after a resend or settle): the visibility unit is
   reviewed with the audience found, and the same edit is never sent again
   automatically (a new visibility edit is a new attempt).
+
+<!-- BEGIN privacy ordering (D3, owner decision 2026-12-17; sporely-py branch claude/d3-privacy-ordering) -->
+- **Privacy narrowing comes first (owner decision 2026-12-17).** This
+  paragraph overrides "Media operations run first" above, and extends
+  "Visibility narrowing under review" beyond Case F.
+  *Resolution order:* when a resolution's choices send a `visibility`
+  strictly narrower than the cloud audience it read (public > friends >
+  private), the order is (1) a save of `visibility` alone at the version
+  the resolution read, (2) the media operations (images, image metadata,
+  measurements, the public spore mosaic), (3) one save of every other field
+  choice at the version the narrowing returned. The narrowing is
+  acknowledged for the visibility unit alone (no baseline, the review stays
+  open until step 3 ends it). Media runs only after `updated` or
+  `no_change`; on `conflict` (the user reopens), a quota refusal (the row is
+  blocked), a 429 or the owner's save pause (the attempt waits), or no
+  answer (the next sync settles the attempt, never resends it) the
+  resolution stops before any media write, and so does a replay whose
+  current row moved after the narrowing. The user's choice authorizes it:
+  no recorded edit is needed and an earlier stopped narrowing does not hold
+  it back; a choice of the gate's automatic plan does not (it needs the
+  recorded edit and never restarts a stopped or landed narrowing). A
+  resolution that leaves a narrower local visibility undecided writes
+  nothing. A local edit between the resolution's reads, or during the
+  narrowing, refuses it before media. A partial plan's retry accepts its
+  own landed narrowing (the `narrow_visibility` operation) instead of
+  reading it as drift. A widening, or a cloud visibility the user chose,
+  keeps the order media, then one save.
+  *Push under review (finding P1):* in every review state of the push (a
+  field or media conflict found by the preflight, a unit conflict, an
+  unread review or a no-baseline review found by the save's classifier,
+  and Case F), a recorded, strictly narrower visibility edit is saved as
+  `visibility` alone at the version that classification read, with the
+  Case F rules above (landing ends it for the edit; `conflict` or a quota
+  refusal stops it; no other unit is decided or baselined). An outstanding
+  attempt of the row is resolved first, and a 429 or the owner's save
+  pause holds the narrowing like any save (reported as the pause). A review
+  that followed a sent save (a reused mutation id, a receipt without its
+  image) does not narrow in the same sync. A later review of the visibility
+  unit keeps the narrowing's terminal record. The no-baseline adoption of a
+  compatible identity never adopts the cloud's visibility.
+  *Repair passes:* measurement and spore-summary reconciliation leave an
+  observation's children alone while a narrower audience may not be in the
+  cloud yet (an outstanding save, a local visibility narrower than the
+  stored baseline's, or an open review without a baseline).
+<!-- END privacy ordering -->
+
 - **Guesses and refusals.** `species_guess` is never sent; a guess the
   desktop changed is not overwritten when the cloud's identity is applied,
   and a guess both sides changed keeps the identity review open until a
