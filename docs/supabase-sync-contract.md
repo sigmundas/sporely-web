@@ -935,21 +935,55 @@ Canonical desktop image states are `NONE`, `UPLOADED`, `DELETE_PENDING`, and `DE
 
 ## Version-checked observation saves (`save_observation`, sync-integrity D1)
 
-**Status (2026-12-16).** Keep the columns apart: what the server can do is
-not what released clients do.
+**Status (D4a, 2026-12-17).** Keep the columns apart: what the server can
+do is not what every client does. This table states the production state
+after D4a, the server and web/Android release of the sync-integrity rollout
+(owner decision 2026-12-17: D4 is split into D4a, server and web/Android,
+and a later desktop release). D4a is owner-gated, one approved operation at
+a time; until its server step has run in production, the server column
+reads "implemented, not deployed".
 
-| | Server capability | Used by released clients | Unreleased client work |
-|---|---|---|---|
-| `observations.row_version` | implemented (sporely-web `20261214120000`), **not deployed**; production rollout is D4 (owner-gated) | none; no released client reads it | desktop D3 (sporely-py PR #125) reads it on every observation read |
-| `public.save_observation(p_observation_id, p_expected_row_version, p_mutation_id, p_changes, p_identity, p_location)` | implemented, not deployed | none | desktop D3 (push of a linked observation's own fields; create phase 2); web D2 (sporely-web PR #97) |
-| `public.settle_save_attempt(p_observation_id, p_mutation_id)` | implemented, not deployed | none | desktop D3 (unknown outcomes) |
-| `public.get_active_taxonomy_release()` | implemented, not deployed | none |
-| Hourly receipt-image purge and its admin warnings (`20261214130000`) | implemented, not deployed | not client-visible |
-| Direct observation PATCH/POST and the identification and location RPCs described elsewhere in this contract | unchanged | **yes**: every released desktop and web build |
+| | Server (after D4a) | Desktop v1.0.1 (released; stays in use after D4a) | Web and Android (D2, released by D4a) | Desktop D3 (pending a later desktop release) |
+|---|---|---|---|---|
+| `observations.row_version` | deployed by D4a (sporely-web `20261214120000`) | never reads it; the trigger moves it on every content change v1.0.1 writes | reads it on every observation it edits | reads it on every observation read |
+| `public.save_observation(p_observation_id, p_expected_row_version, p_mutation_id, p_changes, p_identity, p_location)` | deployed by D4a | never calls it | every find-detail save, the AI selection, a map pick, and the queue's creation phase 2 | push of a linked observation's own fields; creation phase 2 |
+| `public.settle_save_attempt(p_observation_id, p_mutation_id)` | deployed by D4a | never calls it | the queue's phase 2 after an unknown outcome | unknown outcomes |
+| `public.get_active_taxonomy_release()` | deployed by D4a | not used | not used | used |
+| Hourly receipt-image purge and its admin warnings (`20261214130000`) | deployed by D4a | not client-visible | not client-visible | not client-visible |
+| Direct observation PATCH/POST and the identification and location RPCs described elsewhere in this contract | unchanged, still granted until D5 | **yes**: every write | only the creation INSERT, the observation DELETE and the lead-image cover keys (not versioned) | only the creation INSERT, the deletion and the cover keys |
 
-Released clients keep the direct-write contract until they move: the web in
-D2, the desktop in D3. Direct writes stay allowed until D5 (owner-gated
-enforcement). A client may call the RPC only against a server that has it.
+Clients keep the direct-write contract until they move: the web and Android
+moved in D2 (released by D4a); the desktop moves in D3, which is not part of
+D4a. Direct writes stay allowed until D5 (owner-gated enforcement), and D5
+must wait until desktop v1.0.1 is no longer in use: revoking them would stop
+every v1.0.1 upload. A client may call the RPC only against a server that
+has it.
+
+**Release state after D4a.** Everywhere in this document, text marked D3
+(or "the D3 desktop") specifies the pending desktop release; so do the
+sections marked B2 and C1, which are on sporely-py `main` and ship with that
+release. No released desktop does any of it. Desktop v1.0.1 follows the text
+marked "released desktop" or "released client". Where a rule states only
+the D3 behaviour, v1.0.1 keeps the pre-D3 mechanism that "Removed (audit
+§8)" below lists: the whole-observation PATCH of a linked observation and
+the read-back that baselines it, the name in that PATCH followed by the
+identity RPC pair, the location RPC, the conflict plan's field withholding
+and final read, and the AI and Red List gap-fill. The desktop sections are
+expected to change with the desktop redesign (owner direction 2026-12-17)
+before that release. The synchronization risks that remain while v1.0.1 is
+in use, with their severity, mitigation and closing step, are listed in
+sporely-web `docs/deployments/2026-12-17-sync-integrity-d4a-rollout.md`,
+"Synchronization risks while desktop v1.0.1 remains in use". In short:
+- a v1.0.1 write carries no version, so it is last-writer-wins against a
+  web or Android save that lands between its read and its PATCH (audit
+  finding D1), and it baselines from a read after the write (D2); the D2
+  web and Android notice the newer version and never overwrite the
+  desktop, but the desktop can overwrite them;
+- v1.0.1 has no receipts and no attempt record: a lost answer is resent
+  (a creation by the same POST, adopted by `sync_key` on `23505`);
+- v1.0.1's name and identity are two writes (W2), and a privacy narrowing
+  waits behind an open conflict review except in Case F (P1);
+- photos and measurements are not versioned for any client until D6.
 The normative text is sporely-py
 `docs/plans/active/2026-12-14-d0-save-observation-contract.md` (D0,
 revision 4.1); the rules below are its client-visible summary.
@@ -997,11 +1031,13 @@ revision 4.1); the rules below are its client-visible summary.
   cleared by the hourly purge. Backups keep a cleared image for as long as
   the backup itself is kept.
 
-### The desktop on `save_observation` (D3, unreleased)
+### The desktop on `save_observation` (D3, pending a later desktop release)
 
-The desktop build of sporely-py D3 (not released; it must not ship before
-D4 deploys the server) writes a linked observation's own fields only
-through `save_observation`. Child rows (images, measurements) keep their
+The desktop build of sporely-py D3 (not released, and not part of D4a; it
+ships in a later desktop release, never before D4a has deployed the server,
+and its text below may change with the desktop redesign before then) writes
+a linked observation's own fields only through `save_observation`. Desktop
+v1.0.1 does none of this (see "Release state after D4a" above). Child rows (images, measurements) keep their
 direct writes and their own baselines until D6.
 
 - **One save per observation and sync**, carrying only the units the user
@@ -1483,7 +1519,7 @@ desktop on `save_observation` (D3)"). What remains:
 
 The web find-detail page writes only what the user changed on the page
 (sync-integrity B1, 2026-12-14). Since D2 the change set below is one
-`save_observation` call (next section); the released web app before D4 sends
+`save_observation` call (next section); the released web app before D4a sends
 the same change set through the direct writes described at the end of this
 section.
 
@@ -1526,7 +1562,8 @@ section.
   even where they equal the loaded ones, so an assessment stored since the
   page loaded is not left beside the new name.
 
-Before D2 (the released web app until D4) the identification goes through
+Before D2 (the released web app until D4a, and Android builds older than
+the D4a release until they are updated) the identification goes through
 `set_observation_identification_v2`, the location through
 `set_observation_location`, and the scalar columns in one owner-filtered
 PATCH whose column-missing retries for older deployments drop only the
@@ -1547,7 +1584,8 @@ Open points, for the D0 decisions on taxon-dependent fields:
 
 Sync-integrity package D2 (sporely-web PR #97) sends the find-detail change
 set above, and the offline queue's creation, through `save_observation`. It
-reaches users only with D4, after `save_observation` is live in production.
+reaches users with D4a (the web deploy and the Android release), after
+`save_observation` is live in production.
 
 - **Find detail.** Save, the AI selection and the map pick each make one
   `save_observation` call against the `row_version` the page loaded: the B1
