@@ -34,6 +34,16 @@ Account deletion withdraws and anonymizes retained immutable history. Withdrawal
 hides catalogue discovery while previously frozen observation and Compare
 evidence continues to reproduce its exact revision.
 
+A personal copy of a shared contribution stores frozen provenance without the
+contributor: the served envelope minus `contributor` and the live
+`relationship_roles`, with `source_sha256` over its canonical JSON
+(sporely-web `20261002150000`, owner decision 2026-10-02). Copies made before
+still carry the contributor and remain valid; a new copy of the same revision
+recognises them. The desktop resolves the contributor for display live from
+`get_public_reference_contribution_v2` (cached per revision), showing a
+neutral label when unavailable; stop sharing, moderation and account deletion
+never invalidate a copy.
+
 Production shared-reference policy uses a one-minute fixed window, allowing a
 short burst up to 60 requests per authenticated user or 30 requests per
 anonymous trusted-edge IP/session. Unauthenticated requests without the trusted
@@ -111,7 +121,7 @@ Plain English comes first; technical terms are in parentheses.
 10. **Stable IDs define identity.** Match by IDs, not dates, filenames, file paths, species names, or sort order.
 11. **All clients share the same state meanings.** Desktop, web, Android, cloud functions, and media workers must distinguish active, measurement-only, broken, and deleted images consistently.
 12. **Identity repair is checkbox-independent.** A lost `cloud_id` is reconciled by `sync_key`; rows that predate keys use the one-time legacy recovery, which never writes to the matched row. Reconciliation happens regardless of the current gallery checkbox. Repair restores identity; it does not upload bytes. Recovery of identity for an unchecked image lets the byte gate correctly refuse re-uploads and lets a pending tombstone complete instead of creating a duplicate.
-13. **The legacy `artsobs_publish_excluded_image_ids_<obs>` setting is publication-only.** Its values must never automatically tombstone or otherwise remove cloud media. They may surface as audit hints in a later stage but never independently drive cloud-side change.
+13. **The legacy `artsobs_publish_excluded_image_ids_<obs>` setting is publication-only.** Its values must never automatically tombstone or otherwise remove cloud media. They may surface as audit hints in a later stage but never independently drive cloud-side change. Since 2026-11-15 desktop publishing no longer reads it either (see "External publication follows the cloud selection").
 14. **A partial remote collection is never authoritative remote state.** PostgREST (and any bounded API) can silently cap a response at the server row limit while returning HTTP 200. A truncated collection must never be used to conclude that rows are absent, to compute deletions, or to drive any diff against local state.
 15. **Bounded or paginated remote reads must be exhausted successfully before absence may be interpreted as deletion.** If any page fails, the whole read fails — the client must raise, not return the pages fetched so far. Absence of a row is meaningful only after a complete, successful paginated read of the relevant scope.
 16. **Incomplete remote data must never be stored as a sync snapshot.** The known-good baseline may only be persisted from a complete, successful remote read (and after all required child work succeeds). A snapshot recorded from truncated data poisons every future three-way comparison for that observation.
@@ -159,7 +169,8 @@ Plain English comes first; technical terms are in parentheses.
     persisted with the observation, is still displayed by its name, and must
     never render as unidentified. "Unidentified" is reserved for an observation
     that carries no name at all. Identity-provenance columns are never pushed as
-    ordinary observation fields; the guarded RPC stays the only identity channel.
+    ordinary observation fields; an identity write (the guarded RPCs, or the
+    identity operation of `save_observation`) stays the only identity channel.
 
     Namespace-lost integers are legacy/audit evidence only. Stripping a
     provider prefix (`NBIC:53482`) does not convert a scientific-name id into a
@@ -170,54 +181,54 @@ Plain English comes first; technical terms are in parentheses.
     When the desktop's proven identity was resolved from a non-Sporely
     provider identifier (`external_id_resolution` with a NorTaxa, Dyntaxa or
     Artsorakel tuple — including one a release name association resolves to
-    its COL primary) and the cloud's selected ID differs, the desktop writes it
-    through `set_observation_identification_v2` as `sporely_v2` with that
-    tuple and the verbatim `raw_external_id`, `p_write_name = false`: the
-    shape the web already writes for a resolved provider selection. The RPC
-    applies the same guards as `set_observation_selected_taxon_v2`. A picker
-    selection (a `sporely`-namespace tuple) carries no provider identifier and
-    still goes through `set_observation_selected_taxon_v2`; no tuple is
-    derived for it. When the cloud row it replaces holds a provider tuple, the
-    picker selection is written through `set_observation_identification_v2`
-    with its own `sporely`-namespace tuple instead, so the old provider id is
-    not left paired with the new species. A client that still changes the
-    selection through `set_observation_selected_taxon_v2` alone (older
-    desktops, the web's fallback) can leave such a stale tuple; a receiving
-    desktop then keeps it only as unverified, never as proof. A cloud row whose
-    selected ID already matches is not written, with one metadata-only
-    exception: when the desktop's identity is `external_id_resolution` with a
-    non-Sporely tuple and the cloud row was read with its tuple columns and
-    holds nothing there (all empty), the desktop adds its tuple through
-    `set_observation_identification_v2` with the same selected ID and
-    `p_write_name = false`. It never replaces an existing value, even a
-    partial one, and that includes a `sporely`-namespace tuple a picker
-    wrote: that is identification provenance too (owner decision
-    2026-11-02); keeping both awaits separate historical identification
-    evidence. A picker, unverified or
-    legacy identity never adds one; and once the tuple is there a resync
-    writes nothing. It runs only when the observation is pushed, so unchanged
-    observations are not swept. A `22023` refusal of that metadata write
-    leaves the row as it is (no unresolved fallback: the cloud's selection is
-    not cleared). Re-picking the same species over an unverified cloud
-    selection writes nothing, so the cloud keeps any provider tuple it held;
-    locally the picker selection replaces the kept unverified tuple, because
-    the single tuple slot beside a proven proof would read as verified. The
-    desktop's own provenance text and proof are not sent (the cloud has no
-    columns for them); a receiving desktop records its own verification.
+    its COL primary), the desktop sends it as the `set_sporely` identity
+    operation of `save_observation` with that tuple, the verbatim
+    `raw_external_id` and `fallback: 'external_unresolved'` (D0 §4.1, §4.2;
+    sporely-py `build_identity_operation`,
+    `utils/cloud_sync_impl/observation_save_push.py`). Every identity action
+    writes the whole identity unit, the name included, so a new selection
+    never leaves an old provider tuple beside a new species. When the cloud
+    row already holds the same concept with a provider tuple, the save
+    restates the cloud's tuple and never replaces it: that tuple is
+    identification provenance too, even a `sporely`-namespace one a picker
+    wrote (owner decision 2026-11-02); keeping both awaits separate
+    historical identification evidence. A cloud row that holds the same
+    concept and no tuple at all (read with its tuple columns, all empty)
+    receives the desktop's tuple once (`tuple_enrichment_due`), only for a
+    selection the desktop itself resolved from a non-Sporely provider
+    identifier; an `enrichment_refused` answer is recorded and not resent for
+    the same pair. A picker, unverified or legacy identity never adds one,
+    and once the tuple is there a resync writes nothing. The identity is
+    sent only when its unit changed against the baseline (or for that
+    enrichment), so unchanged observations are not swept. Re-picking the
+    same species over an unverified cloud selection writes nothing, so the
+    cloud keeps any provider tuple it held; locally the picker selection
+    replaces the kept unverified tuple, because the single tuple slot beside
+    a proven proof would read as verified. The desktop's own provenance text
+    and proof are not sent (the cloud has no columns for them); a receiving
+    desktop records its own verification. A released client that still
+    changes the selection through `set_observation_selected_taxon_v2` alone
+    can leave a stale tuple beside a new species; a receiving desktop then
+    keeps it only as unverified, never as proof.
 
     **A proven concept the cloud release lacks is preserved, not failed.** A
     client's installed release can hold concepts the scoped cloud release does
-    not (every NorTaxa-only concept). When the guarded RPC (either writer above)
-    refuses a proven identity with `22023` "missing from the active
-    taxonomy-v2 release", the client must not fail the observation's push.
-    If the identity carries a non-Sporely source tuple, the client preserves
-    it through `set_observation_identification_v2` as `external_unresolved`
-    with no `selected_sporely_taxon_id` and `p_write_name = false`, unless the
-    cloud row already holds that tuple. Otherwise the identity stays local.
-    The local proven identity is kept either way. Any other refusal still
-    fails the push. A later push of the row retries the guarded RPC, so the
-    concept binds once the cloud release contains it; the refusal itself
-    writes nothing.
+    not (every NorTaxa-only concept). For such a concept `save_observation`
+    takes one of three outcomes, in this order (D0 §4.2): where the cloud
+    row already holds that concept it leaves the identity unit unchanged
+    (`enrichment_refused`); otherwise, with a non-Sporely provider tuple and
+    the fallback in the request, it preserves the tuple as
+    `external_unresolved` with no `selected_sporely_taxon_id`, in the same
+    call (`preserved_unresolved`); otherwise it answers `refused` and writes
+    nothing. The client must not fail the observation's sync: after a
+    `refused` identity the rest of the save is sent at the same expected
+    version, and the name alone (a `clear` with the name) only where the
+    cloud holds no concept. The local proven identity is kept in every case,
+    and the desktop records the pair (D0 §4.3, see "Identity in change
+    detection", rule 1b). Released clients meet the same refusal as `22023`
+    "missing from the active taxonomy-v2 release" from the guarded RPCs, and
+    preserve a non-Sporely tuple through `set_observation_identification_v2`
+    as `external_unresolved`.
 
     **A cloud identity received on pull is kept, never proven by itself.** The
     server guarantees only that `selected_sporely_taxon_id` was in the active
@@ -228,7 +239,7 @@ Plain English comes first; technical terms are in parentheses.
     contains the concept, with the artifact's canonical name/rank as the
     snapshot and provenance naming the cloud and the local release. That
     proof is outside the proven set: the value is displayed, restored and
-    preserved across saves, but never re-asserted through the RPC and never
+    preserved across saves, but never re-asserted in an identity write and never
     used by identity-gated lookups (Red List, reference attachment). An
     explicit picker selection replaces it with `taxonomy_v2_artifact`.
     **Exception — the desktop re-derives it.** When the cloud row also records
@@ -299,8 +310,11 @@ Plain English comes first; technical terms are in parentheses.
     beside the old concept when the guarded RPC rejects, and compensation is
     itself a write that can fail — narrowing the split rather than removing it,
     and potentially leaving it unreported. The RPC therefore writes all of them
-    in one statement. `ai_selected_*` is provider history, is explicitly not an
-    accepted identification, and stays outside the coupled set.
+    in one statement. The identity operation of `save_observation` (D0 §4)
+    writes the same coupled unit in one statement; it is the writer of the
+    D3 desktop and the D2 web, which call neither identity RPC.
+    `ai_selected_*` is provider history, is explicitly not an accepted
+    identification, and stays outside the coupled set.
 
     **Deployment prerequisite, and fail-closed until it is met.** That function
     ships in its own migration, separate from the `taxon_identity_*` columns.
@@ -311,7 +325,84 @@ Plain English comes first; technical terms are in parentheses.
     observation unmodified — it must not fall back to the narrower
     selected-taxon RPC, must not write the accepted name independently, and
     must not persist a reduced identity-only shape. Refusing is the only
-    outcome that cannot corrupt the row.
+    outcome that cannot corrupt the row. The same holds for
+    `save_observation`: against a server without it the D3 desktop writes
+    nothing and never falls back to a PATCH or to the identity RPCs.
+
+    **A desktop's own abandoned identity is an explicit clear, never a
+    silent skip, when the desktop can prove it deliberately changed the
+    identification.** "No local identity" is not by itself an instruction to
+    clear the cloud: legacy rows, unresolved identities, incomplete local
+    state and older-client data all legitimately read as
+    `no_identity_evidence` without the cloud ever being wrong. The push gate
+    (`identity_clear_allowed` and `build_save_request` in sporely-py
+    `utils/cloud_sync_impl/observation_save_push.py`) sends a `clear` identity
+    operation that would drop a concept the cloud holds (never a bare write of
+    taxonomy columns) only when ALL of: (1) the current local committed
+    identity asserts no concept; (2) the stored sync baseline records that
+    this same observation last synced with a non-empty *selected Sporely*
+    identity (a baseline external/legacy value is not this desktop's
+    asserted claim, so it is not this desktop's claim to withdraw); (3) the
+    committed identification (`genus`/`species`) differs from that same
+    baseline; (4) the cloud still holds what the baseline records, which the
+    version check supplies: the save carries the `row_version` the
+    classification read. Without a concept in the cloud a `clear` is a plain
+    name change and needs none of this. Manual free-text renames and
+    genus/species dropdown changes that invalidate a previously proven
+    identity satisfy this; an unrelated field edit, a picker re-selection to
+    a new proven concept, a legacy row with no prior baseline proof, and a
+    preserved `external_unresolved` identity do not — the first two never
+    change the committed identification key against the baseline, and the
+    last two never establish condition (2). Otherwise the identity (and its
+    assessment) is left out of the save. With no stored baseline at all,
+    nothing is inferred and the identity is left alone (the existing
+    fail-closed rule for an unknown baseline). A user's explicit choice of
+    this device's identity in a conflict resolution is not bound by this
+    rule (see "The desktop on `save_observation` (D3)").
+
+    **Condition (4) also fails closed the other way: a clear is never issued
+    over a THIRD value the desktop never agreed to.** A cloud identity that
+    moved to something else since the baseline (another client, the web)
+    means this desktop's baseline is stale, not that the newer cloud value is
+    wrong. The save then meets a newer `row_version` and is answered
+    `conflict`, writing nothing. In the ordinary desktop flow this is already
+    unreachable — a genuine local identification change together with an
+    independent remote identity change is a three-way `conflict` that keeps
+    the identity out of the push before this point — but the version check
+    is independent of that upstream block, not a substitute for it.
+
+    **A non-claiming local row whose plain names already contradict a cloud
+    row's bound identity, with no usable baseline at all, is a THIRD case
+    ("Case F") distinct from both the explicit clear above and the
+    proven-vs-proven no-baseline disagreement.** "No usable baseline" means
+    no stored snapshot, or one that predates identity joining change
+    detection. Unlike a proven/claimed local identity disagreeing with the
+    cloud (which already fails closed via
+    `_classify_identity_sync_change`'s `conflict` classification, with
+    ordinary fields still permitted to push per the accepted partial-push
+    policy — see `tests/test_cloud_identity_fail_closed.py::
+    test_no_baseline_disagreement_stays_under_review_and_blocks_the_next_push`),
+    a row with NO identity claim at all was previously adopted-by-default:
+    nothing stopped its own genus/species from silently overwriting the
+    cloud's committed name while the cloud's bound identity stayed attached,
+    and the following pull silently bound that identity onto the desktop's
+    unrelated names in turn. Both directions now fail closed together,
+    through the same conflict-review mechanism (never a second one): when the
+    cloud holds a non-empty identity, the local row makes no claim to any
+    identity, and the committed identification differs between the two sides,
+    the WHOLE observation is blocked — push before any cloud mutation,
+    pull-apply before any local mutation — held, and surfaced as
+    "needs review", exactly like other conflicts (the one write allowed under
+    this review is the D3 visibility narrowing of a recorded visibility edit,
+    see "The desktop on `save_observation` (D3)"). Because the contradiction
+    IS the identification itself, this is stricter than the claim-vs-claim
+    case: no field on the observation partially goes through. It clears only
+    through an explicit picker resolution (to the cloud's own concept, which
+    matches and proceeds normally, or to a different proven concept, which
+    then falls into the ordinary claim-vs-claim no-baseline review policy);
+    a further manual free-text rename to yet another name does not clear it,
+    since the explicit-clear condition above requires a known baseline that
+    Case F lacks by definition.
 
     **Operator repair of historical unresolved identities (taxonomy v3
     Stage 1B).** `private.taxon_identity_repair_apply` is the one server-side
@@ -484,10 +575,10 @@ committed `cloud_id`.
 | L0 | `23505` on any other constraint, `23503`, `42501`, any other 4xx | plain error; row stays dirty | L0 |
 | L0 | timeout, network error, crash | nothing; the retry repeats the same POST (web queue observations from D2: look up by key instead, never repeat; see "Web observation writes through `save_observation` (D2)") | L0 |
 | L0 or L2 | `P0001` with hint `sporely_upgrade_required` or `sporely_sync_identity_refused`, or a media 426 with `X-Sporely-Error-Code: sporely_upgrade_required` | stop the upload phase for this run; keep rows dirty and downloads working; persistent banner "This version of Sporely can no longer upload. Please install the latest version."; log it as a server/client mismatch | unchanged |
-| L2 (`cloud_id`) | edit | verify `cloud_id`; PATCH by id; never send `sync_key` or `desktop_id` | L2 |
+| L2 (`cloud_id`) | edit | verify `cloud_id`; PATCH by id (an observation from the D3 desktop and the D2 web: `save_observation` by id); never send `sync_key` or `desktop_id` | L2 |
 
 No POST without a committed local key. A cloud-linked row with a NULL key is
-never POSTed, only PATCHed by verified `cloud_id`.
+never POSTed, only written by verified `cloud_id`.
 
 ### Adoption and ownership
 
@@ -540,6 +631,10 @@ All four owner feeds must be completely and successfully paginated and staged
 before pull applies any row. Missing dependencies block the affected child;
 feed absence alone never proves deletion. Pull advances table cursors only
 after the complete staged graph is free of unresolved blocks and conflicts.
+When an entity has a pending local tombstone, its remote live row is compared
+with the tombstone's saved baseline even if its local parent was deleted in
+the same batch. This does not recreate the entity. Account checks and remote
+edit conflicts still apply; ordinary live rows still require live dependencies.
 
 Every mutation uses the stable UUID and compare-and-set `row_version`. First
 use creation alone uses `historical_import`; acknowledged updates, explicit
@@ -548,6 +643,11 @@ Transport failure retries the identical UUID, payload, and expected token.
 `created`, `updated`, and `no_change` persist the returned authoritative
 baseline; CAS conflict persists review state and does not overwrite local
 intent. An unknown create is resolved by a complete owner read before retry.
+A library tombstone payload is `{id, deleted: true}` plus the row's unchanged
+parent identity (`reference_work_id` for a treatment, `taxon_treatment_id`
+for a measurement set): the server's sync RPCs check the named parent before
+the tombstone branch and answer `invalid_parent` without it. Works have no
+parent.
 For new measurement-set mutations, absent `raw_points_json` is omitted from
 the RPC payload rather than encoded as JSON `null`: the Stage 3 insert uses the
 JSONB `->` operator and the table accepts only SQL `NULL` or a JSON array.
@@ -640,6 +740,58 @@ errors, conflicts, and dependency blocks are also surfaced through the
 existing top-level error channel. Typed errors and blocked outcomes retain the
 RPC domain status (for example, `invalid_payload` or `invalid_parent`).
 
+### Client capability (Stage M, sporely-web `20261002120000`)
+
+Direct table reads of `reference_measurement_sets`,
+`observation_reference_uses` and `reference_curated_forks` are the v1-only
+legacy feed: the server withholds enhanced content and everything that
+depends on it from them. The desktop therefore reads those three owner feeds
+only through `list_reference_library_feed(p_entity, p_client_capabilities,
+p_after_updated_at, p_after_id, p_limit)` with entities `measurement_set`,
+`observation_use` and `curated_fork` (works and treatments keep their table
+reads; they are never withheld). Every pull is a full pull: the first page
+has no cursor, `next_cursor` pages only within that pull, and no persisted
+cursor (including `reference_cloud_pull_cursors`) ever seeds `p_after_*`.
+Rows are projected to the same column set the table select returned, so
+reconciliation inputs are unchanged; deleted rows are part of the feed, so
+tombstones still arrive. A non-`ok` status, a malformed page, a missing
+column or a non-advancing cursor fails the whole pull (`rate_limited` as
+retryable); a partial feed is never returned.
+
+`p_client_capabilities` is
+`{"reference_snapshot_versions":[1,2],"device_id":<uuid>,"client":"desktop_app","app_version":<APP_VERSION>}`.
+Version 2 is declared only while the use-feed stager, the measurement-set
+feed stager and the public envelope normalizer all accept it
+(`declared_snapshot_versions`). Full measurement editing, attachment and
+bundle export are active in the single-user desktop. The device id is a uuid4
+generated once per profile and stored in the profile's `app_settings.json`
+(`reference_client_device_id`); a missing, malformed or nil value is
+replaced. Both `sync_reference_measurement_set` and
+`sync_observation_reference_use` send it as the trailing parameter; other
+reference writes take none. A bidirectional sync calls
+`record_reference_client_capabilities` once per app session and account
+before its first reference push; failure is logged and retried at the next
+sync, never blocking. Download from Cloud never reports (the method is on the
+pull-only block list; the feed RPC is on the read allowlist).
+
+`requires_newer_client` retains the format-safety hold: the local change
+stays pending and is never downgraded. The cloud migration
+`20261026180718_activate_reference_reported_statistics` retires the
+population-based `older_client_active` creation hold. Historical local
+markers for that status no longer suppress a retry. Stale devices and the
+30-day window are not prerequisites for this single-user app. Per-request
+version validation, ownership, RLS, account binding and CAS remain enforced.
+
+Public reads `search_public_reference_contributions_v2` and
+`get_public_reference_contribution_v2` pass
+`p_accept_snapshot_versions` = the declared versions. An item stamped
+`measurement_details_omitted: true` (a v2 item projected to v1 for a
+non-accepting caller) is tolerated and flagged on the bundle, shown with a
+note and a disabled copy action, and never copied into the personal
+library. Frozen provenance (cloud fork pull, portable import, bundle import)
+rejects the marker. An unreadable or duplicate
+item is skipped and logged rather than failing the whole page.
+
 ## Owner-private curated fork provenance
 
 Stage 6k stores an immutable owner-only mapping from exact curated catalogue
@@ -653,10 +805,15 @@ any disagreement is a conflict. Direct writes are denied and owner SELECT is
 RLS-scoped. Curated IDs are never attached to observations and the mapping is
 never part of a public projection.
 
-Desktop sync pushes this mapping only after its personal graph has converged.
-Pull reads it only after that graph and reconstructs local frozen provenance
-through the exact public revision API. Download-from-Cloud permits those reads
-but blocks the provenance writer.
+Desktop sync pushes this mapping only after the three personal graph parents
+have converged. Pull applies it only after that graph has reconciled and
+reconstructs the local frozen envelope through the exact public revision read.
+Same-revision replay is a no-op, disagreement is a conflict, a newer revision
+is a separate mapping, and neither path rewrites an edited fork or an
+observation snapshot. The desktop reads the owner feed through
+`list_reference_library_feed` (entity `curated_fork`, see "Client
+capability"). Download from Cloud may read this owner feed and the exact
+public bundle, but its provenance writer remains blocked.
 
 The owner feed is a complete, deterministically paginated collection. Desktop
 reconciliation accepts up to 10,000 mappings and 64 MiB of encoded response
@@ -679,6 +836,8 @@ The canonical byte-storage predicate is `cloud_image_bytes_desired(observation_i
 - returns `False` when `image_id` is in the excluded set for that observation;
 - returns `True` otherwise;
 - concerns bytes only — anchor lifecycle for measurements is separately governed by the metadata-only microscope anchor helper.
+
+Defaults for an image with no ledger decision yet (seeded by `_ensure_cloud_image_storage_intent_initialized`): a tombstoned image is excluded; a field photo is desired; a microscope photo is excluded (unchecked) unless it is cloud-identified, not a registered metadata-only anchor and not tombstoned, in which case it stays desired (legacy inference: its bytes or selection already exist). No microscope photo is picked per magnification group (the one-per-objective keeper was removed on 2026-11-15). A pre-existing exclusion is never cleared by seeding, and a ledger decision is never rewritten. Decisions are kept per observation, so moving an image to another observation moves its recorded decision with it (`carry_cloud_image_storage_intent`); an image with none stays undecided.
 
 ### Anchor promotion (metadata-only → byte-backed)
 
@@ -733,7 +892,10 @@ or a sign-in to another account the refreshing client stops; a newer session of
 the same account is adopted instead of overwritten. A client loaded from the
 stored session before a sign-out never refreshes afterwards: with no stored
 session, the profile is signed out. A fresh sign-in whose credentials are not
-saved yet may still refresh.
+saved yet may still refresh. Loading a client from a stored refresh token alone
+refreshes under the same lock as every other refresh, so two loaders never
+spend one refresh token: a loader that waited loads the session written
+meanwhile instead.
 
 ## Keep image decisions explicit
 
@@ -743,20 +905,20 @@ The Observations and Measure gallery checkbox represents the desired Sporely Clo
 - unchecked means it should not have a cloud copy;
 - the cloud badge reports actual state: uploaded, delete pending, or absent.
 
-External-publication inclusion (for example Artsobservasjoner or iNaturalist) is a separate workflow decision. It has its own persistence key (`artsobs_publish_excluded_image_ids_<obs>`) and does not participate in cloud storage sync in either direction. Ordinary upload filtering, a missing prepared file, or external-publication exclusion must never be reinterpreted as cloud deletion intent.
+**External publication follows the cloud selection** (desktop, 2026-11-15). Artsobservasjoner and iNaturalist get the photos the gallery checkbox keeps in Sporely Cloud: desktop publishing reads `cloud_image_bytes_desired` (after the per-image intent ledger is initialized), including photos added later to an already published Artsobservasjoner observation, which upload only once checked. Publishing reads the cloud selection and never changes a recorded decision: like the gallery and sync, it may first record the default for an image that has none yet (the per-image intent ledger), and nothing in an external-publication run creates cloud deletion intent. The older publication-only key `artsobs_publish_excluded_image_ids_<obs>` is no longer read by publishing; it stays publication-only and never drives cloud storage. Ordinary upload filtering, a missing prepared file, or a failed external upload must never be reinterpreted as cloud deletion intent.
 
 Canonical desktop image states are `NONE`, `UPLOADED`, `DELETE_PENDING`, and `DELETED`. A retained `cloud_id` with a synced tombstone is `DELETED`, not `UPLOADED`.
 
 ## Version-checked observation saves (`save_observation`, sync-integrity D1)
 
-**Status (2026-12-15).** Keep the two columns apart: what the server can do
-is not what released clients do.
+**Status (2026-12-16).** Keep the columns apart: what the server can do is
+not what released clients do.
 
-| | Server capability | Used by released clients |
-|---|---|---|
-| `observations.row_version` | implemented (sporely-web `20261214120000`), **not deployed**; production rollout is D4 (owner-gated) | none; no released client reads it |
-| `public.save_observation(p_observation_id, p_expected_row_version, p_mutation_id, p_changes, p_identity, p_location)` | implemented, not deployed | none |
-| `public.settle_save_attempt(p_observation_id, p_mutation_id)` | implemented, not deployed | none |
+| | Server capability | Used by released clients | Unreleased client work |
+|---|---|---|---|
+| `observations.row_version` | implemented (sporely-web `20261214120000`), **not deployed**; production rollout is D4 (owner-gated) | none; no released client reads it | desktop D3 (sporely-py PR #125) reads it on every observation read |
+| `public.save_observation(p_observation_id, p_expected_row_version, p_mutation_id, p_changes, p_identity, p_location)` | implemented, not deployed | none | desktop D3 (push of a linked observation's own fields; create phase 2); web D2 (sporely-web PR #97) |
+| `public.settle_save_attempt(p_observation_id, p_mutation_id)` | implemented, not deployed | none | desktop D3 (unknown outcomes) |
 | `public.get_active_taxonomy_release()` | implemented, not deployed | none |
 | Hourly receipt-image purge and its admin warnings (`20261214130000`) | implemented, not deployed | not client-visible |
 | Direct observation PATCH/POST and the identification and location RPCs described elsewhere in this contract | unchanged | **yes**: every released desktop and web build |
@@ -802,6 +964,295 @@ revision 4.1); the rules below are its client-visible summary.
   for 30 days, then cleared by the hourly purge. Backups keep a cleared image
   for as long as the backup itself is kept.
 
+### The desktop on `save_observation` (D3, unreleased)
+
+The desktop build of sporely-py D3 (not released; it must not ship before
+D4 deploys the server) writes a linked observation's own fields only
+through `save_observation`. Child rows (images, measurements) keep their
+direct writes and their own baselines until D6.
+
+- **One save per observation and sync**, carrying only the units the user
+  changed against the baseline: scalar inputs in `p_changes`, the identity
+  as one `p_identity` operation, the point and country as one
+  `p_location` operation. `species_guess`, `region_id`, `row_version` and
+  server-owned columns are never sent. A taxon replacement carries the
+  assessment (the user's, or an explicit clear). A `clear` that would drop a
+  concept the cloud holds is sent only when the baseline proves the
+  desktop's own Sporely selection and the name changed since; otherwise the
+  identity is not sent. After a `refused` identity the rest is sent at the
+  same expected version, and the name alone (a `clear` with the name) only
+  where the cloud holds no concept.
+- **Attempt record.** Before dispatch the desktop persists the attempt (id,
+  request, expected version, the classified read, each unit's decision and
+  its local projection) on the observation's baseline row. A transport
+  failure, `40P01` or `40001` resends the identical request, at most 3
+  times; then the sync stops as for any outage and the next sync settles the
+  id. A 429 is never slept on: `taxon_rate` (or a gateway 429) waits for
+  that observation, `save_budget` pauses every save of the owner (persisted)
+  while the other rows stay pending.
+- **Acknowledgement.** The answer's row (or the receipt's image, or for a
+  replayed `no_change` the classified read) is the baseline, applied unit by
+  unit in the same local transaction that consumes the attempt: a unit the
+  user edited during the save keeps its local value and stays pending; a
+  cloud-only unit is applied locally only if the user did not edit it. No
+  observation baseline is ever taken from a read after the write. While an
+  attempt is outstanding no pull, Download from Cloud or other commit
+  advances that observation's baseline.
+- **Conflict.** A `conflict` answer is classified once more against its
+  row; a change on both sides of one unit goes to review.
+- **Creation.** The INSERT's own returned row is the first baseline. When
+  the identity needs an operation (a proven concept or an external tuple),
+  the INSERT carries neither the identity nor the assessment, and a versioned
+  save at version 1 writes them (D0 §10). A keyed row exactly as the INSERT
+  left it (version 1, identity and assessment empty) is adopted after a
+  lost answer.
+- **Pull.** A linked row is a candidate when its `row_version` differs from
+  the baseline's (or either is unknown), or the child-change cursor names
+  it. `updated_at` is no longer compared with the local `synced_at`.
+- **Download from Cloud** never calls `save_observation` or
+  `settle_save_attempt`; an outstanding attempt stays pending for the next
+  sync that may write.
+- **Against a server without D1** every observation read fails (the
+  `row_version` column is selected) and the RPC is reported missing; the
+  desktop writes nothing and never falls back to a PATCH.
+- **Conflict resolution: one executor** (`resolve_conflict`; presets
+  `keep_local`, `keep_cloud`, `merge` and the dialog's `plan`). Media
+  operations run first and keep their retries. Then one save carries every
+  observation field decision at the version the resolution read: a local
+  choice is sent, a cloud choice is applied locally from the acknowledged
+  row, in the transaction that consumes the attempt and ends the review.
+  Members of one unit are never chosen from different sides (the plan is
+  refused before any write). A unit the resolution did not choose keeps its
+  baseline: a conflict leaves the review open, a one-sided change waits for
+  ordinary sync. A choice of the gate's automatic plan (no user saw it)
+  never decides a unit changed on both sides. A recomputed
+  `spore_statistics` is a local choice of the same save. With nothing to
+  send, the read itself is acknowledged.
+- **The user chose:** the explicit-clear identity rule and the unread-review
+  block do not apply to a resolution; an unknown base still needs the read,
+  and with one every difference is a conflict only a user choice decides.
+  A resolution that links an unlinked row to its own keyed copy decides on
+  the linked (judged) row, so a cloud change since makes the save conflict.
+  The local state is captured before the media step: a local edit during
+  the resolution refuses it (nothing decided, reopen), a child edit stays
+  pending, and a row with an outstanding save is refused before any media
+  write. An assessment is never sent for an identity, nor a country for a
+  point, the save does not send (that pair stays in review). The same
+  concept keeps the cloud's provider tuple and assessment. What a later
+  settle needs to finish the resolution (the review it leaves, the plan's
+  media decisions, the guess choice, the child work read) is persisted with
+  the attempt.
+- **A `conflict` answer during a resolution** means the cloud changed after
+  the resolution read it: nothing more is written, the review stays open,
+  and the user is told to reopen the conflict. A save failure after the
+  media step is a partial failure (the media operations are carried for a
+  retry; a field choice is never a completed operation). A privacy quota
+  refusal blocks the row as before.
+- **Visibility narrowing under review** (the no-baseline identity
+  contradiction, "Case F"): a versioned save of `visibility` alone at the
+  classified version (D0 §8), only for a recorded visibility edit of the
+  user. It writes no baseline and never ends the review. Landing ends it
+  for that edit (a later web widening is not narrowed again); `conflict` or
+  a privacy quota refusal stops it, recorded in the transaction that ends
+  the attempt (also after a resend or settle): the visibility unit is
+  reviewed with the audience found, and the same edit is never sent again
+  automatically (a new visibility edit is a new attempt).
+- **Guesses and refusals.** `species_guess` is never sent; a guess the
+  desktop changed is not overwritten when the cloud's identity is applied,
+  and a guess both sides changed keeps the identity review open until a
+  choice for the identity or the guess itself (a cloud guess choice is
+  applied locally through the pull's guess rule; C3 derives the guess).
+  The gate's automatic plan leaves out a unit whose fields moved on
+  different sides (it stays in review). The dialog keeps a conflict whose
+  save is still pending or was refused. A local identity that asserts no concept drops the refusal
+  record, so a later pick is a new attempt. A desktop-resolved provider
+  tuple is sent once to a same-concept row that lacks one (with the cloud's
+  own assessment restated); an `enrichment_refused` answer is recorded and
+  not resent for the same pair. An unknown local country at a point the
+  desktop did not move takes the cloud's country, never clears it.
+- **Removed (audit §8):** the whole-observation PATCH resolvers and their
+  read-backs (8), observation-field withholding by the plan (9), the AI and
+  Red List gap-fill (11), the plan's final read and the media
+  materializer's live observation read (12), the identity RPC pair and its
+  verification read (14), the location RPC (15) and the observation-field
+  part of the partial-plan bookkeeping (16). `push_observation` only creates;
+  a linked row is never PATCHed.
+
+`set_observation_location`, `set_observation_selected_taxon_v2` and
+`set_observation_identification_v2` stay deployed for released clients until
+D5. Where this document names them, or a direct observation PATCH, it
+describes the server rule or a released client; the D3 desktop and the D2 web
+call none of them for an existing observation.
+
+## Observation field registry (sync-integrity C1)
+
+**Status (2026-12-16).** The desktop declares every observation field once,
+in sporely-py `utils/cloud_sync_impl/reconciliation/fields.py`. For each
+field the registry records the cloud and local column, the owner (synced,
+preserve-only, derived, cloud-only bundle member, server-owned, outside
+desktop sync, local-only), how the value is normalised, compared, applied
+locally and shown for review, its bundle, and whether a conflict plan may
+decide it. Every observation field list the desktop sync uses derives from it:
+the baseline's fields, the push serializer's columns, the pull's field
+apply, the dialog rows and the location-bundle keys. Desktop sync behaviour
+is unchanged, with one exception: the plan executor now refuses a `field`
+item for a field that is not a decision (a preserve-only, cloud-only,
+server-owned or unknown column, or a location provenance member on its own),
+before it writes anything. No released producer creates such an item.
+
+**The three column sets** of `save_observation` (D0 §1) are exported by the
+registry and printed below. sporely-web's
+`private.observation_column_dispositions()` (D1, `20261214120000`) holds the
+same 73 rows; `row_version` is the one column production does not have yet.
+The block is a contract artifact: sporely-py's
+`tests/test_observation_field_registry.py` keeps it equal to the registry,
+and a server change to a disposition changes this block, the registry and
+the migration together.
+
+- **Versioned:** every column whose change moves `row_version` (all but the
+  server-owned and outside columns).
+- **Scalar inputs:** the columns `p_changes` may set.
+- **Bundle inputs:** the columns only the identity and location operations
+  set. `species_guess` is versioned but neither: the server derives it from
+  the identity operation.
+
+<!-- field-registry-export -->
+```json
+{
+  "versioned": [
+    "ai_selected_at", "ai_selected_probability",
+    "ai_selected_scientific_name", "ai_selected_service",
+    "ai_selected_taxon_id", "artportalen_id", "artsdata_id", "author",
+    "auto_threshold", "citation", "common_name", "country_code",
+    "data_provider", "date", "determination_method", "genus",
+    "gps_accuracy", "gps_altitude", "gps_latitude", "gps_longitude",
+    "habitat", "habitat_grows_on_note", "habitat_host_common_name",
+    "habitat_host_genus", "habitat_host_species", "habitat_nin2_note",
+    "habitat_nin2_path", "habitat_substrate_note", "habitat_substrate_path",
+    "inaturalist_id", "interesting_comment", "is_draft", "location",
+    "location_precision", "location_public", "location_source",
+    "location_status", "mushroomobserver_id", "notes", "open_comment",
+    "publish_target", "red_list_categories_json", "red_list_category",
+    "region_id", "selected_sporely_taxon_id", "source_type", "species",
+    "species_guess", "spore_data_visibility", "spore_statistics",
+    "taxon_identity_external_id", "taxon_identity_namespace",
+    "taxon_identity_raw_external_id", "taxon_identity_source_system",
+    "taxon_identity_state", "uncertain", "unspontaneous", "visibility"
+  ],
+  "scalar_inputs": [
+    "ai_selected_at", "ai_selected_probability",
+    "ai_selected_scientific_name", "ai_selected_service",
+    "ai_selected_taxon_id", "artportalen_id", "artsdata_id", "author",
+    "auto_threshold", "citation", "data_provider", "date",
+    "determination_method", "habitat", "habitat_grows_on_note",
+    "habitat_host_common_name", "habitat_host_genus",
+    "habitat_host_species", "habitat_nin2_note", "habitat_nin2_path",
+    "habitat_substrate_note", "habitat_substrate_path", "inaturalist_id",
+    "interesting_comment", "is_draft", "location", "location_precision",
+    "location_public", "mushroomobserver_id", "notes", "open_comment",
+    "publish_target", "red_list_categories_json", "red_list_category",
+    "source_type", "spore_data_visibility", "spore_statistics", "uncertain",
+    "unspontaneous", "visibility"
+  ],
+  "bundle_inputs": [
+    "common_name", "country_code", "genus", "gps_accuracy", "gps_altitude",
+    "gps_latitude", "gps_longitude", "location_source", "location_status",
+    "region_id", "selected_sporely_taxon_id", "species",
+    "taxon_identity_external_id", "taxon_identity_namespace",
+    "taxon_identity_raw_external_id", "taxon_identity_source_system",
+    "taxon_identity_state"
+  ],
+  "dispositions": {
+    "ai_selected_at": ["scalar", "ai_selection"],
+    "ai_selected_probability": ["scalar", "ai_selection"],
+    "ai_selected_scientific_name": ["scalar", "ai_selection"],
+    "ai_selected_service": ["scalar", "ai_selection"],
+    "ai_selected_taxon_id": ["scalar", "ai_selection"],
+    "ai_state_json": ["outside", null],
+    "artportalen_id": ["scalar", "artportalen_id"],
+    "artsdata_id": ["scalar", "artsdata_id"],
+    "author": ["scalar", "author"],
+    "auto_threshold": ["scalar", "auto_threshold"],
+    "captured_at": ["outside", null],
+    "citation": ["scalar", "citation"],
+    "common_name": ["identity", "identity"],
+    "country_code": ["geography", "geography"],
+    "created_at": ["server", null],
+    "data_provider": ["scalar", "data_provider"],
+    "date": ["scalar", "date"],
+    "desktop_id": ["server", null],
+    "determination_method": ["scalar", "determination_method"],
+    "genus": ["identity", "identity"],
+    "gps_accuracy": ["point", "point"],
+    "gps_altitude": ["point", "point"],
+    "gps_latitude": ["point", "point"],
+    "gps_longitude": ["point", "point"],
+    "habitat": ["scalar", "habitat"],
+    "habitat_grows_on_note": ["scalar", "habitat_grows_on_note"],
+    "habitat_host_common_name": ["scalar", "habitat_host_common_name"],
+    "habitat_host_genus": ["scalar", "habitat_host_genus"],
+    "habitat_host_species": ["scalar", "habitat_host_species"],
+    "habitat_nin2_note": ["scalar", "habitat_nin2_note"],
+    "habitat_nin2_path": ["scalar", "habitat_nin2_path"],
+    "habitat_substrate_note": ["scalar", "habitat_substrate_note"],
+    "habitat_substrate_path": ["scalar", "habitat_substrate_path"],
+    "id": ["server", null],
+    "image_key": ["server", null],
+    "inaturalist_id": ["scalar", "inaturalist_id"],
+    "interesting_comment": ["scalar", "interesting_comment"],
+    "is_draft": ["scalar", "is_draft"],
+    "location": ["scalar", "location"],
+    "location_precision": ["scalar", "location_precision"],
+    "location_public": ["scalar", "location_public"],
+    "location_source": ["point", "point"],
+    "location_status": ["point", "point"],
+    "media_version": ["server", null],
+    "mushroomobserver_id": ["scalar", "mushroomobserver_id"],
+    "notes": ["scalar", "notes"],
+    "open_comment": ["scalar", "open_comment"],
+    "private_comment": ["outside", null],
+    "publish_target": ["scalar", "publish_target"],
+    "red_list_categories_json": ["scalar", "assessment"],
+    "red_list_category": ["scalar", "assessment"],
+    "region_id": ["geography", "geography"],
+    "resolved_sporely_taxon_id": ["server", null],
+    "row_version": ["server", null],
+    "selected_sporely_taxon_id": ["identity", "identity"],
+    "source_type": ["scalar", "source_type"],
+    "species": ["identity", "identity"],
+    "species_guess": ["derived", "identity"],
+    "spore_data_visibility": ["scalar", "spore_data_visibility"],
+    "spore_statistics": ["scalar", "spore_statistics"],
+    "sync_key": ["server", null],
+    "synced_at": ["outside", null],
+    "taxon_identity_external_id": ["identity", "identity"],
+    "taxon_identity_namespace": ["identity", "identity"],
+    "taxon_identity_raw_external_id": ["identity", "identity"],
+    "taxon_identity_source_system": ["identity", "identity"],
+    "taxon_identity_state": ["identity", "identity"],
+    "thumb_key": ["server", null],
+    "uncertain": ["scalar", "uncertain"],
+    "unspontaneous": ["scalar", "unspontaneous"],
+    "updated_at": ["server", null],
+    "user_id": ["server", null],
+    "visibility": ["scalar", "visibility"]
+  }
+}
+```
+
+**What the desktop still does differently from the D target** (recorded in
+the registry). Since D3 the name travels with the identity as one identity
+operation, the country with its point as one location operation, and the AI
+selection, the assessment and the identity are decided as units (see "The
+desktop on `save_observation` (D3)"). What remains:
+- `species_guess` and `spore_statistics` are derived. The desktop never
+  sends `species_guess`, and sends `spore_statistics` only as recomputed from
+  its own measurements, but a conflict plan can still decide either as a
+  field (until C3 and C2). Choosing a name in a plan does not re-derive the
+  guess on either side (C3).
+- 30 synced fields block a push on a two-sided edit but have no dialog row
+  (audit D6, C2).
+
 ## Desired observation sync
 
 ### First upload
@@ -820,12 +1271,21 @@ revision 4.1); the rules below are its client-visible summary.
 ### One side changed
 
 - Compare local, cloud, and baseline.
-- Patch only shared fields that changed.
+- Send only shared fields that changed: an observation's as the changed units of one `save_observation` (D3), a child row's as a PATCH.
 - Preserve cloud-only and local-only fields.
-- A blank local text value is not an edit of a cloud NULL: an observation or image PATCH never turns NULL into `''`, and image change and conflict detection treat the two as equal. Clearing a cloud value to blank is still sent.
+- A blank local text value is not an edit of a cloud NULL: an observation save or an image PATCH never turns NULL into `''`, and image change and conflict detection treat the two as equal. Clearing a cloud value to blank is still sent.
+- A cloud-only observation unit is applied locally from the save's
+  acknowledged row, unit by unit, in the transaction that consumes the
+  attempt, and only if the user did not edit that unit during the save (D3);
+  a unit the user edited meanwhile keeps its local value and stays pending.
+  The baseline is that acknowledged row, never a read after the write, so
+  after a successful sync local, cloud and baseline hold the same value for
+  every adopted unit and a later unrelated edit cannot push an old value back
+  over the cloud edit. The virtual taxon identity field keeps its own
+  adoption rule (see "Identity in change detection").
 - Linked images follow the same three-way rule, with adoption. `push_image_metadata` enforces the rule for every PATCH of an existing image row, whichever path sends it (metadata drift, Refresh, upload, byte replacement, preparation, conflict resolutions): it shapes the body against the live cloud row, fetching that row when the caller has none and refusing the PATCH when it cannot, and leaves at the cloud value every field only the cloud changed since the stored baseline. Before the post-push baseline is stored, `_adopt_remote_image_edits_before_baseline` copies those same cloud-only edits into the local row without marking the observation dirty. Every column the desktop sends is classified once (`image_push._IMAGE_*_FIELDS`): one three-way list governs both protection and adoption (notes, objective, mount, stain, sample type and source, contrast, crop mode, measure colour, micro category, capture time, sort order, image type, scale, resample factor, GPS source, the AI crop box and the calibration, adopted as the local calibration link); `original_filename` is fill-only and never replaces a cloud value; storage key, upload metadata and the EXIF-safe flag belong to the uploader; observation, owner and deletion columns are structural. An adopted capture time keeps full precision (fractional seconds) and is recorded as cloud-held. A PATCH whose body equals the cloud row is not sent. A field both sides changed stays a conflict. The three-way check, in the push as in the preflight, compares local values normalized against the baseline (blank text over a NULL baseline, the pull-injected capture time, the `'cloud'` record and the legacy fallback). With no stored baseline row for an existing linked image whose local and cloud values differ, the push sends neither copy: the push preflight reports an image conflict and `push_image_metadata` refuses the PATCH (`ImageBaselineMissingError`), so the observation goes to conflict review and no baseline is stored. "Differ" means after the push's own normalization, in the push gate and in review alike (`image_payloads._no_baseline_image_values_equivalent`): the sample fields on both sides as the push sends them (`'Not_set'` is NULL, a legacy `Spore_print` condition is a source; an anchor is created with the raw local values), capture times as UTC instants, the float8 scale and resample factor compared at the 15 significant digits the cloud returns, and a NULL cloud capture time filled, not disputed, only on a cloud row without bytes whose local image is a microscope image with bytes not desired (the metadata-only anchor this desktop creates without a capture time). A row this desktop just created therefore equals its own payload and is linked in the same push. The float8 rule also applies to sync-key adoption and the no-op PATCH check, and the baselined three-way image comparisons (push and preflight) use both the float8 rule and the same sample normalization on the local, baseline and cloud sides. Only an explicit resolution writes; a later stored baseline restores the three-way rule. The conflict resolutions "Use this device", merge and the per-item plan store their baseline the same way.
 - Known limitations (accepted by the plan owner, 2026-10-16, for the limited release): the no-baseline refusal is not yet honoured on two desktop paths — the prepared-upload loop can absorb the refusal and still store a baseline, and automatic conflict finalization can snapshot an unresolved image — so a stale local value can be pushed on a later sync. Other inherited desktop silent-overwrite risks (derived `species_guess`, pulls that ignore cloud clears, writers outside `push_image_metadata`, unconditional writes) are listed in sporely-py `docs/verification/2026-10-desktop-metadata-known-risks.md`. The whole-image conflict check can report false conflicts; those stop safely. A structural redesign (edit intent, conditional writes, atomic refusal state, reliable baselines, one enforcement point) is a separate future project.
-- Refresh the baseline after success.
+- Refresh the baseline after success: an observation's from the save's acknowledged row (D3).
 
 ### Both sides changed
 
@@ -833,25 +1293,48 @@ revision 4.1); the rules below are its client-visible summary.
 - Block automatic push and pull for that observation.
 - Show affected categories: details, images, measurements, calibrations, or deletion.
 - Offer "use this device," "use Sporely Cloud," or a future field-level merge.
+- A resolution moves the baseline only for what it settled. Every
+  resolution ("use this device", "use Sporely Cloud", merge and the per-item
+  plan) runs through one executor (`resolve_conflict`): its media step, then
+  one `save_observation` with every observation field decision at the version
+  the resolution read (D3). A unit the resolution did not choose keeps its
+  old baseline: a field changed on both sides leaves the review open, and a
+  one-sided change waits for ordinary sync. A fresh cloud value there would
+  turn a two-sided edit into a local-only change, pushed over the cloud edit
+  without review, and a cloud-only change into one already seen, never
+  applied; the save's unit-by-unit acknowledgement replaces the pre-D3 plan's
+  re-analysis and field withholding (audit §8, item 9). A guess equal to the
+  name stored with it reads as no guess. When a kept name or guess puts a
+  guess beside a name from another snapshot, the guess keeps what it meant
+  against its own name, and one that equals the stored name is marked
+  `species_guess_explicit`, which the baseline comparison honours and
+  carries. Media materialized from the cached snapshot keeps its observation
+  section as stored. Only a `field` item with a `local` or `cloud` choice
+  decides its field.
+- While the taxonomy identity is in conflict, a one-sided local genus or
+  species edit is reviewed with it (`get_conflict_detail`), never pushed
+  automatically: once both names agree nothing records that the desktop
+  changed the identification, and the identity would follow the cloud
+  without a choice.
 
 ### Web observation writes (find detail)
 
-The web find-detail page writes an existing observation through three paths.
-Since sync-integrity package B1 (2026-12-14) the scalar PATCH no longer echoes
-a column the user did not change on that page:
+The web find-detail page writes only what the user changed on the page
+(sync-integrity B1, 2026-12-14). Since D2 the change set below is one
+`save_observation` call (next section); the released web app before D4 sends
+the same change set through the direct writes described at the end of this
+section.
 
 - **Identification** (genus, species, common name with the taxon identity) is
-  one atomic operation through `set_observation_identification_v2`. Save sends
-  it when the user picked a taxon or typed a different name; the name columns
-  are then removed from the PATCH. An AI comparison run sends it whenever its
+  one atomic unit. Save sends it when the user picked a taxon or typed a
+  different name. An AI comparison run sends it whenever its
   selected candidate is accepted, including a run that re-selects the stored
   candidate (see the open points).
-- **Location** (coordinates with provenance) is one operation through
-  `set_observation_location`, from the map picker.
-- **Scalar columns** go in one owner-filtered PATCH, built by
+- **Location** (coordinates with provenance) is one unit, from the map picker.
+- **Scalar columns** are built by
   `diffObservationScalars` (`src/observation-scalar-diff.js`) against the
   observation as loaded or last saved on the page. Only the columns that differ
-  are sent; a save with no changed column sends no PATCH. The Save button's
+  are sent; a save with no changed column sends none. The Save button's
   columns (`location`, `habitat`, `notes`, `uncertain`, `visibility`,
   `is_draft`, `location_precision`) are compared in the form's own
   representation, so a control whose value is unchanged is not written on its
@@ -880,15 +1363,14 @@ a column the user did not change on that page:
   the save writes a different name, the values it proposes for them are sent
   even where they equal the loaded ones, so an assessment stored since the
   page loaded is not left beside the new name.
-- The column-missing retries for older deployments drop only the columns the
-  error names, from the smaller patch, and repeat while each error names
-  another droppable column, in any order.
 
-These PATCHes remain unconditional: a column the user did change still
-overwrites a concurrent desktop edit of that same column, and a privacy change
-still writes the whole triple as the page shows it, after a notice judged
-against the server's current values. The planned version-checked
-`save_observation` RPC closes that; the scalar diff is its `p_changes`.
+Before D2 (the released web app until D4) the identification goes through
+`set_observation_identification_v2`, the location through
+`set_observation_location`, and the scalar columns in one owner-filtered
+PATCH whose column-missing retries for older deployments drop only the
+columns the error names. Those writes are unconditional: a column the user
+did change still overwrites a concurrent desktop edit of that same column. The
+version check of D2 closes that; the scalar diff is its `p_changes`.
 
 Open points, for the D0 decisions on taxon-dependent fields:
 - A rejected AI candidate (an unusable name) still writes that candidate's Red
@@ -901,10 +1383,9 @@ Open points, for the D0 decisions on taxon-dependent fields:
 
 ### Web observation writes through `save_observation` (D2)
 
-Sync-integrity package D2 (sporely-web PR #97) replaces the find-detail paths
-above and the offline queue's identity write. It reaches users only with D4,
-after `save_observation` is live in production; until then the section above
-describes the released web app.
+Sync-integrity package D2 (sporely-web PR #97) sends the find-detail change
+set above, and the offline queue's creation, through `save_observation`. It
+reaches users only with D4, after `save_observation` is live in production.
 
 - **Find detail.** Save, the AI selection and the map pick each make one
   `save_observation` call against the `row_version` the page loaded: the B1
@@ -994,6 +1475,68 @@ A measurement-only record (`metadata-only anchor`) is valid only when:
 
 It must not be created from an external-publication choice. Owner-facing UI must distinguish deliberate measurement-only state from a broken or deleted image.
 
+### Owner-sync and public-microscopy metadata parents
+
+A metadata-only microscope parent (no bytes) exists for one of two separate
+intents, and the desktop records which in `observation_images.metadata_purpose`
+(sporely-web migration 20260925120000):
+
+- `owner_sync` — carries the owner's own measurements of ANY type between the
+  owner's devices when the image's bytes are deliberately excluded from cloud
+  storage (`microscope_image_requires_owner_sync_anchor`: a microscope image
+  with at least one measurement, independent of observation visibility and
+  measurement type — the measurement pusher's own eligibility). Never public.
+- `public_microscopy` — today's only owner consent to publish microscopy data
+  (`microscope_image_requires_public_spore_anchor`: a spore measurement on an
+  observation whose spore data is public).
+
+The marker is intent, never authorization: the server exposes a no-byte
+parent publicly only when it is marked `public_microscopy` AND it verifies
+public child data itself (observation public and not a draft, spore data
+public, a child measurement of a type in the single server-side
+`public.is_public_microscopy_measurement_type` definition). NULL fails closed.
+Rows with bytes follow ordinary image visibility. The desktop never infers
+privacy from "not a spore": publishing cystidia later is a server type-set
+change plus an owner-intent change of the marker.
+
+- Owner-sync parents are created only when the server confirms the capability
+  (`SporelyCloudClient._observation_images_support_metadata_purpose`: one
+  user-scoped probe of the column, cached per client; a missing column is
+  remembered as unsupported, any other error fails closed uncached); otherwise
+  the desktop keeps the old public-spore-only behaviour, so an older server
+  whose public RPCs would expose such a row never receives one. The probe and
+  the targeted purpose read run only after local checks show an image needs
+  a no-byte parent (owner-sync, or a public-spore parent being created or
+  linked) or is a recorded retirement candidate, so observations with only
+  byte-backed images issue no extra request. A public-spore parent always
+  carries `public_microscopy` on a capable server: NULL fails closed on every
+  marker-gated public surface, sporePoints and spore summaries included.
+  Parents created by desktop builds older than this rule carry NULL and are
+  not public until re-marked; the server backfill covers rows that existed
+  when the migration ran.
+- An image whose bytes are kept in the cloud gets its row from the ordinary
+  upload, not a metadata-only parent.
+- The purpose of an existing parent is corrected only when the remote value is
+  known and differs (no no-op writes).
+- An explicit cloud tombstone for an image whose owner measurements need the
+  parent is cancelled, as for public spore anchors.
+- Retirement: an `owner_sync` parent with no bytes, no byte-storage intent,
+  no local measurements AND no cloud measurements is retired through a
+  cloud-copy tombstone (`_retire_unneeded_owner_sync_parent`); the canonical
+  tombstone push soft-deletes it on the next sync. A device that has not yet
+  downloaded the measurements (zero local rows, cloud rows present) never
+  retires it. Public-microscopy and legacy parents keep their existing
+  lifecycle.
+- Pull needs no special case: measurement import already attaches to any
+  microscope parent regardless of type.
+
+Known limitation, separate follow-up: deleting an individual measurement on
+the desktop records no cloud deletion intent, so a deletion does not
+propagate and retirement rarely becomes reachable until it does.
+
+Regression: `tests/test_owner_sync_metadata_parents.py` (observation-917
+shape: excluded image, three cheilocystidia, no spores).
+
 ### Missing cloud file
 
 When an active row points to missing bytes:
@@ -1005,6 +1548,81 @@ When an active row points to missing bytes:
 - public clients may omit the broken photo, but owner diagnostics must expose the problem.
 
 Changing image order (`sort_order`) is metadata only and cannot imply creation or deletion.
+
+### Image-prep fast paths require upload completeness
+
+> **Invariant.** Local media signatures describe local input/render state.
+> They never prove remote upload completeness. Required cloud-media work is
+> determined from per-image storage intent and cloud/link state.
+
+A local media/render signature describes whether local *render inputs*
+changed. It carries neither `cloud_id` nor cloud-storage intent, so it never
+proves that the cloud identity or the bytes for the user's selected media
+exist. Do not add either to the signature — that would make every cloud link
+repair look like a local render change.
+
+Consequence for `push_all` when `sync_images=True` and the observation already
+exists in cloud: before any image-preparation fast path
+(`image_render_unchanged` skip, tombstone-cleanup-only, metadata-only image
+sync) may be taken, upload completeness is established separately:
+
+1. `_ensure_cloud_image_storage_intent_initialized` seeds per-image storage
+   intent — it must run *before* desiredness is read, because an unseeded
+   ledger makes every row look uninitialized and an unseeded excluded set
+   makes every row look desired;
+2. `_pending_cloud_pushable_image_ids` computes the canonical pending set once
+   for the observation;
+3. a non-empty pending set vetoes all three fast paths and the existing full
+   image-preparation/upload path runs instead;
+4. if completeness cannot be established (any error), the sync fails closed
+   into full image preparation.
+
+There is exactly one pending-image predicate. Rows the upload path would skip
+anyway — user-excluded, missing file, duplicate path, not-yet-initialized
+intent — are not pending and therefore cannot cause a dirty loop.
+
+`sync_images=False` (Refresh / background sync) never evaluates upload
+completeness: it cannot upload bytes, so it must not be re-dirtied by them.
+
+Without this gate an observation whose render inputs never changed but whose
+selected images were never uploaded stays permanently stranded: dirty on every
+sync, bytes never sent (`tests/test_cloud_sync_upload_completeness.py`).
+
+The repaired run must converge along the whole chain, not merely send bytes:
+one cloud image identity per local image (no duplicate row, no re-upload on
+the next sync), measurement synchronization against that identity, and the
+mosaic pusher receiving the resulting cloud-linked measurements
+(`tests/test_cloud_media_measurement_mosaic_chain.py`).
+
+Byte-storage state and measurement/mosaic participation stay independent, in
+both directions. A microscope image the user excluded from cloud image storage
+keeps no cloud bytes, yet its metadata-only anchor still carries its public
+spore measurements to cloud and into the mosaic. A stranded-media incident is
+therefore never repaired by requiring measured microscope source images to
+upload their bytes — the byte-storage predicate governs bytes only.
+
+### Recovering already-stranded observations
+
+Installations stranded by an earlier defect are recovered through the existing
+scanner, not a second one. `_mark_cloud_observations_dirty_for_pending_local_images`
+is the only pending-image dirty scan, it only runs under `sync_images=True`,
+and its cadence is owned by `_cloud_pending_image_repair_scan_due`: a versioned
+repair generation (`cloud_pending_image_repair_version`) plus a 24-hour
+watermark (`cloud_pending_image_repair_at`).
+
+When a fix changes which observations the scan can actually rescue, bump
+`_CLOUD_PENDING_IMAGE_REPAIR_VERSION`. An installation holding the previous
+generation then performs exactly one rescan on its next explicit
+`sync_images=True` synchronization, however fresh its watermark, and returns to
+ordinary interval throttling afterwards. Do not recover stranded data by
+widening the scan to Refresh/background sync, by removing the throttle, or by
+adding a permanent broad scan.
+
+Generation 2 covers the mosaic fix: an unchanged local render signature no
+longer implies the selected media reached the cloud, so `synced` observations
+holding desired, uploadable `cloud_id IS NULL` media become discoverable again
+(`tests/test_cloud_sync_dirty_pending_images.py`,
+`tests/test_cloud_sync_pending_image_repair.py`).
 
 ## Desired deletion flow
 
@@ -1087,6 +1705,70 @@ fast path would otherwise miss. Detection works as follows:
 - Hard DELETEs leave no cursor trace; they are covered by the periodic full
   child safety scan, not by the probe.
 
+### Local sync state and the guarded commit (desktop, sync-integrity B2)
+
+The desktop keeps what still has to reach the cloud as its own local state,
+not as a stamped flag (sporely-py `database/observation_sync_state.py`,
+`utils/cloud_sync_impl/sync_commit.py`). B2 changes no cloud request; the
+web is unaffected.
+
+- **User edits are recorded where they are made.** The model writers record,
+  in the edit's own transaction, one intent per changed unit (the unit's new
+  local value and the dependency values it was decided for: the identity for
+  the assessment, the point for the country), and increment the observation's
+  local revision. A child edit increments the revision and marks the
+  observation child-pending. A time-of-day-only date edit and a value-identical
+  write record nothing; `region_id` is preserve-only and never an intent.
+- **Sync-owned writes are never user edits.** The pull's field apply, media
+  materialization, adoptions, link repair and baselines record no intent and
+  move no revision.
+- **One guarded commit per sync result.** Every local commit a push, pull,
+  resolution or materialization derives from what it read goes through
+  `commit_sync_result`: the sync-owned field apply, the baseline, the retired
+  intents, the review and the derived status, in one SQLite transaction,
+  conditional on the revision, `cloud_id` and link generation it read. A user
+  edit made after the read refuses it and holds the row, so the edit is never
+  stamped synced (audit D3, S1). Before D3 such a push is not acknowledged at
+  all (owner decision a): the baseline keeps its old value, and a later edit
+  of the same unit can show a spurious conflict, never a lost edit. The
+  guard also carries the baseline revision it read, so two sync results from
+  one read (a resolution beside a background pull) never both commit. A
+  settle retires only the intents of units the sync sent or saw converge;
+  a pull keeps the intents of local-only units, and with no baseline it never
+  overwrites a unit that has a live intent.
+- **Child writes a sync makes** (materialized media, image and measurement
+  link stamps, adopted cloud image edits) are checked against the
+  observation's guard in their own transaction and skipped once the user
+  edited, unlinked or reset it; the next sync reads it again.
+- **Separately selectable states.** Pending (intents, a hold, a review or
+  child-pending), review, child-pending and the quota block are distinct;
+  `sync_status` is derived from them in the same transaction. A review is its
+  own state: an ordinary edit never clears it (audit D7). It ends with a
+  resolution, or when a classification finds the sides converged. Media work
+  is settled only by a push that sent media: a refresh push or Download from
+  Cloud leaves it pending (audit S4). Cloud media still missing locally is
+  pull work: its synced time is cleared so the next pull retries it.
+- **Links.** Installing a link (after a POST, an adoption or an import) is
+  guarded by the link generation, the local `sync_key` and an expected
+  unlinked row, and commits with the judged baseline (audit S6). Unlinking
+  and an account reset increment the link generation and clear the link, the
+  intents, the reviews and the baseline in one transaction, so a request
+  still running for the old binding cannot put a link back. An account reset
+  also moves a database-wide binding generation: a sync that started before
+  it commits nothing afterwards, and a row its pull created for the old
+  account is removed again.
+- **Baselines** live in the `observation_sync_baselines` table, bound to the
+  observation, `cloud_id` and link generation they were stored for. They
+  replaced the `settings` snapshots; the migration (one transaction, with a
+  completion marker) moves them once, holds every row that was `dirty` (held
+  and child-pending, so it is classified again) and turns each pending
+  conflict-review marker into a whole-row review. The one-time repair script
+  (`tools/sync_b2_repair.py`) reports, without writing, and with `--apply`
+  records the units of held rows and of clean rows whose local value differs
+  from the baseline.
+- **Not in B2:** the attempt record, receipts and acknowledgement by unit
+  (D3), the field registry (C1) and the classifier's use of intents (C2).
+
 ## Retry-safe sequencing
 
 Image upload should proceed as:
@@ -1106,6 +1788,229 @@ Deletion should proceed as:
 5. purge permanently only through deliberate maintenance.
 
 An interruption after any step must be recoverable by repeating sync.
+
+## Cloud → desktop taxonomy identity
+
+The pull reads the cloud identity (`selected_sporely_taxon_id`, and
+`taxon_identity_state` plus the preserved external tuple where the server has
+the provenance columns; a server without them costs one retried read, once per
+client) and maps it to ONE coherent local identity
+(`_local_identity_columns_for_remote_claim`):
+
+| Cloud row | Local identity written |
+|---|---|
+| selected Sporely ID present in the installed taxonomy-v2 artifact, with a non-Sporely provider tuple the artifact's authoritative resolver maps to that same concept (or to the concept a name association presents it as) | `sporely_v2` / `external_id_resolution` with that tuple, artifact canonical name and rank as snapshot, provenance naming the resolving release and the cloud tuple (`_verified_cloud_selection`) |
+| selected Sporely ID present in the installed taxonomy-v2 artifact, otherwise | `sporely_v2` / `cloud_selected_unverified`, artifact canonical name and rank as snapshot, provenance naming the cloud state and the local release; a non-Sporely cloud tuple is kept beside it, flagged `cloud_provider_tuple_unverified` |
+| selected Sporely ID absent from the installed artifact (release mismatch, pre-v2 install) | `external_unresolved` `(sporely, sporely_taxon_id, <id>)` — preserved, never a bound integer |
+| `external_unresolved` with a complete tuple | the same tuple as `external_unresolved` |
+| no identity | no identity |
+| identity columns absent from the row | nothing — local identity untouched |
+
+The provider tuple never enters the identity sync key: a selection compares as
+`sporely:<id>` with or without it. The mapping runs where the identity is
+applied: creating a local row from the cloud, a pull without a stored
+snapshot, the owner's "use cloud" choice, and a three-way cloud-only identity
+change (pull or push-side adoption). There, a local row holding the same
+concept as `cloud_selected_unverified` is raised in place when the cloud row
+proves it (a local-only write). A row whose cloud identity has not changed
+since its baseline is not re-examined: the unchanged-observation fast path
+stays a no-op, so such rows keep `cloud_selected_unverified` until the cloud
+identity changes or the owner links them (Link / a picker selection). A
+proven adoption of the cloud's own concept is no identity change to push:
+both sides name the same concept, so the save carries no identity. Any other local identity for the
+same concept is left as is.
+
+Rules common to every write path:
+
+- The local row already holding the same identity is never rewritten, so a
+  picker-proven identity is not downgraded to the cloud token for the same
+  concept.
+- A cloud row without identity clears local identity only when the
+  identification (genus/species) changed; absence is not evidence against
+  local evidence for the same taxon.
+- A bare integer is never stored (the persistence write boundary refuses it).
+
+Creation (`_create_local_from_remote`) adopts the cloud identity. The
+explicit "keep cloud" resolution adopts it too: the owner chose that side.
+The automatic no-snapshot full apply does NOT overwrite a local claim (a
+proven identity or a preserved non-Sporely tuple) that differs from a
+non-empty cloud identity: nothing says which side changed, so it reports a
+"taxon identity" review, keeps the row dirty, and stores the snapshot WITHOUT
+the identity, leaving the identity baseline unknown so every later pull and
+the push preflight keep classifying the disagreement as a conflict. The
+three-way reconciliation of existing rows is described in the next section.
+
+## Identity in change detection
+
+The identity is the virtual observation field `taxon_identity`. It is never a
+cloud column and never sent as ordinary fields: pushing it means the identity
+operation of `save_observation` (D0 §4), which asserts a concept only for a
+proven identity. All sides use one key vocabulary
+(`sporely:<id>`, `external:<source>:<namespace>:<id>`, `""` for none):
+
+- **remote** — `selected_sporely_taxon_id`, else a complete
+  `external_unresolved` tuple, else `""`; a row without identity columns has
+  no key and is ignored by every rule below;
+- **baseline** — the key recorded in the stored snapshot; a snapshot stored
+  before this rule has none (**unknown**, distinct from `""`);
+- **local** — proven and `cloud_selected_unverified` IDs as `sporely:<id>`; an
+  unconfirmable cloud Sporely ID preserved as `(sporely, sporely_taxon_id, id)`
+  also as `sporely:<id>` (so holding it is no perpetual difference); other
+  external tuples as `external:…`; a legacy integer as `legacy:<id>` (never
+  equal to a cloud value).
+
+A local **claim** is a proven identity or a preserved non-Sporely external
+tuple; everything else (legacy, cloud-derived, manual text, none) is not the
+desktop's own evidence. "Identification edited locally" means genus or species
+is a local-only or conflicting field.
+
+`_classify_identity_sync_change`, in order:
+
+1. Local key equals remote key → nothing (`shared` if both moved from the
+   baseline).
+1a. **Desktop resolution of the cloud's own tuple** → **local-only**, when all
+   hold (`_local_identity_resolves_remote_tuple`): the cloud row holds only an
+   unresolved provider tuple; the local identity is proven by
+   `external_id_resolution` of exactly that persisted
+   `(source_system, namespace, external_id)`; local and cloud genus and species
+   are non-blank and equal; the installed release still maps the tuple to the
+   local ID (any failure: no); the identification is not edited locally; and
+   the local identity is not the one a known baseline records (the cloud moved
+   away from an unchanged desktop identity, so that cloud change wins below).
+   Both sides then name the same identification, the desktop with more
+   evidence, and the identity operation upgrades the cloud row. The no-snapshot pull keeps the
+   local proof, stores the observed cloud row (tuple included) as baseline and
+   leaves the row pending for that push; a later cloud clear or change then
+   reads as a conflict. Anything else follows the rules below (2026-12-01: 33
+   observations whose old-release IDs the cloud had replaced with NorTaxa
+   tuples, and which the 30 October backfill resolved, looped dirty as false
+   conflicts).
+1b. **Refused by the cloud release** → **nothing**, when all of these hold
+   (`_refused_identity_settled`):
+   - the local identity is proven, and the identification (genus/species) is
+     not edited locally;
+   - the cloud row carries its identity columns, and its identity is the one
+     the known baseline records (the cloud has not moved);
+   - the cloud holds no identity, or a provider tuple the installed release
+     resolves to the local Sporely ID. A cloud row naming a different concept
+     is never settled;
+   - the last push recorded that the cloud's release refused exactly this
+     local identity, with its provider tuple, while the cloud held exactly
+     this identity.
+
+   `save_observation` refuses a Sporely ID missing from the cloud's active
+   release, or preserves the provider tuple in the same call (`refused`,
+   `preserved_unresolved`, `enrichment_refused`; D0 §4.2), and the desktop
+   records the pair (`record_identity_release_refusal`,
+   `utils/cloud_sync_impl/identity_refusals.py`): the local setting
+   `sporely_cloud_identity_release_refusal_<cloud id>`, never sent to the
+   cloud, removed by Reset cloud link. A push that reads no cloud row (a
+   create) records nothing, so its first full pull still flags the identity
+   and the next push records it. An identity operation the cloud applies, a
+   cloud row that already holds the local Sporely ID, and a push of a row
+   whose local identity is no longer proven (cleared or unproven) remove the
+   record. The push-side stale-change check
+   (`_local_has_real_changes_since_snapshot`) applies the same rule to the live
+   cloud row, and without the live row it never applies it. `sync_status` plays
+   no part: the pull stamps rows synced without a push (media retry), so it
+   proves nothing about the identity write.
+   Limitation: a settled pair is not a change, so when the cloud release
+   later gains the ID nothing resends the identity by itself; the desktop
+   does not yet read `get_active_taxonomy_release` to resend a recorded pair
+   when the release changes (D0 §4.2).
+   2026-12-13: 32 observations resolved from the cloud's NorTaxa tuple and 2
+   picker picks re-dirtied on every full pull, because the cloud's scoped
+   release holds none of their IDs; a row the pull leaves dirty also keeps its
+   old snapshot, so the next full pull compared it again.
+2. Unknown baseline:
+   - local claim and a remote identity that differs → **conflict**;
+   - proven local, nothing in the cloud → **local-only** (the save asserts it);
+   - otherwise a non-claim local adopts a non-empty remote identity
+     (**remote-only**) unless the identification is edited locally.
+3. Known baseline: remote changed = remote ≠ baseline; local changed = local
+   claim ≠ baseline.
+   - remote changed and (local changed or identification edited locally) →
+     **conflict**;
+   - remote changed → **remote-only** (adopt, per the mapping above);
+   - local changed and proven → **local-only**; an unpushable local claim is
+     left alone, so it never keeps a row dirty.
+
+Push (`push_all`, which runs before pull) obeys the same classification.
+A remote-only identity is not sent: the save's acknowledged row applies it
+locally in the transaction that consumes the attempt (D3), so local identity
+and baseline agree and a stale local identity can never read as a local
+change for the next push to re-assert. With no stored snapshot, a
+disagreement that would be a conflict is not sent; it is reported and left
+for review, and its identity baseline stays unknown, so the next preflight
+blocks again. A proven desktop pick the cloud lacks is still asserted.
+
+A cloud row without identity clears local identity when three-way
+reconciliation (or the owner's explicit choice) says the cloud cleared it
+since the baseline; only the baseline-less full apply treats absence as "no
+evidence" while genus/species are unchanged.
+
+Consequences in the existing machinery: remote-only applies through
+`_apply_remote_observation_fields(fields={'taxon_identity'})`; a conflict
+blocks the snapshot advance, holds the row and keeps the identity out of the
+push until the review (`get_conflict_detail` shows a "Taxon identity" row;
+"this device" resolves through the resolution's save, "Sporely Cloud" through
+the pull mapping);
+`_remote_snapshot_has_meaningful_changes` and the converge fast path treat an
+identity-only cloud change as a change; `_local_has_real_changes_since_snapshot`
+counts a proven identity the baseline does not record, so a desktop pick is
+never cleared as "no real change" before the save is built. A pre-identity snapshot
+reconciles once and is then recorded.
+
+Regression: `tests/test_cloud_identity_change_detection.py`,
+`tests/test_cloud_identity_pull.py`, `tests/test_cloud_identity_fail_closed.py`.
+
+## Red List follows the identification it assesses
+
+A Red List category is an assessment of one taxon. It must never become the
+current value of an observation whose committed identification is a
+different taxon.
+
+- The observation dialog restores the Red List only from the persisted
+  columns. `ai_state_json` is provider/UI history (the per-image prediction a
+  user highlighted), not the committed identity, and its category is never
+  borrowed. Regression: `tests/test_red_list_ai_history_not_promoted.py`.
+- A push never fills local NULL Red List columns from the cloud row (the D3
+  desktop removed the AI and Red List gap-fill, audit §8 item 11). A save
+  carries only the units the user changed; a taxon replacement carries its
+  assessment: the user's, the cloud's restated for the same taxon in other
+  letters, or an explicit clear (D0 §4.4), so a previous taxon's category
+  never travels with a new identification. A cloud-only Red List change is
+  applied locally from the acknowledged row.
+  Regression: `tests/test_red_list_push_merge_follows_identification.py`.
+
+Found in the taxonomy-v2 closeout observation-917 integrity round-trip.
+
+## Mosaic signature survives the sync's own working-file swap
+
+The local mosaic signature (`_local_spore_mosaic_signature`) fingerprints each
+source image by resolved path, size and mtime, so a genuine local file
+replacement re-renders the mosaic. Pull-side materialization
+(`_sync_existing_remote_image_to_local`) may itself replace a microscope
+working file with the cloud copy — for example `P9150704.jpg` →
+`P9150704.webp` on the same pixel grid. That swap is the sync's own
+write-back, not a user edit, and must not make the next push re-render and
+re-key an unchanged mosaic (the no-op fast-path contract).
+
+- When the stored signature was **current immediately before** the swap, the
+  swap re-stamps it from the post-swap inputs, exactly as the same function
+  already re-stamps the image file signature.
+- A signature that was already stale is left alone, so an out-of-date mosaic
+  is still rebuilt. A file replaced outside sync still changes the signature.
+- Float write-backs from the pull do not trigger rebuilds: the signature
+  canonicalises floats to 6 decimal places.
+- The pusher and `_current_local_mosaic_signature` share one eligibility query
+  (`_load_spore_mosaic_eligible_rows`), so the rows a signature covers cannot
+  drift from the rows the mosaic is rendered from.
+
+Regression: `tests/test_cloud_spore_mosaic_signature.py`
+(`test_sync_swap_of_microscope_working_file_carries_a_current_mosaic_signature_forward`
+and its guards). Found in the taxonomy-v2 closeout observation-917 integrity
+round-trip, where the swap was proven to be the sole trigger.
 
 ## Public spore mosaic after conflict resolution
 
@@ -1293,7 +2198,7 @@ Stage 1 implemented on desktop:
 - `SporelyCloudClient.upload_image_file` and `SporelyCloudClient.upload_original_image_file` refuse to send bytes for an image the user has unchecked, raising `CloudImageBytesNotDesiredError`. The gate fails closed on missing identity: normal-path callers must pass valid `observation_id` and `image_id`; recovery flows opt in by passing `recovery_authorized=True` (the only intentional exception, waiving the identity requirement for auditability).
 - `_push_images_for_observation` guards the two byte-upload call sites and the `prepare_images_cb=None` fallback branch with the same predicate.
 - Identity repair (`_associate_persisted_cloud_images`) is decoupled from the checkbox and works by unambiguous `desktop_id` match.
-- A non-destructive initializer `_initialize_cloud_image_storage_desired_state_for_observation` seeds the storage-excluded set on the first sync path (invoked at the top of `_push_images_for_observation`, immediately after pending image tombstones are pushed, before any candidate filtering or byte-upload boundary) — not on gallery open — so background/headless sync cannot upload the full local microscope set for an observation the user has never viewed. It is now a thin alias of `_ensure_cloud_image_storage_intent_initialized`, the canonical per-image intent-ledger entry point (see "Storage of desired cloud image-byte state" above). UI still calls the same initializer for display consistency but is not required for correctness. Per-image seeding rules follow the ledger semantics: uploaded images stay desired; delete-pending / deleted images are excluded; local-only field images stay desired; each local-only microscope image is decided on its own — the retired group-freeze rule (per-magnification sparse default gated on whether any image in the group already had a cloud identity) is gone.
+- A non-destructive initializer `_initialize_cloud_image_storage_desired_state_for_observation` seeds the storage-excluded set on the first sync path (invoked at the top of `_push_images_for_observation`, immediately after pending image tombstones are pushed, before any candidate filtering or byte-upload boundary) — not on gallery open — so background/headless sync cannot upload the full local microscope set for an observation the user has never viewed. It is now a thin alias of `_ensure_cloud_image_storage_intent_initialized`, the canonical per-image intent-ledger entry point (see "Storage of desired cloud image-byte state" above). UI still calls the same initializer for display consistency but is not required for correctness. Per-image seeding rules follow the ledger semantics: uploaded images stay desired; delete-pending / deleted images are excluded; local-only field images stay desired; each local-only microscope image is decided on its own — the retired group-freeze rule (per-magnification sparse default gated on whether any image in the group already had a cloud identity) is gone. Since 2026-11-15 a local-only microscope image defaults to excluded; the one-per-magnification keeper for new groups is gone too.
 - Byte-upload ordering invariant: `cloud_image_bytes_desired` is absence-based and does not consult the ledger, so every byte-upload path MUST run `_ensure_cloud_image_storage_intent_initialized` before evaluating desiredness. Currently enforced by convention at push start (`_push_images_for_observation`) and at the dirty scan.
 - Legacy Artsobs publication exclusions are not migrated into the new set.
 - The reason enum split: `PENDING_REASON_EXCLUDED` remains for internal `excluded_ids` arguments; the new `PENDING_REASON_NOT_DESIRED_BY_USER` reports gallery-desired-state rejects.
@@ -1301,7 +2206,7 @@ Stage 1 implemented on desktop:
 Not yet:
 
 - Fold gallery UI to expose the checkbox as a Sporely Cloud state control (already the case) with matching help text and audit surface.
-- Move Artsobservasjoner/iNaturalist publication selection to its own, separately-scoped UI decision surface with its own default rules.
+- ~~Move Artsobservasjoner/iNaturalist publication selection to its own, separately-scoped UI decision surface with its own default rules.~~ Decided otherwise on 2026-11-15 (owner): publication follows the cloud selection, one checkbox (see "External publication follows the cloud selection").
 - Surface any legacy `artsobs_publish_excluded_image_ids_<obs>` values that correspond to visible cloud photos as audit hints without mutating cloud state.
 
 ### Phase 3 — repair desktop image algorithm (future work)
@@ -1473,7 +2378,9 @@ the validated pair within the same transaction. Same-value retries make no
 writes. A failing second write rolls back both. No bypass flag or definer
 privileges are used. The same enum pair may legitimately be kept for new
 coordinates (a new `device_gps`/`acquired` fix). The RPC does not collect GPS
-or classify client actions. An INSERT may carry a compatible pair together
+or classify client actions. The D2 web and the D3 desktop send the same
+bundle as the `set_point` location operation of `save_observation` (D0 §5.1),
+which applies these rules. An INSERT may carry a compatible pair together
 with its coordinates; INSERTs without the fields store NULL/NULL.
 
 ### Location outcome semantics (frozen transitions)
@@ -1542,10 +2449,11 @@ where acquisition was never observed. The full table is in
   inserted atomically with the coordinates in the single observation INSERT.
   An incomplete or incompatible pair is dropped (NULL/NULL) before the insert,
   so provenance can never block an upload. Legacy queue items carry no pair.
-- **Manual location.** The find-detail map picker saves through
-  `set_observation_location` as `manual`/`acquired` with NULL altitude and
-  accuracy. The web app has no coordinate-clearing UI; an aware clear must use
-  the RPC with `none`/`skipped`.
+- **Manual location.** The find-detail map picker saves the point as
+  `manual`/`acquired` with NULL altitude and accuracy: since D2 as the
+  `set_point` operation of `save_observation`, before D2 through
+  `set_observation_location`. The web app has no coordinate-clearing UI; an
+  aware clear must send `none`/`skipped`.
 - **Adding photos** to an existing find writes image rows only (with their own
   `ingest_method`) and never touches the find's coordinates or provenance.
 - **Pre-migration targets.** A queue INSERT rejected for missing provenance
@@ -1573,16 +2481,17 @@ The desktop client (`sporely`) must:
    before provenance (no provenance keys) treats the baseline pair as equal to
    the current cloud pair, so adopting the cloud pair is not a local change and
    produces no push.
-4. **Preserve on unrelated edits.** Ordinary observation PATCHes never include
+4. **Preserve on unrelated edits.** Ordinary observation writes never include
    `location_source` or `location_status`. Value-identical coordinate resends
    are allowed but should be avoided by comparing before writing.
 5. **Coordinate changes.** A desktop coordinate change whose origin the desktop
    knows (manual entry → `manual`/`acquired`; image EXIF → `image_exif`/
-   `acquired`; deliberate clear → `none`/`skipped`) must use
-   `set_observation_location` with all seven arguments. Any other coordinate
-   change uses the ordinary PATCH and accepts server invalidation to NULL/NULL;
-   the desktop must not guess a pair. After either write the baseline records
-   the resulting server pair (NULL/NULL after a legacy coordinate PATCH).
+   `acquired`; deliberate clear → `none`/`skipped`) must send that pair with
+   the coordinates (`set_point` of `save_observation` since D3;
+   `set_observation_location` with all seven arguments before). Any other
+   coordinate change sends no pair and accepts server invalidation to
+   NULL/NULL; the desktop must not guess a pair. After either write the
+   baseline records the resulting server pair.
 6. **First upload.** A new cloud observation INSERT may include a compatible
    pair with its coordinates when the desktop knows it; otherwise it omits both
    fields. Desktop-created images omit `ingest_method` (NULL) in the initial
@@ -1602,3 +2511,81 @@ Older desktop clients without this support keep working: they preserve
 provenance on unrelated edits, and the server invalidates it on their actual
 coordinate changes. No image byte upload, media-key change or child
 media-version bump is required merely to assign location provenance.
+
+### Desktop implementation (sporely-py Stage 4)
+
+How the desktop meets the requirements above, against sporely-web
+`feature/photo-provenance` at `1029975`:
+
+- **Storage.** SQLite `observations.location_source`/`location_status` and
+  `images.ingest_method` are nullable TEXT, added by `database/schema.py`. The
+  local pair is part of the coordinate bundle: `ObservationDB.update_observation`
+  stores an explicitly passed pair (NULL included) and otherwise clears it
+  whenever latitude or longitude actually changes (sync GPS tolerance), the
+  local mirror of the server trigger. A stale pair therefore never describes
+  new coordinates, and a writable local pair always means the desktop
+  attributed the current coordinates.
+- **Reads.** Observation reads select the pair, `gps_altitude` and
+  `gps_accuracy`, and image reads select `ingest_method`, from the owner base
+  tables; a target rejecting the provenance columns is re-read without that
+  group once per client (as for identity provenance).
+- **Snapshots and merge.** The baseline records the pair, altitude and
+  accuracy only when the cloud row carries them. Comparison skips the pair
+  entirely for a cloud row without the columns; a baseline without it uses the
+  current cloud pair. The desktop stores no altitude or accuracy: a cloud
+  change to them (against a baseline that recorded them) is a cloud bundle
+  change, and their local absence is never a local change. Latitude,
+  longitude, altitude, accuracy and the pair are one bundle: changed on both
+  sides it is a conflict on the coordinates unless both sides hold the same
+  latitude/longitude (shared; the cloud pair is taken). The local pair alone is never
+  a local change: where local coordinates are not a pending change, a
+  differing cloud pair is adopted by a local write only, including on the
+  fast pull and in Download from Cloud. Applying cloud coordinates applies the
+  cloud pair with them.
+- **Attribution.** The Observation details dialog attributes a coordinate
+  edit made in it: coordinates equal to those last applied from a photo's EXIF
+  are `image_exif`/`acquired` — a new observation whose coordinates Prepare
+  Images took from a photo imported in that session (the GPS the file's own
+  EXIF held at import, not values typed over it in Prepare Images, of a file
+  without a stored image row; stored or cloud-materialised images can carry
+  Sporely-written GPS and never count) opens attributed to it, and that photo's
+  EXIF stays the reference for later edits in the dialog; a deliberate clear of an existing
+  observation is `none`/`skipped`; any other change (typed values, map link)
+  is `manual`/`acquired`. A new observation whose coordinates were typed in
+  Prepare Images (and are not that EXIF) opens `manual`/`acquired`.
+  Unchanged coordinates keep the pair the opened
+  record holds for them; a new observation saved without coordinates stays
+  unattributed. An attribution survives an Edit Images detour (details dialog
+  → Prepare Images → details dialog, for new and existing observations) while
+  Prepare Images keeps those coordinates; if Prepare Images replaces them the
+  change is of unknown origin, except that a new observation attributes them
+  as above on reopening. Prepare Images itself and every other coordinate
+  writer do not attribute.
+- **Push.** A changed point of an existing observation is the `set_point`
+  location operation of `save_observation` (D3, D0 §5.1;
+  `build_location_operation`), with NULL altitude and accuracy (the desktop
+  stores neither) and the local pair when it is writable for the new
+  coordinates; otherwise it carries no pair and the server invalidates it. A
+  country sent without its point is bound to the cloud's exact point
+  (`annotate_point`), or sent with a no-point `set_point` when the cloud has
+  none. A new observation INSERT carries a writable pair, retried once without
+  it on a target lacking the columns. The baseline is the save's acknowledged
+  row.
+- **Conflict review.** The review classifies the coordinates with the same
+  bundle rule (one-sided bundle changes are automatic decisions; a two-sided
+  one lists latitude and longitude as one choice). A plan applies one side to
+  both coordinates and refuses mixed sides. Taking the cloud side applies its
+  pair with the coordinates; keeping this device's side sends the point as
+  the location operation of the resolution's save (coordinates equal to the
+  cloud row are not resent). The reviewed drift fingerprints include the local
+  pair and the cloud pair, altitude and accuracy, so a change to any of them
+  after review refuses the plan before any write. A cloud change after the
+  resolution read it answers the save with `conflict`, and nothing more is
+  written (D3).
+- **Images.** `ingest_method` is adopted locally as received (absent key:
+  unchanged) when an image is created or matched on pull, including
+  metadata-only anchors. No image write payload (`_IMG_PUSH_COLS`, anchor
+  payloads) contains it and it is outside the image snapshot and media
+  signature, so it causes no upload, media-key change or version bump.
+- **Download from Cloud.** It never calls `save_observation`, so it sends
+  no location to the cloud.
