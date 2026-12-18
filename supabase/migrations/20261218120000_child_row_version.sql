@@ -207,6 +207,12 @@ ALTER TABLE public.spore_measurements ENABLE ALWAYS TRIGGER zzx_spore_measuremen
 -- fence of 20261126120000, as D1's save_writer_account_deleting reads it):
 -- a parent is never read as an empty inventory. Floats are rendered exactly
 -- (extra_float_digits = 1, as D1), whatever the caller's setting.
+-- Exposure (owner review 2026-12-18): it returns exactly what the caller
+-- can SELECT directly (table-level SELECT, owner-only read policies, no
+-- RESTRICTIVE policy; the pgTAP parity block fails if that changes), never
+-- to a non-owner whatever the observation's audience. The foreign_child
+-- refusal discloses one bit: some child of the caller's own observation is
+-- not the caller's (no id, kind, count or value of it).
 -- Consumers: the desktop's identical-copy acknowledgement, review
 -- refinement, and jobs that need a complete input set; they treat
 -- "complete": false as no coherent read and leave the work pending.

@@ -28,7 +28,8 @@ INSERT INTO public.observations (id, user_id, date, visibility, is_draft, notes)
   (99160005, '00000000-0000-4000-8000-0000000d6a01', '2026-12-01', 'private', false, 'foreign measurement parent'),
   (99160006, '00000000-0000-4000-8000-0000000d6a01', '2026-12-01', 'private', false, 'large parent'),
   (99160007, '00000000-0000-4000-8000-0000000d6a03', '2026-12-01', 'private', false, 'erasing parent'),
-  (99160008, '00000000-0000-4000-8000-0000000d6a01', '2026-12-01', 'private', false, 'parent without photos');
+  (99160008, '00000000-0000-4000-8000-0000000d6a01', '2026-12-01', 'private', false, 'parent without photos'),
+  (99160009, '00000000-0000-4000-8000-0000000d6a02', '2026-12-01', 'public', false, 'other public parent');
 
 -- Metadata-only microscope photos (no storage key, so no key-ownership work).
 INSERT INTO public.observation_images (id, observation_id, user_id, storage_path, image_type, notes, row_version)
@@ -339,6 +340,79 @@ SELECT is((SELECT proconfig FROM pg_proc WHERE oid = 'public.get_observation_chi
           ARRAY['search_path=""', 'extra_float_digits=1'], 'with an empty search_path and exact floats');
 SELECT is((SELECT provolatile::text FROM pg_proc
             WHERE oid = 'public.get_observation_child_inventory(bigint)'::regprocedure), 's', 'and STABLE');
+
+-- ---------------------------------------------------------------------------
+-- Exposure parity (owner review, 2026-12-18). The inventory runs as its owner
+-- and returns whole rows (to_jsonb), so it is safe only while it returns
+-- exactly what the caller could already SELECT from the three tables
+-- directly: every column, the owner's rows only, tombstones included. These
+-- assertions fail if a later migration narrows the owner's direct read (a
+-- column-level grant in place of the table grant, a RESTRICTIVE policy, or a
+-- SELECT policy other than the owner policy); the inventory must then be
+-- reviewed and narrowed in the same migration.
+-- ---------------------------------------------------------------------------
+
+SELECT ok(has_table_privilege('authenticated', 'public.observations', 'SELECT')
+          AND has_table_privilege('authenticated', 'public.observation_images', 'SELECT')
+          AND has_table_privilege('authenticated', 'public.spore_measurements', 'SELECT'),
+          'authenticated holds table-level SELECT on all three tables (every column, so whole rows add nothing)');
+SELECT is((SELECT count(*)::int FROM pg_policies
+            WHERE schemaname = 'public'
+              AND tablename IN ('observations', 'observation_images', 'spore_measurements')
+              AND permissive = 'RESTRICTIVE'), 0,
+          'no RESTRICTIVE policy narrows the owner''s read of the three tables');
+SELECT set_eq($$ SELECT tablename::text || ':' || policyname::text || ':' || roles::text || ':' || qual
+                   FROM pg_policies
+                  WHERE schemaname = 'public'
+                    AND tablename IN ('observations', 'observation_images', 'spore_measurements')
+                    AND cmd IN ('SELECT', 'ALL') $$,
+              ARRAY['observations:phase7_observations_read:{authenticated}:(auth.uid() = user_id)',
+                    'observation_images:phase7_observation_images_read:{authenticated}:(auth.uid() = user_id)',
+                    'spore_measurements:spore_measurements_owner_read:{authenticated}:(user_id = auth.uid())'],
+              'the only read policies are the unconditional owner reads the inventory mirrors');
+-- The inventory carries no more than a direct read: compare its parent and
+-- child keys with the tables' columns, then the whole payload with the
+-- caller's own direct reads (a purged tombstone included).
+SELECT set_config('request.jwt.claims', '', true);  -- (the server's purge, not the owner's)
+UPDATE public.observation_images SET purged_at = now() WHERE id = 99161002;
+SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-4000-8000-0000000d6a01","role":"authenticated"}', true);
+SET LOCAL ROLE authenticated;
+SELECT is(public.get_observation_child_inventory(99160009), NULL,
+          'another owner''s public observation returns NULL too (audience never admits a non-owner)');
+SET LOCAL extra_float_digits = 1;
+SELECT is(public.get_observation_child_inventory(99160001) -> 'observation',
+          (SELECT to_jsonb(o) FROM public.observations AS o WHERE o.id = 99160001),
+          'the parent equals the caller''s direct read of it');
+SELECT is(public.get_observation_child_inventory(99160001) -> 'images',
+          (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM public.observation_images AS i
+            WHERE i.observation_id = 99160001),
+          'the photos equal the caller''s direct read (the purged tombstone included)');
+SELECT is(public.get_observation_child_inventory(99160001) -> 'measurements',
+          (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM public.spore_measurements AS m
+             JOIN public.observation_images AS i ON i.id = m.image_id WHERE i.observation_id = 99160001),
+          'the measurements equal the caller''s direct read');
+SELECT set_eq($$ SELECT jsonb_object_keys(public.get_observation_child_inventory(99160001) -> 'observation') $$,
+              $$ SELECT column_name::text FROM information_schema.columns
+                  WHERE table_schema = 'public' AND table_name = 'observations' $$,
+              'the parent object has exactly the columns of observations');
+SELECT set_eq($$ SELECT jsonb_object_keys(public.get_observation_child_inventory(99160001) -> 'images' -> 0) $$,
+              $$ SELECT column_name::text FROM information_schema.columns
+                  WHERE table_schema = 'public' AND table_name = 'observation_images' $$,
+              'a photo object has exactly the columns of observation_images');
+SELECT set_eq($$ SELECT jsonb_object_keys(public.get_observation_child_inventory(99160001) -> 'measurements' -> 0) $$,
+              $$ SELECT column_name::text FROM information_schema.columns
+                  WHERE table_schema = 'public' AND table_name = 'spore_measurements' $$,
+              'a measurement object has exactly the columns of spore_measurements');
+-- Every row the inventory returns is one the caller reads directly.
+SELECT is((SELECT count(*)::int
+             FROM jsonb_array_elements(public.get_observation_child_inventory(99160001) -> 'images') AS e
+            WHERE NOT EXISTS (SELECT 1 FROM public.observation_images AS i WHERE i.id = (e ->> 'id')::bigint)),
+          0, 'every photo returned is directly readable by the caller (tombstones included)');
+SELECT is((SELECT count(*)::int
+             FROM jsonb_array_elements(public.get_observation_child_inventory(99160001) -> 'measurements') AS e
+            WHERE NOT EXISTS (SELECT 1 FROM public.spore_measurements AS m WHERE m.id = (e ->> 'id')::bigint)),
+          0, 'every measurement returned is directly readable by the caller');
+RESET ROLE;
 
 SELECT * FROM finish();
 ROLLBACK;
