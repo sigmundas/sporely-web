@@ -280,13 +280,18 @@ What each step changes in production:
 | 3.1.4 final desktop sync | **write**: the real account, through v1.0.1's ordinary sync (rows, deletions, media uploads and deletions on R2; starting the app can also refresh its Auth session) |
 | 3.1.5 checkpoint 2 | none, as 3.1.1 and 3.1.2 |
 
+Paste each block below as a whole; each checking block runs in a subshell
+with `set -euo pipefail` and uses absolute paths (no `cd`, so no shell
+hook runs inside it), so a failed check aborts the block and prints no
+`...-ok` line. A missing `...-ok` line is a STOP.
+
 **Location and retention.** One new folder outside any repository and
 outside iCloud-synced folders, readable by the owner only. `mkdir` without
 `-p` fails if the folder exists, so nothing is overwritten:
 
     umask 077
-    B="$HOME/SporelyBackups/d4a-$(date -u +%Y%m%dT%H%M%SZ)"
-    mkdir -p "$HOME/SporelyBackups" && mkdir "$B" && mkdir "$B/cp1" "$B/cp2" || echo STOP
+    export B="$HOME/SporelyBackups/d4a-$(date -u +%Y%m%dT%H%M%SZ)"
+    ( set -euo pipefail; mkdir -p "$HOME/SporelyBackups"; mkdir "$B" "$B/cp1" "$B/cp2"; echo folder-ok )
 
 The dumps hold personal data (accounts, e-mail addresses, locations). Keep
 both checkpoints until the desktop release after D4a is verified, and at
@@ -299,22 +304,34 @@ percent-encoded); it is the same `$PROD_URL` as §2.6:
 
     unset SUPABASE_PROJECT_ID SUPABASE_DB_PASSWORD
     read -rs PROD_URL; export PROD_URL
-    case "$PROD_URL" in *zkpjklzfwzefhjluvhfw*) echo ref-ok;; *) echo STOP;; esac
+    case "$PROD_URL" in
+      postgresql://postgres.zkpjklzfwzefhjluvhfw:*@*.pooler.supabase.com:5432/postgres) echo ref-ok ;;
+      *) echo STOP ;;
+    esac
+
+The pattern checks the user name `postgres.<ref>`, the session-pooler host
+and port, and the database, not just a substring.
 
 **3.1.1 Checkpoint 1: database dump.** First confirm in the dashboard
 (Database → Backups) that the latest backup exists, and record the
 recoverable window: the daily backups and their retention, or, with PITR
 on, the PITR window (Supabase takes no daily backups while PITR is on).
-Then, from any directory:
+Then, from the root of the sporely-web checkout (the CLI picks its
+pg_dump image from `supabase/config.toml` there; a version-mismatch error
+from pg_dump is a STOP), with `C=cp1`:
 
-    supabase db dump --db-url "$PROD_URL" --role-only -f "$B/cp1/roles.sql"
-    supabase db dump --db-url "$PROD_URL"              -f "$B/cp1/schema.sql"
-    supabase db dump --db-url "$PROD_URL" --data-only --use-copy -f "$B/cp1/data.sql"
-    psql "$PROD_URL" -X -v ON_ERROR_STOP=1 -c "\copy (SELECT version, name FROM supabase_migrations.schema_migrations ORDER BY version) TO '$B/cp1/migrations.csv' CSV HEADER"
-    grep -c '^COPY "public"."observations"' "$B/cp1/data.sql"     # must print 1
-    grep -c '^COPY "private"\.' "$B/cp1/data.sql"                 # must be > 0
-    grep -c '^COPY "auth"."users"' "$B/cp1/data.sql"               # must print 1
-    ( cd "$B/cp1" && shasum -a 256 roles.sql schema.sql data.sql migrations.csv > SHA256SUMS && ls -l && cat SHA256SUMS )
+    export C=cp1
+    ( set -euo pipefail
+      for f in roles.sql schema.sql data.sql migrations.csv SHA256SUMS; do [ ! -e "$B/$C/$f" ]; done
+      supabase db dump --db-url "$PROD_URL" --role-only -f "$B/$C/roles.sql"
+      supabase db dump --db-url "$PROD_URL" -f "$B/$C/schema.sql"
+      supabase db dump --db-url "$PROD_URL" --data-only --use-copy -f "$B/$C/data.sql"
+      psql "$PROD_URL" -X -v ON_ERROR_STOP=1 -c "\copy (SELECT version, name FROM supabase_migrations.schema_migrations ORDER BY version) TO '$B/$C/migrations.csv' CSV HEADER"
+      [ "$(grep -c '^COPY "public"."observations"' "$B/$C/data.sql")" = 1 ]
+      [ "$(grep -c '^COPY "private"\.' "$B/$C/data.sql")" -gt 0 ]
+      [ "$(grep -c '^COPY "auth"."users"' "$B/$C/data.sql")" = 1 ]
+      shasum -a 256 "$B/$C/roles.sql" "$B/$C/schema.sql" "$B/$C/data.sql" "$B/$C/migrations.csv" > "$B/$C/SHA256SUMS"
+      ls -l "$B/$C"; cat "$B/$C/SHA256SUMS"; echo dump-ok )
 
 Any output line `Initialising login role` or a mention of network bans
 means the CLI is calling the Management API: STOP (it must not, with
@@ -331,27 +348,40 @@ Supabase's own backups. Media are on R2 and in no dump.
     Recoverable window (daily retention or PITR): ________ latest backup: ________
 
 **3.1.2 Checkpoint 1: desktop copies.** For every desktop installation that
-syncs to the owner's account. Quit Sporely. Take the two database paths
-from Sporely's database settings (v1.0.1 can keep `mushrooms.db` and
-`reference_values.db` in different places); by default both are in
-`$HOME/Library/Application Support/Sporely`:
+syncs to the owner's account. Quit Sporely. The database settings dialog
+shows only the main database folder, and v1.0.1 can keep
+`reference_values.db` elsewhere (legacy settings), so read the paths from
+the settings file (default location shown; it prints only these keys):
 
-    DB="$HOME/Library/Application Support/Sporely/mushrooms.db"
-    REF="$HOME/Library/Application Support/Sporely/reference_values.db"
-    H=macbook-real          # one name per installation and profile
-    lsof "$DB" "$REF"       # must print nothing (no process holds them, including `python main.py`)
-    ls -l "$DB"* "$REF"*    # both present and non-empty; any -wal absent or 0 bytes
+    grep -E '"(database_folder|database_path|reference_database_path)"' \
+      "$HOME/Library/Application Support/Sporely/app_settings.json"
 
-A non-empty `-wal` means data may not be in the main file yet: STOP, start
-Sporely, quit it properly, and check again. Then:
+With no such key, both files are in `$HOME/Library/Application
+Support/Sporely`. `database_folder` holds both; otherwise
+`database_path` / `reference_database_path` name each file (a reference
+path that is not set is beside `mushrooms.db`). Set, per installation and
+profile (`H` is a short, unique name for it):
 
-    cp -n "$DB"  "$B/cp1/desktop-$H-mushrooms.db"
-    cp -n "$REF" "$B/cp1/desktop-$H-reference_values.db"
-    cmp "$DB" "$B/cp1/desktop-$H-mushrooms.db" && cmp "$REF" "$B/cp1/desktop-$H-reference_values.db" && echo copy-ok
-    ( cd "$B/cp1" && shasum -a 256 desktop-$H-*.db | tee -a SHA256SUMS )
-    sqlite3 "file:$B/cp1/desktop-$H-mushrooms.db?immutable=1" 'PRAGMA integrity_check'          # must print ok
-    sqlite3 "file:$B/cp1/desktop-$H-reference_values.db?immutable=1" 'PRAGMA integrity_check'   # must print ok
-    ( cd "$B/cp1" && shasum -a 256 -c SHA256SUMS )                                              # all OK: nothing changed
+    export H=macbook-real
+    export DB="$HOME/Library/Application Support/Sporely/mushrooms.db"
+    export REF="$HOME/Library/Application Support/Sporely/reference_values.db"
+    ( set -euo pipefail
+      [ -s "$DB" ]; [ -s "$REF" ]
+      if lsof "$DB" "$REF" >/dev/null 2>&1; then echo "a process holds the database"; false; fi
+      for w in "$DB-wal" "$REF-wal"; do [ ! -s "$w" ]; done
+      cp -n "$DB"  "$B/$C/desktop-$H-mushrooms.db"
+      cp -n "$REF" "$B/$C/desktop-$H-reference_values.db"
+      cmp "$DB"  "$B/$C/desktop-$H-mushrooms.db"
+      cmp "$REF" "$B/$C/desktop-$H-reference_values.db"
+      shasum -a 256 "$B/$C/desktop-$H-mushrooms.db" "$B/$C/desktop-$H-reference_values.db" | tee -a "$B/$C/SHA256SUMS"
+      [ "$(sqlite3 "file:$B/$C/desktop-$H-mushrooms.db?immutable=1" 'PRAGMA integrity_check')" = ok ]
+      [ "$(sqlite3 "file:$B/$C/desktop-$H-reference_values.db?immutable=1" 'PRAGMA integrity_check')" = ok ]
+      shasum -a 256 -c "$B/$C/SHA256SUMS"
+      echo desktop-copy-ok )
+
+A non-empty `-wal` means data may not be in the main file yet: STOP. Do
+not start the real profile to fix it before authorization 1 is given (a
+start can refresh its Auth session); resolve it with the owner.
 
 (`immutable=1` opens the copy without a lock, `-wal` or `-shm` file, so the
 check cannot change it.) The images folder is not copied: the owner's own
@@ -364,19 +394,22 @@ local originals.
 not list queued deletions of observations that are already gone locally,
 so read the queues from the checkpoint-1 copy:
 
-    sqlite3 "file:$B/cp1/desktop-$H-mushrooms.db?immutable=1" \
+    sqlite3 "file:$B/$C/desktop-$H-mushrooms.db?immutable=1" \
       "SELECT 'observation', key, value FROM settings WHERE key LIKE 'sporely_cloud_observation_delete_pending_%';
        SELECT 'photo', id, local_observation_id, local_image_id, deleted_cloud_id, deleted_at FROM image_tombstones WHERE delete_synced_at IS NULL;"
 
-Every row is a deletion that 3.1.4 sends: an observation deletion removes
-its media on R2 before the rows, which no database backup can restore; a
-photo tombstone marks that photo deleted in the cloud. If any row is not
-intended, STOP and resolve it with the owner before the drain.
+Every row is a deletion intent that 3.1.4 may send (v1.0.1 skips or
+cancels some: another account's intent, a relinked observation, a
+protected photo). An observation deletion removes its media on R2 before
+the rows, which no database backup can restore; a photo tombstone marks
+that photo deleted in the cloud. If any row is not intended, STOP and
+resolve it with the owner before the drain.
 
 **3.1.4 Final desktop sync (production write).** One installation at a
 time: start Sporely v1.0.1 with the real profile and use **Settings →
-Profile & Cloud → Sync now** (not the Sync button in the observation list:
-its follow-up also uploads pending photos to Artsobservasjoner). If the
+Preferences → Profile & Cloud → Sync now** (not the Sync button in the
+observation list: its follow-up also uploads pending photos to
+Artsobservasjoner). If the
 sync offers to delete local copies of photos, decline. This is the drain:
 v1.0.1 sends every pending local change of the real account (POST,
 whole-row PATCH, identity and location RPCs, the deletions found in
@@ -388,8 +421,9 @@ Then quit Sporely and **leave the real desktop profile closed until §3.2
 is verified**, so no v1.0.1 write is in flight while the trigger is
 installed and checkpoint 2 stays the desktop's last state.
 
-**3.1.5 Checkpoint 2.** Repeat 3.1.1 and 3.1.2 exactly, with `cp2` in place
-of `cp1`, and the 3.1.3 query on the `cp2` copy (it must return no rows).
+**3.1.5 Checkpoint 2.** Repeat 3.1.1 and 3.1.2 exactly with `export C=cp2`
+(the same `B`), and the 3.1.3 query on the `cp2` copy (it must return no
+rows).
 Checkpoint 1 stays untouched. Record:
 
     Checkpoint 2: time (UTC) ________ sizes ________ SHA-256 ________
@@ -402,7 +436,8 @@ only by Supabase's own backups (with daily backups alone, writes after the
 last backup are not covered). Start §3.2 in the same session.
 
 **Stop conditions for 3.1** (stop, record, and do not start §3.2):
-- `$PROD_URL` does not contain `zkpjklzfwzefhjluvhfw`, the dashboard shows
+- a block does not print its `...-ok` line;
+- `$PROD_URL` does not match the pattern, the dashboard shows
   another project, or the CLI prints `Initialising login role` or a
   network-ban message;
 - a dump command fails, a file is empty, or a `COPY` check fails;
@@ -597,7 +632,8 @@ a checkpoint into an isolated database and copy back only the rows needed.
   test account is 0, and no build that calls `save_observation` against
   production has been used (PR #100's Cloudflare preview points at the
   production backend by default, `src/supabase.js`; no Android 0.8.0 build
-  has been distributed). Otherwise it is a fix forward. It is not prepared in advance; it needs Codex review and the
+  has been distributed), and the owner keeps that preview closed until the
+  measure is applied. Otherwise it is a fix forward. It is not prepared in advance; it needs Codex review and the
   owner's authorization. Do not proceed to 3.3.
 - **After 3.3 (web).** Fix forward. Emergency web rollback: redeploy the
   recorded previous Cloudflare build (§2.11). The server stays as it is.
