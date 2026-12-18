@@ -374,7 +374,10 @@ SELECT ok(NOT has_table_privilege(r, t, 'TRIGGER'), t || ': ' || r || ' has no T
 -- SECURITY DEFINER flags and settings, and the tables' owners, RLS flags and
 -- TRIGGER grantees (the migration refuses to install otherwise). A later
 -- change to any of them updates this value, never the migration's.
-SELECT is(private.save_observation_trigger_fingerprint(), '8119b721c6e4f65fa65b91e9f79be40a',
+-- 20261218120000 (D6 version half) adds zzx_observation_images_row_version
+-- (SECURITY INVOKER, search_path '', assigns NEW.row_version only), reviewed
+-- as safe under the definer.
+SELECT is(private.save_observation_trigger_fingerprint(), '066774961b630e2f89bdd6ba1c7ea823',
           'the triggers on the tables a save writes are exactly the reviewed set');
 -- The same extra trigger with and without a WHEN predicate: only the
 -- predicate differs, and the fingerprint sees it. Its firing mode counts too.
@@ -389,7 +392,7 @@ SELECT isnt(private.save_observation_trigger_fingerprint(), :'fp_plain',
             'adding only a WHEN predicate to a trigger changes the fingerprint');
 DROP TRIGGER a_test_predicate ON public.spore_measurement_mosaics;
 ALTER TABLE public.observations DISABLE TRIGGER trg_observation_media_version_cascade;
-SELECT isnt(private.save_observation_trigger_fingerprint(), '8119b721c6e4f65fa65b91e9f79be40a',
+SELECT isnt(private.save_observation_trigger_fingerprint(), '066774961b630e2f89bdd6ba1c7ea823',
             'disabling a trigger changes the fingerprint');
 ALTER TABLE public.observations ENABLE TRIGGER trg_observation_media_version_cascade;
 -- The trigger functions' bodies and security properties count, and so does
@@ -421,10 +424,10 @@ BEGIN
   ALTER TABLE private.observation_save_budget ENABLE ROW LEVEL SECURITY;
   INSERT INTO fp_change VALUES ('restored', private.save_observation_trigger_fingerprint());
 END $$;
-SELECT isnt((SELECT fp FROM fp_change WHERE k = c), '8119b721c6e4f65fa65b91e9f79be40a',
+SELECT isnt((SELECT fp FROM fp_change WHERE k = c), '066774961b630e2f89bdd6ba1c7ea823',
             'the fingerprint sees a change of: ' || c)
   FROM unnest(ARRAY['body', 'security_definer', 'search_path', 'trigger_grant', 'rls']) c;
-SELECT is((SELECT fp FROM fp_change WHERE k = 'restored'), '8119b721c6e4f65fa65b91e9f79be40a',
+SELECT is((SELECT fp FROM fp_change WHERE k = 'restored'), '066774961b630e2f89bdd6ba1c7ea823',
           'and is the reviewed value again once each change is undone');
 
 -- Calls the ACL refuses before the function runs.
