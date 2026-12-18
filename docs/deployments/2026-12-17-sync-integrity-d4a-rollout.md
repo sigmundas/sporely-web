@@ -65,7 +65,7 @@ Production head checked read-only on 2026-12-17: `20261209120000`
 versions are later, so no order exception is needed beyond the documented
 deferred `20260914090000`.
 
-**Version numbers (owner decision, open; required before §3.3).**
+**Version numbers (owner decision, open; required before §2).**
 `0.7.19` / versionCode 297 is released and must not be reused. Proposed:
 `0.8.0` / versionCode 298 (the save protocol changes). The bump has to be
 in the **web** deploy, not only in the Android build: the web and the apps
@@ -73,9 +73,12 @@ report `package.json`'s version, and D5's activity check (sporely-web
 `claude/d5-enforcement`, `docs/plans/active/2026-12-17-d5-enforcement.md`,
 precondition 3) can tell D2 clients from pre-D2 clients only if D4a ships
 a new version. So, once the owner has chosen the number, a "Release vX"
-commit (set `package.json`, then `node scripts/sync-version.mjs
---bump-code`) is added to PR #100 before §3.3, and the candidate SHA is
-recorded after it. It is not made before the owner chooses.
+commit is added to PR #100 **before §2** (the CI and contract gate runs on
+the recorded SHA): `npm run release:version:minor` for `0.8.0` (it runs
+`npm version minor --no-git-tag-version`, which updates `package.json` and
+`package-lock.json`, then `sync-version.mjs --bump-code` for Gradle). The
+candidate SHA is recorded after it. It is not made before the owner
+chooses.
 
 ## 1. Release-candidate evidence (recorded 2026-12-17, before §2)
 
@@ -103,8 +106,9 @@ All runs on the isolated test stack (`sporely-web-dbtest`, ports
         moves `row_version` 1 → 2; the next sync writes nothing.
       - C3: the released web's sparse and whole-form PATCHes are accepted
         and move the version; an unchanged whole-form PATCH does not.
-      - C4: a D2 `save_observation` on a v1.0.1 row answers `updated`; the
-        same call at the old version answers `conflict` and writes nothing.
+      - C4: a D2 `save_observation` on a v1.0.1 row answers `updated`; a
+        new call (fresh mutation id) at the old version answers `conflict`
+        and writes nothing.
       - C5: a D2 queue-style creation (INSERT with key, phase 2 at version
         1) is pulled by v1.0.1 as one local row; v1.0.1 writes nothing.
       - C6: v1.0.1 pulls every web edit (PATCH and `save_observation`) and
@@ -179,9 +183,9 @@ Not run, by design: the desktop D3 wire check (no D3 desktop ships in D4a).
    whether point-in-time recovery is on, here and in
    `docs/plans/active/2026-12-15-d1-follow-ups.md` §3. That section also
    asks for the retention to be stated in the privacy text that covers
-   receipts: the owner decides where that text lives and approves its
-   wording before §3.3 (a cleared receipt image lives on in backups for
-   the backup retention).
+   receipts: the owner decides where that text lives, approves its
+   wording, and it is published before §3.3 (a cleared receipt image lives
+   on in backups for the backup retention).
 
        Daily backup retention: ________  PITR: ________
 
@@ -231,7 +235,11 @@ Not run, by design: the desktop D3 wire check (no D3 desktop ships in D4a).
 - [ ] Desktop smoke tests in 3.2 and 3.3 use a **separate desktop test
       profile** signed in to the test account, never the owner's real
       profile (a desktop database is bound to the account it syncs).
-- [ ] **Media:** no R2 change in D4a. Nothing to back up.
+- [ ] **Media:** D4a itself changes no R2 object. The drain above is an
+      ordinary desktop sync and can upload or delete the owner's media,
+      which the database backup cannot restore: before the drain, check in
+      the desktop that no photo deletion is pending unless the owner
+      intends it.
 
 ### 3.2 Server: the D1 migrations (authorization 2)
 
@@ -285,7 +293,9 @@ budget row that `save_observation` records, `no_change` included).
      fresh mutation id and a stale `p_expected_row_version` returns
      `conflict` and writes nothing; with the current version and an
      unchanged value it returns `no_change`; an identical resend of an
-     answered call returns `replay`.
+     `updated` or `no_change` call returns `replay` (a `conflict` records no
+     receipt, so its resend is judged again). A first save of the account
+     may create its empty budget row even when it answers `conflict`.
 6. Watch the API and Postgres logs for 30 minutes: errors from the new
    trigger, 5xx on `observations` PATCH, `terminated by signal`, cron
    failures.
@@ -349,8 +359,9 @@ fix forward and the web rollback in §4 (which has a cost).
 4. Older Android builds (0.7.19 and earlier) keep saving with direct
    PATCHes until D5 (§7, risk 8). Track their share before D5.
 
-**Android stop conditions:** a crash, or a queue-flush failure in the staged
-group. Then halt the rollout.
+**Android stop conditions:** any failed smoke check in step 3, a crash, or
+a queue-flush failure in the staged group. Then do not promote, and halt
+the rollout.
 
 ### 3.5 No desktop step
 
@@ -418,8 +429,9 @@ D4a". Its key gates:
   a pending deletion deletes the media through the worker before its row
   deletion is refused (the worker does not read the version block), which
   leaves live rows pointing at missing files;
-- the activity check shows no client below the D4a version per platform
-  (which is why §0's version bump is required);
+- the activity check shows no web or app client below the D4a version
+  (which is why §0's version bump is required), and no desktop below the
+  version of the desktop release;
 - no queued captures from pre-D2 builds outstanding, and old web/PWA
   builds refreshed;
 - a fresh capture of production grants right before it.
@@ -447,14 +459,14 @@ desktop finding in the audit applies to it.
 | 1 | **Last writer wins against a web/Android save.** v1.0.1 PATCHes the whole observation (45 columns, wire C2) with no version. A web or Android save that lands between the desktop sync's read and its PATCH is overwritten on every column the desktop did not change: the desktop sends its baseline value back (audit D1; reproduced in wire R1: the web's `notes` was lost on both sides, and the desktop's next sync stayed quiet). The name can go back beside a newer web identity (I5). | desktop v1.0.1 | Partly. The trigger moves `row_version` on the v1.0.1 PATCH, so the D2 web/Android no longer overwrite the desktop: their next save at the old version is a `conflict` that shows the other edit (wire R1, C4). The desktop's overwrite of the web edit is not prevented. Outside that window, v1.0.1's three-way preflight keeps a two-sided edit for review (wire R2). | High (silent loss of an edit), rare (the window is one sync) | Do not edit an observation on web/Android while the desktop is syncing. Sync the desktop before and after a session of web/Android edits. When web/Android reports a conflict, check the other side's value before saving again. | desktop release (D3) |
 | 2 | **Baseline from a read after the write.** After its PATCH, v1.0.1 baselines from a fresh read; a web/Android edit landing between the PATCH and that read is treated as already seen. The pull then skips it, and a later desktop edit sends the stale local value over it (audit D2; the incremental pull can prune the row until a full pull). | desktop v1.0.1 | No (the desktop reads no version). The web/Android still notice a later desktop overwrite through `row_version`. | High, rare | As 1. If a web edit seems missing on the desktop, do not edit that observation on the desktop; fix it on the web, then sync the desktop. | desktop release |
 | 3 | **No receipts, no attempt record.** v1.0.1 has no mutation id. A lost PATCH answer is resent as a whole PATCH by a later sync (back into risk 1 if the web edited meanwhile). A lost INSERT answer repeats the same POST; the `sync_key` unique index refuses a second row (`23505`), and v1.0.1 adopts the row if its content is equal, otherwise opens a sync conflict. | desktop v1.0.1 | No for the desktop. The web/Android get receipts and `settle_save_attempt`. | Medium | After a network error during a desktop sync, sync again before editing elsewhere; open any reported conflict. | desktop release |
-| 4 | **Creation and identity.** v1.0.1 creates with a `sync_key` (wire C1, one POST per row, `row_version` 1), so a resend cannot duplicate. Remaining: the name travels in the POST/PATCH and the identity in a second RPC call (W2), so a crash, refusal or concurrent web identification between the two leaves a name beside another identity; an attributed point move is likewise a location RPC plus the PATCH (wire C7b, two versions); the one-time legacy recovery of pre-key rows can still create a visible duplicate ("possible duplicate of an earlier upload"). A D2 capture (INSERT with key, then phase 2 at version 1) is pulled by v1.0.1 as one ordinary row (wire C5); but if v1.0.1 pulls the row between the two phases and the owner edits it on the desktop before phase 2 runs, the row leaves version 1 and phase 2 becomes a sync conflict in the web/Android queue: the row stays without its name until the owner resolves it. A D2 identity change sets `species_guess` from the new name, replacing a guess the desktop wrote; v1.0.1 pulls that as a cloud change. | desktop v1.0.1; the phase gap is the coexistence of both | The D2 web/Android write name and identity atomically and never duplicate a capture; nothing changes for the desktop. | Medium | After an interrupted desktop sync, check the identification of the observations it was uploading. Check the Sync log for "possible duplicate" and delete a duplicate on one side only after comparing. Let a phone finish uploading its captures before editing them on the desktop. | desktop release |
+| 4 | **Creation and identity.** v1.0.1 creates with a `sync_key` (wire C1, one POST per row, `row_version` 1), so a resend cannot duplicate. Remaining: the name travels in the POST/PATCH and the identity in a second RPC call (W2), so a crash, refusal or concurrent web identification between the two leaves a name beside another identity; an attributed point move is likewise a location RPC plus the PATCH (wire C7b, two versions); the one-time legacy recovery of pre-key rows can still create a visible duplicate ("possible duplicate of an earlier upload"). A D2 capture (INSERT with key, then phase 2 at version 1) is pulled by v1.0.1 as one ordinary row (wire C5); but if v1.0.1 pulls the row between the two phases and the owner edits it on the desktop before phase 2 runs, the row leaves version 1 and phase 2 becomes a sync conflict in the web/Android queue: the row stays without its name until the owner resolves it. A D2 identity change sets `species_guess` from the new name, replacing a guess the desktop wrote; v1.0.1 pulls that as a cloud change. | desktop v1.0.1; the phase gap is the coexistence of both | The D2 web/Android write name and identity atomically and never repeat a keyed creation automatically (an explicit Upload again on an item queued before sync keys can still duplicate an earlier INSERT); nothing changes for the desktop. | Medium | After an interrupted desktop sync, check the identification of the observations it was uploading. Check the Sync log for "possible duplicate" and delete a duplicate on one side only after comparing. Let a phone finish uploading its captures before editing them on the desktop. | desktop release |
 | 5 | **Lock-order deadlock.** A D2 save that changes the taxon and a v1.0.1 identity RPC or taxon PATCH on the same observation at the same moment can deadlock; PostgreSQL aborts one with `40P01` (D0 §3.7). The aborted statement writes nothing, but it cannot undo the name PATCH v1.0.1 already sent before its identity RPC, so the row can be left with the name and the old identity until the next desktop sync (as in risk 4). | both | It is introduced by the coexistence and ends with D5. | Low | None beyond risk 4's; a failed desktop sync is retried by the next sync. | D5 (and the desktop release for the split write) |
-| 5b | **Shared taxon rate limit.** Taxon changes from every client of one account share the per-user, per-minute shared-reference bucket (60 a minute, `20260830193144`): v1.0.1's identity RPCs and a D2 save that changes the taxon count against the same budget, also on different observations. A D2 save over the limit answers HTTP 429 `taxon_rate` with `Retry-After` and writes nothing. v1.0.1's direct writes use no D1 receipt budget. | both | Introduced as a visible 429 for D2; the bucket itself predates D1. | Low (transient) | After a large desktop identification sync, wait a minute before re-identifying on the web; a D2 client retries after `Retry-After`. | none planned (it is the abuse limit) |
-| 6 | **Privacy narrowing waits behind a review (P1).** On v1.0.1, a public→private (or friends) change on the desktop is not sent while the observation has an open conflict review, except in the no-baseline identity case (Case F). The observation stays visible to others until the conflict is resolved (audit P1; reproduced in wire R3). | desktop v1.0.1 | No for the desktop. A narrowing made on the D2 web/Android is a versioned save that lands at once. | High (privacy), owner-controlled | Make privacy changes on the web or Android while v1.0.1 is in use, with the desktop not syncing: confirm the save succeeded (a conflict, a privacy-quota refusal or a legacy image can refuse it), then sync the desktop and check the audience again, because a v1.0.1 PATCH sent from a stale read could restore the old visibility (risk 1). After any desktop privacy change, check on the web (signed out, or as another account) that the observation is no longer shown. | desktop release (the P1 ordering is D3 work) |
+| 5b | **Shared taxon rate limit.** Taxon changes from every client of one account share the per-user, per-minute shared-reference bucket (60 a minute, `20260830193144`): v1.0.1's identity RPCs and a D2 save that changes the taxon count against the same budget, also on different observations. A D2 save over the limit answers HTTP 429 `taxon_rate` with `Retry-After` and changes no observation (the guard counts its bucket). v1.0.1's direct writes use no D1 receipt budget. | both | Introduced as a visible 429 for D2; the bucket itself predates D1. | Low (transient) | After a large desktop identification sync, wait a minute before re-identifying on the web. The find-detail page says when to try again and the user saves again then; the offline queue waits and retries by itself. | none planned (it is the abuse limit) |
+| 6 | **Privacy narrowing waits behind a review (P1).** On v1.0.1, a public→private (or friends) change on the desktop is not sent while the observation has an open conflict review, except in the no-baseline identity case (Case F). The observation stays visible to others until the conflict is resolved (audit P1; reproduced in wire R3). | desktop v1.0.1 | No for the desktop. A narrowing made on the D2 web/Android is a versioned save, sent at once and independent of desktop reviews, but it can be refused (a conflict, the privacy quota, a legacy image without a storage path). | High (privacy), owner-controlled | Make privacy changes on the web or Android while v1.0.1 is in use, with the desktop not syncing: confirm the save succeeded (a conflict, a privacy-quota refusal or a legacy image can refuse it), then sync the desktop and check the audience again, because a v1.0.1 PATCH sent from a stale read could restore the old visibility (risk 1). After any desktop privacy change, check on the web (signed out, or as another account) that the observation is no longer shown. | desktop release (the P1 ordering is D3 work) |
 | 7 | **Photos and their metadata, measurements, mosaics.** Child rows are not versioned for any client until D6. v1.0.1 shapes an image PATCH against the live cloud row (`push_image_metadata`, three-way) but sends it unconditionally; its known limitations stay: the no-baseline refusal is not honoured on two paths, an automatic conflict finalization can snapshot an unresolved image, and an automatic plan can baseline an undecided image conflict (audit D8). Web image writes are direct too. Separately, the observation's cover keys (`image_key`, `thumb_key`) and `media_version` are outside `row_version`: a D2 photo deletion recomputes and PATCHes the cover unconditionally, as v1.0.1's lead-image upload does, so the last cover write wins and no client sees a version change for it. | desktop v1.0.1 and web/Android | No. D4a changes no child write and no cover write. | Medium (photo metadata); low (cover, cosmetic) | Edit photo metadata, order and deletions on one device at a time, and sync the desktop before and after. Do not delete a photo on the web while the desktop has unsynced changes to that observation. | D6, and the desktop release (the redesign removes automatic photo merging) |
 | 8 | **Old web tabs and Android builds keep direct writes.** A web tab or PWA that has not reloaded, and Android 0.7.19 or older, still save with PATCH. Android 0.7.19 predates the B1 sparse PATCH, so it sends the whole form and can revert a concurrent desktop edit (audit W1). | old web/Android builds | D2 removes it once the build is updated. | Medium, shrinking | Update the owner's own phones to the D4a Android build first; reload open web tabs after the deploy. | Android rollout; D5 blocks the rest |
 | 9 | **v1.0.1's local defects.** A desktop edit made while a sync runs can be stamped synced without being pushed (D3, S1); a pull can lose an altitude/accuracy or provenance conflict (D4, D10); a review marker can be cleared (D5, D7); a two-sided edit on a field without a dialog row blocks with no way to resolve it in the dialog (D6); the media retry can stamp pending work synced (D9); Download from Cloud can drop a pending image edit (S4). | desktop v1.0.1 | No: they are local to the desktop. | Medium | Do not edit on the desktop while it syncs. If an observation stays blocked with no dialog row, resolve it by editing that field on one side to match the other. | desktop release (#113, #115, B2, C1 are on sporely-py `main`), except D6: 30 synced fields still have no dialog row on `main`, which closes with C2 |
-| 10 | **D5 would block v1.0.1.** Revoking direct `UPDATE` and the old RPCs stops every v1.0.1 observation write. | — | — | Blocking | D5 waits (§6). | desktop release, then D5 |
+| 10 | **D5 would block v1.0.1.** D5 revokes direct `UPDATE` and the old identity and location RPCs, which v1.0.1 needs for every edit, and its version block refuses v1.0.1's remaining creates, deletes and cover writes (which keep their grants). The media worker does not read that block (§6). | — | — | Blocking | D5 waits (§6). | desktop release, then D5 |
 
 What D4a does improve while v1.0.1 is in use: a D2 web or Android save of
 a versioned observation field no longer overwrites a desktop edit silently
