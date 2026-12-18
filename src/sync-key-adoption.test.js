@@ -13,13 +13,14 @@ import {
   buildObservationImageRowPayload, buildObservationImageStoragePath, getVariantPath, imageExtensionForMimeType,
   insertObservationImage, normalizeMediaKey, reserveObservationImage, syncObservationMediaKeys,
 } from './images.js'
-import { classifyQueueSyncError, _fieldsWrittenAfterInsert, _withQueuedSyncKeys } from './sync-queue.js'
+import { CreateUncertainError, CREATE_UNCERTAIN_CODE, classifyQueueSyncError, _fieldsWrittenAfterInsert, _withQueuedSyncKeys } from './sync-queue.js'
+import { identityForSave, newMutationId, saveObservation, settleSaveAttempt } from './save-observation.js'
+import { buildCreateMarker, classifyFoundRow, isDefiniteInsertFailure, phase1Image, phase2UnitsState, reclassifyPhase2, rowHoldsRefusedIdentity, sameColumns } from './queue-create.js'
 import { normalizeIngestMethod } from './observation-shapes.js'
 import * as syncKeyModule from './sync-key.js'
 import {
-  EXTERNAL_TAXONOMY_IDENTITY_CAPABILITY, TAXONOMY_IDENTITY_CAPABILITY, TAXON_IDENTITY_COLUMNS, isProvenSporelySelection, persistObservationIdentification,
-  persistObservationTaxonomySelection, resolveExternalTaxonomySelection, takeQueuedTaxonomySelection,
-  taxonIdentityPatchForSelection,
+  EXTERNAL_TAXONOMY_IDENTITY_CAPABILITY, TAXONOMY_IDENTITY_CAPABILITY, TAXON_IDENTITY_COLUMNS, isProvenSporelySelection,
+  resolveExternalTaxonomySelection, takeQueuedTaxonomySelection, taxonIdentityPatchForSelection,
 } from './taxonomy-v2.js'
 import { toCloudVisibility } from './visibility.js'
 import { normalizeObservationGeography } from './observation-geography.js'
@@ -27,6 +28,11 @@ import { sanitizeQueuedLocationProvenance } from './location-provenance.js'
 
 const { SYNC_KEY_INDEXES, isSyncKey } = syncKeyModule
 const USER = 'user-1'
+
+const OBSERVATION_NULL_DEFAULTS = [
+  'genus', 'species', 'common_name', 'species_guess', 'red_list_category', 'red_list_categories_json',
+  ...TAXON_IDENTITY_COLUMNS, 'selected_sporely_taxon_id',
+]
 
 function fakeCloud() {
   const tables = { observations: [], observation_images: [] }
@@ -67,6 +73,13 @@ function fakeCloud() {
           }
         }
         const row = { id: nextId++, deleted_at: null, ...structuredClone(payload) }
+        // The version trigger (D0 §2): every INSERT starts at 1. A real
+        // select('*') returns every column: those the INSERT left out read
+        // back as their NULL defaults.
+        if (table === 'observations') {
+          for (const column of OBSERVATION_NULL_DEFAULTS) if (!(column in row)) row[column] = null
+          row.row_version = 1
+        }
         rows.push(row)
         return { data: structuredClone(row), error: null }
       }
@@ -97,7 +110,13 @@ function fakeCloud() {
     }
     return builder
   }
-  // RPCs are mutations too; the identification writer is applied to the row.
+  // RPCs are mutations too. save_observation and settle_save_attempt follow
+  // D0 §3 and §3.6 on the fake rows: receipts per mutation id, the version
+  // check, the identity actions of §4.1, the release decision of §4.2 (the
+  // concepts in `excludedConcepts` are not in the active release) and the
+  // assessment rule of §4.4.
+  const receipts = new Map()
+  const excludedConcepts = new Set()
   async function rpc(name, params) {
     const op = { op: 'rpc', table: name, payload: structuredClone(params), filters: [] }
     calls.push(op)
@@ -107,32 +126,77 @@ function fakeCloud() {
       if (result?.error) return { data: null, error: result.error }
       if (result?.lose) lose = true
     }
-    if (lose) {
-      applyRpc(name, params)
-      return { data: null, error: { message: 'TypeError: Failed to fetch' } }
-    }
-    applyRpc(name, params)
-    return { data: null, error: null }
+    const response = applyRpc(name, params)
+    return lose ? { data: null, error: { message: 'TypeError: Failed to fetch' } } : response
   }
+  const IDENTITY = ['genus', 'species', 'common_name', 'selected_sporely_taxon_id', 'taxon_identity_state',
+    'taxon_identity_source_system', 'taxon_identity_namespace', 'taxon_identity_external_id', 'taxon_identity_raw_external_id']
+  function unitFor(identity, fallback) {
+    const p = identity.provider || {}
+    const tuple = identity.provider
+      ? [p.source_system, p.namespace, p.external_id, p.raw_external_id ?? null]
+      : [null, null, null, null]
+    const state = identity.action === 'set_sporely' && !fallback ? 'sporely_v2'
+      : (identity.action === 'clear' ? null : 'external_unresolved')
+    const concept = state === 'sporely_v2' ? identity.sporely_taxon_id : null
+    const values = [identity.genus, identity.species, identity.common_name, concept, state, ...(state ? tuple : [null, null, null, null])]
+    return Object.fromEntries(IDENTITY.map((column, i) => [column, values[i] ?? null]))
+  }
+  const sameUnit = (row, unit) => IDENTITY.every(column => String(row[column] ?? '') === String(unit[column] ?? ''))
   function applyRpc(name, params) {
-    if (name === 'set_observation_identification_v2') {
-      const row = tables.observations.find(candidate => String(candidate.id) === String(params.p_observation_id))
-      if (row) {
-        Object.assign(row, {
-          selected_sporely_taxon_id: params.p_sporely_taxon_id,
-          taxon_identity_state: params.p_identity_state,
-          taxon_identity_source_system: params.p_source_system,
-          taxon_identity_namespace: params.p_namespace,
-          taxon_identity_external_id: params.p_external_id,
-          taxon_identity_raw_external_id: params.p_raw_external_id,
-        })
+    const row = tables.observations.find(candidate => String(candidate.id) === String(params.p_observation_id))
+    const receipt = receipts.get(params.p_mutation_id)
+    if (!row || row.user_id !== USER) return { data: null, error: { code: '42501', hint: 'not_owner', message: 'not owner' } }
+    if (name === 'settle_save_attempt') {
+      if (receipt) return { data: { status: 'receipt', original: receipt, row: structuredClone(row) }, error: null }
+      const abandoned = { status: 'abandoned', acknowledged_row_version: row.row_version }
+      receipts.set(params.p_mutation_id, abandoned)
+      return { data: { status: 'abandoned', row: structuredClone(row) }, error: null }
+    }
+    if (name !== 'save_observation') return { data: null, error: null }
+    if (receipt) return { data: { status: 'replay', original: receipt, row: structuredClone(row) }, error: null }
+    if (row.row_version !== params.p_expected_row_version) {
+      return { data: { status: 'conflict', reason: 'version', row: structuredClone(row) }, error: null }
+    }
+    const patch = { ...params.p_changes }
+    let outcome = 'none'
+    const identity = params.p_identity
+    if (identity) {
+      const requested = unitFor(identity, false)
+      const replacement = !sameUnit(row, requested)
+      if (replacement && !('red_list_category' in patch && 'red_list_categories_json' in patch)) {
+        return { data: null, error: { code: '22023', hint: 'invalid_input', message: 'a replacement needs the assessment' } }
+      }
+      let unit = requested
+      outcome = 'applied'
+      if (identity.action === 'set_sporely' && excludedConcepts.has(String(identity.sporely_taxon_id))) {
+        if (identity.fallback === 'external_unresolved') {
+          unit = unitFor(identity, true)
+          outcome = 'preserved_unresolved'
+        } else {
+          const refused = { status: 'refused', reason: 'not_in_release', identity_outcome: 'refused', release_id: 'r1', acknowledged_row_version: row.row_version }
+          receipts.set(params.p_mutation_id, refused)
+          return { data: { ...refused, row: structuredClone(row) }, error: null }
+        }
+      }
+      if (!sameUnit(row, unit)) {
+        Object.assign(patch, unit)
+        const genus = String(unit.genus ?? '').trim()
+        const species = String(unit.species ?? '').trim()
+        patch.species_guess = genus && species ? `${genus} ${species}` : null
       }
     }
-    return { data: null, error: null }
+    const changed = Object.entries(patch).some(([column, value]) => JSON.stringify(row[column] ?? null) !== JSON.stringify(value ?? null))
+    Object.assign(row, patch)
+    if (changed) row.row_version += 1
+    const status = changed ? 'updated' : 'no_change'
+    const saved = { status, identity_outcome: outcome, release_id: 'r1', acknowledged_row_version: row.row_version }
+    receipts.set(params.p_mutation_id, saved)
+    return { data: { ...saved, row: structuredClone(row) }, error: null }
   }
   const isMutation = call => call.op === 'update' || call.op === 'delete' || call.op === 'rpc'
   return {
-    tables, calls, inject, from, rpc,
+    tables, calls, inject, from, rpc, receipts, excludedConcepts,
     inserts: table => calls.filter(call => call.op === 'insert' && call.table === table),
     rpcs: name => calls.filter(call => call.op === 'rpc' && call.table === name),
     patches: () => calls.filter(isMutation),
@@ -313,15 +377,21 @@ const processor = [
   '_normalizeQueuedImages', '_serializeQueuedImageForStorage', '_persistPreparedQueuedImage', '_queuedImageReservation',
   '_fetchRemoteObservationState', '_finalizeSyncedQueueItem', '_runSyncQueue', '_needsQueuedSyncKeys',
   '_withQueuedSyncKeys', '_ensureQueuedSyncKeys', 'shouldAttemptRemoteRecovery', 'pickRecoveredRemoteObservationId',
-  '_findRemoteObservationForQueueItem', '_adoptObservationBySyncKey', '_retryObservationInsertWithoutProvenance',
-  'buildQueueStatusUpdate', '_markQueueItemBlocked', '_verifyMissingQueuedReservation', '_fieldsWrittenAfterInsert',
-  '_persistQueuedTaxonomyIdentity', '_selectionHasExternalProvenance', '_persistQueuedObservationIdentifications',
-  '_identityColumnsForSelection', '_identityStateForSelection', '_coverIsOwnFirstImage', '_reconcileObservationIdentity',
-  '_resolveTaxonomyWriteTarget',
-].map(functionSource).join('\n')
+  '_findRemoteObservationForQueueItem', 'buildQueueStatusUpdate', '_markQueueItemBlocked', '_verifyMissingQueuedReservation',
+  '_fieldsWrittenAfterInsert', '_persistQueuedObservationIdentifications', '_coverIsOwnFirstImage', '_resolveTaxonomyWriteTarget',
+  '_saveOutcomeError', '_saveBudgetPauseUntil', '_recordSaveBudgetPause', '_savePauseMessage', '_activePhase2Pause',
+  '_limitedOutcome', '_updateCreatePhase2', '_freezeCreateMarker', '_adoptCreatedObservation', '_runCreatePhase2',
+  'recreateQueuedObservation', '_recordPhase2Limit', '_missingRemote', '_missingRemoteError', '_freshPhase2Attempt',
+  '_readOwnObservation', '_rowHoldsLegacyTarget', '_verifyLegacyPhase2', '_readQueueItem', '_limitedOutcomes',
+].map(functionSource).join('\n') + ['SAVE_BLOCKING_HINTS', 'SAVE_BUDGET_PAUSE_PREFIX', '_memorySaveBudgetPause', 'SAVE_ATTEMPT_DEADLINE_MS'].map(name => {
+  const line = queueSource.match(new RegExp(`^const ${name} = .*$`, 'm'))
+  assert.ok(line, `Missing production constant ${name}`)
+  return `\n${line[0]}`
+}).join('')
 
 function queueHarness(cloud, item, overrides = {}) {
   let queue = structuredClone(item)
+  const storage = overrides.storage || new Map()
   const objects = new Set()
   const uploads = []
   const successes = []
@@ -332,7 +402,9 @@ function queueHarness(cloud, item, overrides = {}) {
       Blob, ArrayBuffer, Uint8Array, crypto, Date, Number, String, Object, Array, Set, Map, Error, Promise,
       console: { info: noop, warn: noop, error: noop, debug: noop },
       ...syncKeyModule, toCloudVisibility, normalizeObservationGeography, sanitizeQueuedLocationProvenance,
-      isMissingLocationProvenanceError: () => false, withoutLocationProvenance: payload => payload,
+      localStorage: { getItem: key => (storage.has(key) ? storage.get(key) : null), setItem: (key, value) => storage.set(key, String(value)) },
+      CreateUncertainError, CREATE_UNCERTAIN_CODE, identityForSave, newMutationId, saveObservation, settleSaveAttempt,
+      buildCreateMarker, classifyFoundRow, isDefiniteInsertFailure, phase1Image, phase2UnitsState, reclassifyPhase2, rowHoldsRefusedIdentity, sameColumns, triggerSync: noop,
       isBlob: value => value instanceof Blob, normalizeIngestMethod,
       getVariantPath, imageExtensionForMimeType, buildObservationImageStoragePath, classifyQueueSyncError,
       BLOCKED_QUEUE_STAGE: 'blocked', _cloudPlanCache: new Map(),
@@ -353,8 +425,7 @@ function queueHarness(cloud, item, overrides = {}) {
       startUploadForegroundService: noop, updateUploadForegroundService: noop,
       // The real taxonomy extraction and identification writer (its RPC goes
       // to the fake cloud and is recorded); AI runs are recorded as writes.
-      takeQueuedTaxonomySelection, isProvenSporelySelection, persistObservationIdentification,
-      persistObservationTaxonomySelection, resolveExternalTaxonomySelection, taxonIdentityPatchForSelection,
+      takeQueuedTaxonomySelection, isProvenSporelySelection, resolveExternalTaxonomySelection, taxonIdentityPatchForSelection,
       normalizeMediaKey,
       _isDebugQueueEnabled: () => false,
       saveIdentificationRun: async run => { cloud.calls.push({ op: 'rpc', table: 'saveIdentificationRun', payload: structuredClone(run), filters: [] }) },
@@ -377,9 +448,19 @@ function queueHarness(cloud, item, overrides = {}) {
       ...(overrides.context || {}),
     })
     vm.runInContext(processor, context)
-    await withCloud(cloud, () => context._runSyncQueue())
+    await withCloud(cloud, () => (overrides.run ? overrides.run(context) : context._runSyncQueue()))
   }
-  return { pass, uploads, successes, get queue() { return queue }, failUploads(value) { failUploads = value } }
+  // The user's "Upload again" on a create-uncertain item.
+  async function recreate() {
+    await queueHarness(cloud, null, { ...overrides, storage, run: async context => {
+      context._updateQueueItem = async (id, update) => {
+        queue = structuredClone(update(structuredClone(queue)))
+        return structuredClone(queue)
+      }
+      await context.recreateQueuedObservation('queued-1')
+    } }).pass()
+  }
+  return { pass, recreate, uploads, successes, storage, get queue() { return queue }, failUploads(value) { failUploads = value } }
 }
 
 const OBS_KEY = '5b4e28ba-2fa1-41d2-883f-0016d3cca427'
@@ -396,27 +477,64 @@ function queuedItem(extra = {}) {
   }
 }
 
-test('queue: a lost observation insert response is retried with the same key and adopted', async () => {
+test('queue: a lost observation INSERT response is never repeated; the row is looked up by key and adopted', async () => {
   const cloud = fakeCloud()
   cloud.inject(op => (op.op === 'insert' && op.table === 'observations' && cloud.inserts('observations').length === 1 ? { lose: true } : null))
   const h = queueHarness(cloud, queuedItem())
   await h.pass()
   assert.equal(h.queue.syncStage, 'retrying')
+  assert.ok(h.queue.syncInsertAttemptedAt > 0, 'the attempt stays open')
   assert.equal(cloud.tables.observations.length, 1, 'the first POST landed')
   await h.pass()
   assert.equal(h.queue, null, 'finalized')
   const inserts = cloud.inserts('observations')
-  assert.deepEqual(inserts.map(insert => insert.payload.sync_key), [OBS_KEY, OBS_KEY])
-  assert.ok(inserts.every(insert => !('desktop_id' in insert.payload)))
+  assert.equal(inserts.length, 1, 'the INSERT is never repeated automatically (D0 §10)')
+  assert.equal(inserts[0].payload.sync_key, OBS_KEY)
+  assert.ok(!('desktop_id' in inserts[0].payload))
   assert.equal(cloud.tables.observations.length, 1, 'no duplicate')
   assert.equal(cloud.tables.observation_images.length, 1)
   assert.equal(cloud.tables.observation_images[0].observation_id, cloud.tables.observations[0].id)
-  assert.equal(cloud.tables.observation_images[0].sync_key, IMG_KEY)
   // The adopted row's fields are untouched; the only write after the insert
   // is the normal cover-image step on this item's own observation.
   assert.equal(cloud.tables.observations[0].notes, 'cap')
-  assert.ok(cloud.patches().length >= 1, 'the real media-key writer ran')
   cloud.assertOnlyOwnMediaKeyPatches(cloud.tables.observations[0].id)
+})
+
+test('queue: a lost INSERT whose row is not in the cloud is create-uncertain; only the user uploads it again', async () => {
+  const cloud = fakeCloud()
+  let failing = true
+  cloud.inject(op => (op.op === 'insert' && op.table === 'observations' && failing ? { error: { message: 'TypeError: Failed to fetch' } } : null))
+  const h = queueHarness(cloud, queuedItem())
+  await h.pass()
+  assert.equal(h.queue.syncStage, 'retrying')
+  failing = false
+  await h.pass()
+  assert.equal(h.queue.syncStage, 'blocked')
+  assert.equal(h.queue.syncErrorCode, CREATE_UNCERTAIN_CODE)
+  await h.pass()
+  assert.equal(cloud.inserts('observations').length, 1, 'never re-INSERTed automatically')
+  await h.recreate()
+  assert.notEqual(h.queue.syncStage, 'blocked')
+  assert.equal(h.queue.syncInsertAttemptedAt, null)
+  await h.pass()
+  assert.equal(h.queue, null, 'uploaded after the user chose to')
+  assert.deepEqual(cloud.inserts('observations').map(insert => insert.payload.sync_key), [OBS_KEY, OBS_KEY], 'the same key')
+  assert.equal(cloud.tables.observations.length, 1)
+})
+
+test('queue: a definite INSERT refusal leaves no open attempt, so the next pass may send it again', async () => {
+  const cloud = fakeCloud()
+  let refuse = true
+  cloud.inject(op => (op.op === 'insert' && op.table === 'observations' && refuse ? { error: { code: '57014', message: 'canceling statement due to statement timeout' } } : null))
+  const h = queueHarness(cloud, queuedItem())
+  await h.pass()
+  assert.equal(h.queue.syncStage, 'retrying')
+  assert.equal(h.queue.syncInsertAttemptedAt, null)
+  refuse = false
+  await h.pass()
+  assert.equal(h.queue, null)
+  assert.equal(cloud.inserts('observations').length, 2)
+  assert.equal(cloud.tables.observations.length, 1)
 })
 
 test('queue: a lost image reservation response is adopted and uploads to the reserved key', async () => {
@@ -497,37 +615,48 @@ test('queue: a pre-key item links its equal keyless row and never writes it, acr
   assert.deepEqual(cloud.tables.observations[0], before, 'the matched observation is unchanged, cover included')
 })
 
-test('queue: a pre-key item never links a keyless row whose cover was set; its cover stays unchanged', async () => {
+test('queue: a pre-key item that cannot link its keyless row is create uncertain; Upload again inserts a keyed row', async () => {
   const cloud = fakeCloud()
   cloud.tables.observations.push(legacyObservation({ image_key: `${USER}/42/cover.webp`, thumb_key: `${USER}/42/thumb_cover.webp` }))
   const before = structuredClone(cloud.tables.observations[0])
   const h = queueHarness(cloud, legacyItem())
   await h.pass()
+  assert.equal(h.queue.syncErrorCode, CREATE_UNCERTAIN_CODE, 'its keyless INSERT may have landed: never a second row automatically')
+  assert.equal(cloud.inserts('observations').length, 0)
+  await h.recreate()
+  await h.pass()
   assert.equal(h.queue, null)
-  assert.equal(cloud.tables.observations.length, 2, 'a new keyed row instead')
+  assert.equal(cloud.tables.observations.length, 2, 'a new keyed row, by the user\'s choice')
   assert.deepEqual(cloud.tables.observations[0], before, 'the existing cover values are untouched')
   cloud.assertOnlyOwnMediaKeyPatches(cloud.tables.observations[1].id)
 })
 
-test('queue: a pre-key item with a taxonomy identity to write is not linked; the RPC targets only its new row', async () => {
+test('queue: a pre-key item with a taxonomy identity to write is not linked; after Upload again phase 2 targets only its new row', async () => {
   const cloud = fakeCloud()
   cloud.tables.observations.push(legacyObservation())
   const before = structuredClone(cloud.tables.observations[0])
   const h = queueHarness(cloud, legacyItem({ taxonomySelection: SELECTION }))
   await h.pass()
+  assert.equal(h.queue.syncErrorCode, CREATE_UNCERTAIN_CODE)
+  await h.recreate()
+  await h.pass()
   assert.equal(h.queue, null)
   assert.equal(cloud.tables.observations.length, 2)
   assert.deepEqual(cloud.tables.observations[0], before)
-  const rpcs = cloud.rpcs('set_observation_identification_v2')
-  assert.equal(rpcs.length, 1)
-  assert.equal(rpcs[0].payload.p_observation_id, cloud.tables.observations[1].id)
+  const saves = cloud.rpcs('save_observation')
+  assert.equal(saves.length, 1)
+  assert.equal(saves[0].payload.p_observation_id, cloud.tables.observations[1].id)
+  assert.equal(saves[0].payload.p_expected_row_version, 1)
 })
 
-test('queue: a pre-key item with AI identification runs is not linked', async () => {
+test('queue: a pre-key item with AI identification runs is not linked; its runs go to the row the user chose to create', async () => {
   const cloud = fakeCloud()
   cloud.tables.observations.push(legacyObservation())
   const run = { service: 'artsorakel', requestFingerprint: 'f', status: 'success', results: [] }
   const h = queueHarness(cloud, legacyItem({ aiIdentificationRuns: [run] }))
+  await h.pass()
+  assert.equal(h.queue.syncErrorCode, CREATE_UNCERTAIN_CODE)
+  await h.recreate()
   await h.pass()
   assert.equal(h.queue, null)
   assert.equal(cloud.tables.observations.length, 2)
@@ -572,13 +701,15 @@ test('queue: keyed adoption fails visibly when a cover was set elsewhere', async
   assert.deepEqual(cloud.tables.observations[0], before)
 })
 
-test('queue: keyed adoption of an untouched row resumes its own identity write once', async () => {
+test('queue: keyed adoption of an untouched row at version 1 runs its own phase 2 once', async () => {
   const { cloud, h } = await adoptAfterEdit(() => {}, { taxonomySelection: SELECTION })
   assert.equal(h.queue, null)
-  const rpcs = cloud.rpcs('set_observation_identification_v2')
-  assert.equal(rpcs.length, 1)
-  assert.equal(rpcs[0].payload.p_observation_id, cloud.tables.observations[0].id)
-  assert.equal(rpcs[0].payload.p_sporely_taxon_id, '167')
+  const saves = cloud.rpcs('save_observation')
+  assert.equal(saves.length, 1)
+  assert.equal(saves[0].payload.p_observation_id, cloud.tables.observations[0].id)
+  assert.equal(saves[0].payload.p_expected_row_version, 1)
+  assert.equal(saves[0].payload.p_identity.sporely_taxon_id, 167)
+  assert.equal(String(cloud.tables.observations[0].selected_sporely_taxon_id), '167')
   assert.equal(cloud.tables.observations.length, 1)
 })
 
@@ -593,50 +724,48 @@ const OTHER_IDENTITY = {
 }
 
 test('queue: an identity written once is never rewritten; a later edit elsewhere survives a failed upload and retry', async () => {
-  // The sparring probe: lose the INSERT response, adopt on retry and write
-  // 167, fail the media upload, change the identity elsewhere, retry.
   const cloud = fakeCloud()
-  cloud.inject(op => (op.op === 'insert' && op.table === 'observations' && cloud.inserts('observations').length === 1 ? { lose: true } : null))
   const item = queuedItem()
   item.obsPayload.taxonomySelection = SELECTION
   const h = queueHarness(cloud, item)
-  await h.pass()
   h.failUploads(true)
   await h.pass()
-  assert.equal(cloud.rpcs('set_observation_identification_v2').length, 1, 'own identity written once')
-  assert.equal(h.queue.taxonomyIdentityDone, true, 'the completed step is persisted')
+  assert.equal(cloud.rpcs('save_observation').length, 1, 'own identity written once')
+  assert.equal(h.queue.createMarker.phase2.done, true, 'the completed phase is persisted')
   Object.assign(cloud.tables.observations[0], OTHER_IDENTITY)
+  cloud.tables.observations[0].row_version += 1
   const mutationsBefore = cloud.patches().length
   h.failUploads(false)
   await h.pass()
   assert.equal(h.queue, null, 'pending media work still completes')
-  assert.equal(cloud.rpcs('set_observation_identification_v2').length, 1, 'no second identity RPC')
+  assert.equal(cloud.rpcs('save_observation').length, 1, 'no second identity save')
   assert.deepEqual(identityOf(cloud.tables.observations[0]), identityOf(OTHER_IDENTITY), "the other client's edit survives")
-  // The retry's only observation write fills the still-empty cover of its own row.
   for (const call of cloud.patches().slice(mutationsBefore)) assertConditionalCoverFill(call)
 })
 
-test('queue: a pending identity write re-reads the row and fails visibly when it was edited elsewhere', async () => {
+test('queue: a phase 2 refused definitely is sent again with a fresh id, and an edit elsewhere meanwhile is a conflict, not overwritten', async () => {
   const cloud = fakeCloud()
-  let rpcFails = true
-  cloud.inject(op => (op.op === 'rpc' && rpcFails ? { error: { code: '57014', message: 'canceling statement' } } : null))
+  let fail = true
+  cloud.inject(op => (op.op === 'rpc' && op.table === 'save_observation' && fail ? { error: { code: '57014', message: 'canceling statement' } } : null))
   const item = queuedItem()
   item.obsPayload.taxonomySelection = SELECTION
   const h = queueHarness(cloud, item)
   await h.pass()
-  assert.equal(h.queue.syncStage, 'retrying', 'the identity RPC failed')
-  assert.notEqual(h.queue.taxonomyIdentityDone, true)
+  assert.equal(h.queue.syncStage, 'retrying', 'the save failed')
+  const firstId = cloud.rpcs('save_observation')[0].payload.p_mutation_id
+  assert.notEqual(h.queue.createMarker.phase2.mutationId, firstId, 'a definite failure ends that attempt')
+  assert.equal(h.queue.createMarker.phase2.dispatchedAt, null)
   Object.assign(cloud.tables.observations[0], OTHER_IDENTITY)
-  rpcFails = false
-  const rpcsBefore = cloud.rpcs('set_observation_identification_v2').length
+  cloud.tables.observations[0].row_version += 1
+  fail = false
   await h.pass()
   assert.equal(h.queue.syncStage, 'blocked')
   assert.equal(h.queue.syncErrorCode, 'sync_identity_conflict')
-  assert.equal(cloud.rpcs('set_observation_identification_v2').length, rpcsBefore, 'no identity RPC')
   assert.deepEqual(identityOf(cloud.tables.observations[0]), identityOf(OTHER_IDENTITY))
+  assert.equal(cloud.tables.observations[0].row_version, 2, 'nothing written by the conflicting save')
 })
 
-test('queue: an unchanged copy of a completed item adopts its equal populated rows without any write', async () => {
+test('queue: an unchanged copy of a completed item adopts its equal populated rows; phase 2 is settled, not resent', async () => {
   const cloud = fakeCloud()
   const item = queuedItem()
   item.obsPayload.taxonomySelection = SELECTION
@@ -647,12 +776,15 @@ test('queue: an unchanged copy of a completed item adopts its equal populated ro
   assert.equal(String(obs.selected_sporely_taxon_id), '167')
   assert.ok(obs.image_key, 'the first item set its cover')
   const before = structuredClone(cloud.tables)
-  const mutationsBefore = cloud.patches().length
+  const savesBefore = cloud.rpcs('save_observation').length
+  const writesBefore = cloud.patches().filter(call => call.op !== 'rpc').length
   // The same queued item again (same observation and image keys, same identity).
   const copy = queueHarness(cloud, item)
   await copy.pass()
   assert.equal(copy.queue, null, 'adopted and finalized, not blocked')
-  assert.equal(cloud.patches().length, mutationsBefore, 'no PATCH, RPC or delete')
+  assert.equal(cloud.rpcs('save_observation').length, savesBefore, 'no second save')
+  assert.equal(cloud.rpcs('settle_save_attempt').length, 1, 'its own phase-2 id is settled before adoption')
+  assert.equal(cloud.patches().filter(call => call.op !== 'rpc').length, writesBefore, 'no PATCH or delete')
   assert.deepEqual(cloud.tables, before, 'no row created or changed')
   assert.deepEqual(copy.uploads.map(upload => upload.path), [cloud.tables.observation_images[0].storage_path], 'bytes go to the adopted reserved key')
 })
@@ -672,7 +804,7 @@ test('queue: keyed adoption fails visibly when the populated cover is not this i
   assert.deepEqual(cloud.tables.observations[0], before)
 })
 
-test('queue: a pre-key item whose keyless match differs inserts a new keyed row instead', async () => {
+test('queue: a pre-key item whose keyless match differs is create uncertain, and the matched row is never written', async () => {
   const cloud = fakeCloud()
   cloud.tables.observations.push({
     id: 42, user_id: USER, sync_key: null, date: '2026-10-16', captured_at: '2026-10-16T10:00:00+00:00', notes: 'another device', visibility: 'public',
@@ -680,6 +812,9 @@ test('queue: a pre-key item whose keyless match differs inserts a new keyed row 
   const legacy = queuedItem({ syncInsertAttemptedAt: 5 })
   delete legacy.obsPayload.sync_key
   const h = queueHarness(cloud, legacy)
+  await h.pass()
+  assert.equal(h.queue.syncErrorCode, CREATE_UNCERTAIN_CODE)
+  await h.recreate()
   await h.pass()
   assert.equal(h.queue, null)
   assert.equal(cloud.tables.observations.length, 2)
@@ -843,63 +978,511 @@ test('queue: an empty cover is still filled with this item\'s own first image', 
   assert.equal(cloud.tables.observations[0].thumb_key, getVariantPath(normalizeMediaKey(image.storage_path), 'thumb'))
 })
 
-test('queue: a resolved identity whose write landed but whose response was lost is recognised on restart', async () => {
-  // An external selection that the resolver turns into a Sporely id: the
-  // cloud then holds the RESOLVED identity, not the queued unresolved one.
-  const unresolved = {
-    capability: EXTERNAL_TAXONOMY_IDENTITY_CAPABILITY, sporelyTaxonId: null, sourceSystem: 'nbic', namespace: 'nortaxa_taxon_id',
-    externalId: '53482', rawExternalId: 'NBIC:53482', scientificName: 'Amanita muscaria', taxonRank: null,
-  }
-  const resolved = { ...unresolved, capability: TAXONOMY_IDENTITY_CAPABILITY, sporelyTaxonId: '7821', resolvedFromExternalId: true }
-  const resolutions = []
-  const context = {
-    // First attempt resolves; later attempts find no mapping (unresolved).
-    resolveExternalTaxonomySelection: async selection => { resolutions.push(selection); return resolutions.length === 1 ? resolved : selection },
-  }
-  const cloud = fakeCloud()
-  let lost = false
-  cloud.inject(op => (op.op === 'rpc' && op.table === 'set_observation_identification_v2' && !lost ? (lost = true, { lose: true }) : null))
+const UNRESOLVED = {
+  capability: EXTERNAL_TAXONOMY_IDENTITY_CAPABILITY, sporelyTaxonId: null, sourceSystem: 'nbic', namespace: 'nortaxa_taxon_id',
+  externalId: '53482', rawExternalId: 'NBIC:53482', scientificName: 'Amanita muscaria', taxonRank: null,
+}
+const RESOLVED = { ...UNRESOLVED, capability: TAXONOMY_IDENTITY_CAPABILITY, sporelyTaxonId: '7821', resolvedFromExternalId: true }
+function namedItem(selection = SELECTION) {
   const item = queuedItem()
-  item.obsPayload.taxonomySelection = unresolved
-  const h = queueHarness(cloud, item, { context })
+  Object.assign(item.obsPayload, { genus: 'Amanita', species: 'muscaria', common_name: 'rød fluesopp', taxonomySelection: selection })
+  return item
+}
+
+// ── queue: creation in two phases (D2 stage 2, D0 §10) ──────────────────────
+
+test('queue: a capture with an identity is INSERTed without a name, then phase 2 writes name and identity at version 1', async () => {
+  const cloud = fakeCloud()
+  const h = queueHarness(cloud, namedItem())
   await h.pass()
-  assert.equal(h.queue.syncStage, 'retrying', 'the RPC response was lost')
-  assert.equal(String(cloud.tables.observations[0].selected_sporely_taxon_id), '7821', 'the server write landed')
-  assert.notEqual(h.queue.taxonomyIdentityDone, true)
-  assert.deepEqual(h.queue.taxonomyWriteTargets.map(target => target.sporelyTaxonId), ['7821'], 'the exact target was saved before the RPC')
+  assert.equal(h.queue, null)
+  const [insert] = cloud.inserts('observations')
+  for (const column of ['genus', 'species', 'common_name']) assert.equal(insert.payload[column], null, `${column} is written by phase 2 only`)
+  for (const column of ['selected_sporely_taxon_id', 'taxon_identity_state']) assert.ok(!(column in insert.payload))
+  const [save] = cloud.rpcs('save_observation')
+  assert.equal(save.payload.p_expected_row_version, 1)
+  assert.deepEqual(save.payload.p_changes, { red_list_category: null, red_list_categories_json: null }, 'the assessment travels with the replacement (D0 §4.4)')
+  assert.equal(save.payload.p_identity.action, 'set_sporely')
+  const row = cloud.tables.observations[0]
+  assert.equal(row.genus, 'Amanita')
+  assert.equal(row.species_guess, 'Amanita muscaria')
+  assert.equal(String(row.selected_sporely_taxon_id), '167')
+  assert.equal(row.row_version, 2)
+})
+
+test('queue: a plain-name capture has no phase 2; its INSERT carries the name', async () => {
+  const cloud = fakeCloud()
+  const item = namedItem(null)
+  delete item.obsPayload.taxonomySelection
+  const h = queueHarness(cloud, item)
   await h.pass()
-  assert.equal(h.queue, null, 'restart recognises its own write and completes')
-  assert.equal(cloud.rpcs('set_observation_identification_v2').length, 1, 'no duplicate identity write')
-  // The restart resolves again (read-only) and the resolver now answers
-  // differently; the earlier saved target still identifies the landed write.
-  assert.equal(resolutions.length, 2)
+  assert.equal(h.queue, null)
+  assert.equal(cloud.inserts('observations')[0].payload.genus, 'Amanita')
+  assert.equal(cloud.rpcs('save_observation').length, 0)
+  assert.equal(cloud.tables.observations[0].row_version, 1)
+})
+
+test('queue: the identity is resolved once and frozen with its mutation id before the INSERT', async () => {
+  const resolutions = []
+  const context = { resolveExternalTaxonomySelection: async selection => { resolutions.push(selection); return RESOLVED } }
+  const cloud = fakeCloud()
+  let fail = true
+  cloud.inject(op => (op.op === 'rpc' && op.table === 'save_observation' && fail ? { error: { code: '57014', message: 'canceling statement' } } : null))
+  const h = queueHarness(cloud, namedItem(UNRESOLVED), { context })
+  await h.pass()
+  const frozen = h.queue.createMarker
+  assert.ok(frozen.frozenAt > 0)
+  assert.equal(frozen.phase2.identity.sporely_taxon_id, 7821)
+  assert.deepEqual(frozen.phase2.identity.provider, { source_system: 'nbic', namespace: 'nortaxa_taxon_id', external_id: '53482', raw_external_id: 'NBIC:53482' })
+  assert.equal(frozen.phase2.identity.fallback, 'external_unresolved', 'external evidence survives a concept outside the release')
+  fail = false
+  await h.pass()
+  assert.equal(h.queue, null)
+  assert.equal(resolutions.length, 1, 'never resolved again')
   assert.equal(String(cloud.tables.observations[0].selected_sporely_taxon_id), '7821')
 })
 
-test('queue: an identity edit made elsewhere while resolution is pending survives; no RPC, item blocked', async () => {
-  // The sparring probe: lose the observation INSERT response, adopt on the
-  // retry, and let another client select 999 while resolution is pending.
-  const unresolved = {
-    capability: EXTERNAL_TAXONOMY_IDENTITY_CAPABILITY, sporelyTaxonId: null, sourceSystem: 'nbic', namespace: 'nortaxa_taxon_id',
-    externalId: '53482', rawExternalId: 'NBIC:53482', scientificName: 'Amanita muscaria', taxonRank: null,
+test('queue: a resolution that throws keeps the external identifier in phase 2', async () => {
+  const context = { resolveExternalTaxonomySelection: async () => { throw new Error('resolver down') } }
+  const cloud = fakeCloud()
+  const h = queueHarness(cloud, namedItem(UNRESOLVED), { context })
+  await h.pass()
+  assert.equal(h.queue, null)
+  const [save] = cloud.rpcs('save_observation')
+  assert.equal(save.payload.p_identity.action, 'set_external_unresolved')
+  const row = cloud.tables.observations[0]
+  assert.equal(row.taxon_identity_state, 'external_unresolved')
+  assert.equal(row.taxon_identity_external_id, '53482')
+})
+
+test('queue: a concept outside the release with provider evidence is kept as external_unresolved', async () => {
+  const context = { resolveExternalTaxonomySelection: async () => RESOLVED }
+  const cloud = fakeCloud()
+  cloud.excludedConcepts.add('7821')
+  const h = queueHarness(cloud, namedItem(UNRESOLVED), { context })
+  await h.pass()
+  assert.equal(h.queue, null)
+  const row = cloud.tables.observations[0]
+  assert.equal(row.taxon_identity_state, 'external_unresolved')
+  assert.equal(row.selected_sporely_taxon_id, null)
+  assert.equal(row.genus, 'Amanita')
+})
+
+test('queue: a refused phase 2 keeps the chosen name as a plain name, uploads the find and says so', async () => {
+  const cloud = fakeCloud()
+  cloud.excludedConcepts.add('167')
+  const h = queueHarness(cloud, namedItem())
+  await h.pass()
+  assert.equal(h.queue, null, 'the photos are uploaded')
+  assert.equal(cloud.tables.observation_images.length, 1)
+  const [refused, plain] = cloud.rpcs('save_observation')
+  assert.equal(refused.payload.p_identity.action, 'set_sporely')
+  assert.equal(plain.payload.p_identity.action, 'clear', 'the name alone, with no concept')
+  assert.deepEqual([plain.payload.p_identity.genus, plain.payload.p_identity.species, plain.payload.p_identity.common_name], ['Amanita', 'muscaria', 'rød fluesopp'])
+  assert.notEqual(plain.payload.p_mutation_id, refused.payload.p_mutation_id, 'a new attempt')
+  assert.equal(plain.payload.p_expected_row_version, 1)
+  const row = cloud.tables.observations[0]
+  assert.deepEqual([row.genus, row.species, row.species_guess], ['Amanita', 'muscaria', 'Amanita muscaria'])
+  assert.equal(row.selected_sporely_taxon_id ?? null, null)
+  assert.equal(row.taxon_identity_state ?? null, null)
+  assert.equal(h.successes[0].identityRefused, true)
+})
+
+test('queue: after a refusal, a lost answer to the plain-name save is recognised, never written twice', async () => {
+  const cloud = fakeCloud()
+  cloud.excludedConcepts.add('167')
+  let seen = 0
+  cloud.inject(op => (op.op === 'rpc' && op.table === 'save_observation' && ++seen === 2 ? { lose: true } : null))
+  const h = queueHarness(cloud, namedItem())
+  await h.pass()
+  assert.equal(h.queue, null)
+  const saves = cloud.rpcs('save_observation')
+  assert.equal(saves[1].payload.p_mutation_id, saves[2].payload.p_mutation_id, 'the plain-name save is resent under its id')
+  assert.equal(cloud.tables.observations[0].row_version, 2, 'applied once')
+})
+test('queue: a lost phase-2 answer is resent with the same id and replayed, never applied twice', async () => {
+  const cloud = fakeCloud()
+  let lost = false
+  cloud.inject(op => (op.op === 'rpc' && op.table === 'save_observation' && !lost ? (lost = true, { lose: true }) : null))
+  const h = queueHarness(cloud, namedItem())
+  await h.pass()
+  assert.equal(h.queue, null)
+  const saves = cloud.rpcs('save_observation')
+  assert.equal(saves.length, 2)
+  assert.equal(saves[0].payload.p_mutation_id, saves[1].payload.p_mutation_id)
+  assert.equal(cloud.tables.observations[0].row_version, 2, 'applied once')
+})
+
+test('queue: a phase 2 dispatched by an earlier pass is settled, never sent again', async () => {
+  for (const landed of [true, false]) {
+    const cloud = fakeCloud()
+    // Pass 1 sends phase 2 and every delivery loses its answer, and so does
+    // every settle: the outcome stays unknown and the attempt dispatched.
+    let blackout = true
+    cloud.inject(op => (op.op === 'rpc' && blackout ? (landed && op.table === 'save_observation' ? { lose: true } : { error: { message: 'TypeError: Failed to fetch' } }) : null))
+    const h = queueHarness(cloud, namedItem())
+    await h.pass()
+    assert.equal(h.queue.syncStage, 'retrying', `landed=${landed}`)
+    assert.ok(h.queue.createMarker.phase2.dispatchedAt > 0)
+    const sent = cloud.rpcs('save_observation').length
+    blackout = false
+    await h.pass()
+    assert.equal(h.queue, null, `landed=${landed}`)
+    const after = cloud.rpcs('save_observation').slice(sent)
+    if (landed) {
+      assert.equal(after.length, 0, 'the receipt settles it')
+    } else {
+      // Settled as abandoned: the row is still at version 1, as phase 1 left
+      // it, so the same request goes as a new attempt with a fresh id.
+      assert.equal(after.length, 1)
+      assert.notEqual(after[0].payload.p_mutation_id, cloud.rpcs('save_observation')[0].payload.p_mutation_id)
+    }
+    assert.equal(cloud.tables.observations[0].genus, 'Amanita')
+    assert.equal(cloud.tables.observations[0].row_version, 2)
   }
-  const resolved = { ...unresolved, capability: TAXONOMY_IDENTITY_CAPABILITY, sporelyTaxonId: '7821', resolvedFromExternalId: true }
+})
+
+test('queue: a lost INSERT whose row already holds the phase-2 values is settled before it is adopted', async () => {
   const cloud = fakeCloud()
   cloud.inject(op => (op.op === 'insert' && op.table === 'observations' && cloud.inserts('observations').length === 1 ? { lose: true } : null))
-  const context = {
-    resolveExternalTaxonomySelection: async () => {
-      Object.assign(cloud.tables.observations[0], OTHER_IDENTITY)
-      return resolved
-    },
-  }
-  const item = queuedItem()
-  item.obsPayload.taxonomySelection = unresolved
-  const h = queueHarness(cloud, item, { context })
+  const h = queueHarness(cloud, namedItem())
   await h.pass()
-  assert.equal(h.queue.syncStage, 'retrying', 'the INSERT response was lost')
+  // Another client of the same owner named the find exactly as phase 2 would.
+  const phase2 = h.queue.createMarker.phase2
+  Object.assign(cloud.tables.observations[0], {
+    genus: 'Amanita', species: 'muscaria', common_name: 'rød fluesopp', species_guess: 'Amanita muscaria',
+    selected_sporely_taxon_id: 167, taxon_identity_state: 'sporely_v2', taxon_identity_source_system: 'sporely',
+    taxon_identity_namespace: 'sporely_taxon_id', taxon_identity_external_id: '167', taxon_identity_raw_external_id: null,
+    red_list_category: null, red_list_categories_json: null, row_version: 2,
+  })
+  await h.pass()
+  assert.equal(h.queue, null)
+  assert.deepEqual(cloud.rpcs('settle_save_attempt').map(call => call.payload.p_mutation_id), [phase2.mutationId])
+  assert.equal(cloud.rpcs('save_observation').length, 0)
+  assert.equal(cloud.receipts.get(phase2.mutationId).status, 'abandoned', 'a late delivery of that id can never write')
+})
+
+test('queue: a save_budget 429 pauses every save of the owner, persisted, and resumes on its own', async () => {
+  const cloud = fakeCloud()
+  let limited = true
+  cloud.inject(op => (op.op === 'rpc' && op.table === 'save_observation' && limited
+    ? { error: { status: 'rate_limited', retry_after_seconds: 600, reason: 'save_budget' } } : null))
+  const h = queueHarness(cloud, namedItem())
+  await h.pass()
+  assert.equal(h.queue.syncStage, 'retrying')
+  assert.match(h.queue.syncErrorMessage, /save limit/)
+  assert.equal(h.queue.createMarker.phase2.dispatchedAt, null, 'a 429 is definite: no open delivery')
+  assert.ok(Number(h.storage.get(`sporely-save-budget-pause:${USER}`)) > Date.now() + 500_000, 'owner-wide, persisted')
+  limited = false
+  const sent = cloud.rpcs('save_observation').length
+  await h.pass()
+  assert.equal(cloud.rpcs('save_observation').length, sent, 'nothing is sent before the pause ends')
+  h.storage.set(`sporely-save-budget-pause:${USER}`, String(Date.now() - 1))
+  await h.pass()
+  assert.equal(h.queue, null)
+  const saves = cloud.rpcs('save_observation')
+  assert.equal(saves.at(-1).payload.p_mutation_id, saves[0].payload.p_mutation_id, 'the same request with the same id')
+})
+
+test('queue: a taxon_rate 429 waits only that item', async () => {
+  const cloud = fakeCloud()
+  let limited = true
+  cloud.inject(op => (op.op === 'rpc' && op.table === 'save_observation' && limited
+    ? { error: { status: 'rate_limited', retry_after_seconds: 30, reason: 'taxon_rate' } } : null))
+  const h = queueHarness(cloud, namedItem())
+  await h.pass()
+  assert.ok(h.queue.createMarker.phase2.notBefore > Date.now())
+  assert.equal(h.storage.size, 0, 'not owner-wide')
+})
+
+test('queue: an invalid identity is blocked visibly, not retried forever', async () => {
+  const cloud = fakeCloud()
+  cloud.inject(op => (op.op === 'rpc' && op.table === 'save_observation' ? { error: { code: '22023', hint: 'invalid_identity', message: 'bad identity' } } : null))
+  const h = queueHarness(cloud, namedItem())
+  await h.pass()
+  assert.equal(h.queue.syncStage, 'blocked')
+  assert.equal(h.queue.syncErrorCode, 'save_refused')
+})
+
+test('queue: classification keeps create-uncertain blocked and non-retryable', () => {
+  const classified = classifyQueueSyncError(new CreateUncertainError())
+  assert.equal(classified.isBlocked, true)
+  assert.equal(classified.isRetryable, false)
+  assert.equal(classified.syncErrorCode, CREATE_UNCERTAIN_CODE)
+})
+
+// ── Codex challenge of D2 stage 2: regression tests ─────────────────────────
+
+// An item an older version INSERTed with its name (before D1 numbered rows),
+// whose identity write was still pending.
+function legacyLinkedItem(extra = {}) {
+  const item = namedItem()
+  return { ...item, remoteObservationId: LINKED_OBS, syncInsertAttemptedAt: 5, ...extra }
+}
+function legacyLinkedRow(extra = {}) {
+  const row = {
+    id: LINKED_OBS, user_id: USER, sync_key: OBS_KEY, date: '2026-10-16', captured_at: '2026-10-16T10:00:00.000Z',
+    notes: 'cap', visibility: 'public', genus: 'Amanita', species: 'muscaria', common_name: 'rød fluesopp', row_version: 1,
+  }
+  for (const column of OBSERVATION_NULL_DEFAULTS) if (!(column in row)) row[column] = null
+  return { ...row, ...extra }
+}
+
+test('challenge 1: a legacy row edited before D1 still reads version 1, and is never overwritten', async () => {
+  const cloud = fakeCloud()
+  cloud.tables.observations.push(legacyLinkedRow({ genus: 'Boletus', species: 'edulis', common_name: null, red_list_category: 'VU', ...OTHER_IDENTITY }))
+  const before = structuredClone(cloud.tables.observations[0])
+  const h = queueHarness(cloud, legacyLinkedItem())
   await h.pass()
   assert.equal(h.queue.syncStage, 'blocked')
   assert.equal(h.queue.syncErrorCode, 'sync_identity_conflict')
-  assert.equal(cloud.rpcs('set_observation_identification_v2').length, 0, 'no identity RPC')
-  assert.deepEqual(identityOf(cloud.tables.observations[0]), identityOf(OTHER_IDENTITY), "the other client's edit survives")
+  assert.equal(cloud.rpcs('save_observation').length, 0)
+  assert.deepEqual(cloud.tables.observations[0], before)
+})
+
+test('challenge 1: a legacy row as its INSERT left it gets phase 2 at version 1 only; a later version is for review', async () => {
+  const cloud = fakeCloud()
+  cloud.tables.observations.push(legacyLinkedRow())
+  const h = queueHarness(cloud, legacyLinkedItem())
+  await h.pass()
+  assert.equal(h.queue, null)
+  assert.equal(cloud.rpcs('save_observation')[0].payload.p_expected_row_version, 1)
+  assert.equal(String(cloud.tables.observations[0].selected_sporely_taxon_id), '167')
+
+  // The same values restored at a later version (bound, then cleared back).
+  const later = fakeCloud()
+  later.tables.observations.push(legacyLinkedRow({ row_version: 3 }))
+  const h2 = queueHarness(later, legacyLinkedItem())
+  await h2.pass()
+  assert.equal(h2.queue.syncErrorCode, 'sync_identity_conflict')
+  assert.equal(later.rpcs('save_observation').length, 0)
+})
+
+test('challenge 1: a legacy identity write that landed is recognised and not repeated', async () => {
+  const cloud = fakeCloud()
+  cloud.tables.observations.push(legacyLinkedRow({
+    selected_sporely_taxon_id: '167', taxon_identity_state: 'sporely_v2', taxon_identity_source_system: 'sporely',
+    taxon_identity_namespace: 'sporely_taxon_id', taxon_identity_external_id: '167',
+  }))
+  const h = queueHarness(cloud, legacyLinkedItem({ taxonomyWriteTargets: [SELECTION] }))
+  await h.pass()
+  assert.equal(h.queue, null)
+  assert.equal(cloud.rpcs('save_observation').length, 0)
+})
+
+test('challenge 2: two concurrent passes send the INSERT and phase 2 once', async () => {
+  const cloud = fakeCloud()
+  const h = queueHarness(cloud, namedItem())
+  await Promise.all([h.pass(), h.pass()])
+  assert.equal(cloud.inserts('observations').length, 1)
+  assert.equal(new Set(cloud.rpcs('save_observation').map(call => call.payload.p_mutation_id)).size, 1)
+  assert.equal(cloud.tables.observations.length, 1)
+})
+
+test('challenge 3: the queue database is fenced from older versions by its version', () => {
+  assert.match(queueSource, /const DB_VERSION = 2\n/)
+  assert.match(queueSource, /indexedDB\.open\(DB_NAME, DB_VERSION\)/)
+})
+
+test('challenge 5: Upload again on an older item sends the two-phase INSERT and still recognises the old one', async () => {
+  const cloud = fakeCloud()
+  const item = namedItem()
+  item.syncInsertAttemptedAt = 5 // an older version sent it with the name; its outcome is unknown
+  const h = queueHarness(cloud, item)
+  await h.pass()
+  assert.equal(h.queue.syncErrorCode, CREATE_UNCERTAIN_CODE)
+  assert.equal(h.queue.createMarker.phase1.genus, 'Amanita', 'the old payload, for recognition')
+  await h.recreate()
+  assert.equal(h.queue.createMarker.phase1.genus, null)
+  assert.equal(h.queue.createMarker.priorPhase1[0].genus, 'Amanita')
+  await h.pass()
+  assert.equal(h.queue, null)
+  assert.equal(cloud.inserts('observations')[0].payload.genus, null)
+  assert.equal(cloud.tables.observations[0].genus, 'Amanita', 'written by phase 2')
+})
+
+test('challenge 8: a find deleted elsewhere while phase 2 is unresolved is blocked, not retried forever', async () => {
+  const cloud = fakeCloud()
+  let blackout = true
+  cloud.inject(op => (op.op === 'rpc' && blackout ? { error: { message: 'TypeError: Failed to fetch' } } : null))
+  const h = queueHarness(cloud, namedItem())
+  await h.pass()
+  assert.ok(h.queue.createMarker.phase2.dispatchedAt > 0)
+  blackout = false
+  cloud.tables.observations.splice(0, 1)
+  await h.pass()
+  assert.equal(h.queue.syncStage, 'blocked')
+  assert.equal(h.queue.syncErrorCode, 'save_refused')
+})
+
+test('challenge 9: a reused mutation id is recorded and never settled', async () => {
+  const cloud = fakeCloud()
+  cloud.inject(op => (op.op === 'rpc' && op.table === 'save_observation' ? { error: { code: '22023', hint: 'mutation_id_reused', message: 'reused' } } : null))
+  let failRead = true
+  cloud.inject(op => (op.op === 'select' && op.table === 'observations' && op.filters.some(([column]) => column === 'id') && failRead
+    ? { error: { message: 'TypeError: Failed to fetch' } } : null))
+  const h = queueHarness(cloud, namedItem())
+  await h.pass()
+  assert.equal(h.queue.createMarker.phase2.reused, true, 'persisted before the read')
+  failRead = false
+  await h.pass()
+  assert.equal(cloud.rpcs('settle_save_attempt').length, 0)
+  assert.equal(h.queue.syncStage, 'blocked')
+})
+
+test('challenge 13: a one-phase row whose assessment changed is not adopted', () => {
+  const marker = buildCreateMarker({ user_id: USER, sync_key: OBS_KEY, notes: 'n', genus: 'Amanita' }, { identity: null })
+  const row = { id: 1, user_id: USER, sync_key: OBS_KEY, notes: 'n', genus: 'Amanita', row_version: 2 }
+  for (const column of OBSERVATION_NULL_DEFAULTS) if (!(column in row)) row[column] = null
+  assert.deepEqual(classifyFoundRow(marker, row), { action: 'adopt' })
+  assert.equal(classifyFoundRow(marker, { ...row, red_list_category: 'VU' }).action, 'review')
+})
+
+test('challenge 15: an attempt past its 25-day deadline is settled, not sent again', async () => {
+  const cloud = fakeCloud()
+  let limited = true
+  cloud.inject(op => (op.op === 'rpc' && op.table === 'save_observation' && limited
+    ? { error: { status: 'rate_limited', retry_after_seconds: 1, reason: 'taxon_rate' } } : null))
+  const h = queueHarness(cloud, namedItem())
+  await h.pass()
+  const oldId = h.queue.createMarker.phase2.mutationId
+  // Long gone: the deadline has passed and the pause with it.
+  h.queue.createMarker.phase2.firstDispatchedAt = Date.now() - 26 * 24 * 3600 * 1000
+  h.queue.createMarker.phase2.notBefore = 0
+  limited = false
+  await h.pass()
+  assert.equal(h.queue, null)
+  assert.deepEqual(cloud.rpcs('settle_save_attempt').map(call => call.payload.p_mutation_id), [oldId])
+  const saves = cloud.rpcs('save_observation')
+  assert.notEqual(saves.at(-1).payload.p_mutation_id, oldId, 'the edit goes again as a new attempt')
+})
+
+// ── Codex challenge, second round ───────────────────────────────────────────
+
+test('challenge 2b: a stale answer never replaces a newer attempt', async () => {
+  // Two consumers without Web Locks: B answers abandoned for M after A has
+  // already installed and sent M1. B's answer must not replace M1.
+  const cloud = fakeCloud()
+  let blackout = true
+  cloud.inject(op => (op.op === 'rpc' && blackout ? { error: { message: 'TypeError: Failed to fetch' } } : null))
+  const h = queueHarness(cloud, namedItem())
+  await h.pass()
+  const m = h.queue.createMarker.phase2.mutationId
+  blackout = false
+  let replaced = false
+  cloud.inject(op => {
+    // While B's settle of M is on the wire, A has moved on to M1.
+    if (op.op === 'rpc' && op.table === 'settle_save_attempt' && !replaced) {
+      replaced = true
+      h.queue.createMarker.phase2 = { ...h.queue.createMarker.phase2, mutationId: 'm1-installed-by-a', dispatchedAt: Date.now() }
+    }
+    return null
+  })
+  await h.pass()
+  // B's stale answer for M did not install a new attempt over M1: B reloaded,
+  // settled A's M1 first (so a late M1 can never write), and only then sent
+  // the edit again under a fresh id. One outstanding save at any time.
+  const rpcs = cloud.calls.filter(call => call.op === 'rpc')
+  const settleM1 = rpcs.findIndex(call => call.table === 'settle_save_attempt' && call.payload.p_mutation_id === 'm1-installed-by-a')
+  const firstNew = rpcs.findIndex(call => call.table === 'save_observation' && ![m, 'm1-installed-by-a'].includes(call.payload.p_mutation_id))
+  assert.ok(settleM1 >= 0, 'A\'s attempt is settled')
+  assert.ok(firstNew === -1 || firstNew > settleM1, 'no new attempt before A\'s is settled')
+  assert.equal(cloud.tables.observations[0].row_version, h.queue ? 1 : 2)
+})
+
+test('challenge 5b: a legacy tuple with a changed name or assessment is for review', async () => {
+  const cloud = fakeCloud()
+  cloud.tables.observations.push(legacyLinkedRow({
+    common_name: 'renamed elsewhere', red_list_category: 'VU',
+    selected_sporely_taxon_id: '167', taxon_identity_state: 'sporely_v2', taxon_identity_source_system: 'sporely',
+    taxon_identity_namespace: 'sporely_taxon_id', taxon_identity_external_id: '167',
+  }))
+  const h = queueHarness(cloud, legacyLinkedItem({ taxonomyWriteTargets: [SELECTION] }))
+  await h.pass()
+  assert.equal(h.queue.syncErrorCode, 'sync_identity_conflict')
+})
+
+test('challenge 4b: a PostgREST connection failure never re-arms the INSERT', () => {
+  assert.equal(isDefiniteInsertFailure({ code: 'PGRST001', message: 'connection' }, 503), false)
+  assert.equal(isDefiniteInsertFailure({ code: 'PGRST204', message: 'column' }, 400), true)
+})
+
+test('challenge 11b: an item whose key backfill failed is retried, not dropped from the pass', async () => {
+  const cloud = fakeCloud()
+  const item = queuedItem()
+  delete item.obsPayload.sync_key
+  // The key backfill's write fails: the item stays keyless for this pass.
+  const h = queueHarness(cloud, item, { run: context => { context._ensureQueuedSyncKeys = async () => {}; return context._runSyncQueue() } })
+  await h.pass()
+  assert.equal(h.queue.syncStage, 'retrying')
+  assert.equal(h.queue.createMarker, undefined)
+  assert.equal(cloud.inserts('observations').length, 0)
+})
+
+// ── Keeping the name after a refusal (owner, 2026-12-16): review findings ───
+
+test('refusal: the refused taxon\'s assessment is withheld from the plain-name save', async () => {
+  const cloud = fakeCloud()
+  cloud.excludedConcepts.add('167')
+  const item = namedItem()
+  Object.assign(item.obsPayload, { red_list_category: 'VU', red_list_categories_json: { NO: 'VU' } })
+  const h = queueHarness(cloud, item)
+  await h.pass()
+  assert.equal(h.queue, null)
+  const plain = cloud.rpcs('save_observation')[1]
+  assert.deepEqual(plain.payload.p_changes, { red_list_category: null, red_list_categories_json: null })
+  assert.equal(cloud.tables.observations[0].red_list_category, null)
+})
+
+test('refusal: a row another client gave the refused concept since is done, and no refusal is reported', async () => {
+  const cloud = fakeCloud()
+  cloud.excludedConcepts.add('167')
+  let seen = 0
+  cloud.inject(op => {
+    if (op.op === 'rpc' && op.table === 'save_observation' && ++seen === 2) {
+      Object.assign(cloud.tables.observations[0], {
+        genus: 'Amanita', species: 'muscaria', common_name: 'rød fluesopp', species_guess: 'Amanita muscaria',
+        selected_sporely_taxon_id: 167, taxon_identity_state: 'sporely_v2', taxon_identity_source_system: 'sporely',
+        taxon_identity_namespace: 'sporely_taxon_id', taxon_identity_external_id: '167', red_list_category: 'LC', row_version: 2,
+      })
+    }
+    return null
+  })
+  const h = queueHarness(cloud, namedItem())
+  await h.pass()
+  assert.equal(h.queue, null, 'not blocked')
+  assert.equal(String(cloud.tables.observations[0].selected_sporely_taxon_id), '167', 'the other client\'s write stands')
+  assert.equal(cloud.tables.observations[0].red_list_category, 'LC')
+  assert.equal(h.successes[0].identityRefused, undefined)
+})
+
+test('refusal: with no name to keep, the find is reported as uploaded without a name', async () => {
+  const cloud = fakeCloud()
+  cloud.excludedConcepts.add('167')
+  const item = queuedItem()
+  item.obsPayload.taxonomySelection = SELECTION
+  const h = queueHarness(cloud, item)
+  await h.pass()
+  assert.equal(h.queue, null)
+  assert.equal(cloud.rpcs('save_observation').length, 1, 'no plain-name save')
+  assert.deepEqual([h.successes[0].identityRefused, h.successes[0].nameKept], [true, false])
+})
+
+test('refusal: an older item whose row already has the plain name without a guess is done after a conflict', async () => {
+  const cloud = fakeCloud()
+  cloud.excludedConcepts.add('167')
+  cloud.tables.observations.push(legacyLinkedRow())
+  let seen = 0
+  cloud.inject(op => {
+    // An unrelated edit lands between the refusal and the plain-name save.
+    if (op.op === 'rpc' && op.table === 'save_observation' && ++seen === 2) {
+      Object.assign(cloud.tables.observations[0], { notes: 'edited elsewhere', row_version: 2 })
+    }
+    return null
+  })
+  const h = queueHarness(cloud, legacyLinkedItem())
+  await h.pass()
+  assert.equal(h.queue, null, 'not blocked')
+  assert.equal(cloud.tables.observations[0].notes, 'edited elsewhere')
+  assert.equal(cloud.tables.observations[0].species_guess, null)
 })

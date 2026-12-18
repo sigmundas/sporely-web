@@ -1,0 +1,482 @@
+# Runbook: sync-integrity D4a, server and web/Android rollout of `save_observation`
+
+Package D4a of the sync-integrity plan (sporely-py
+`docs/plans/active/2026-12-14-sync-integrity-audit.md` §9, row D4). It puts
+the version-checked write protocol into production for the server, the web
+app and Android, in this order:
+
+1. backup;
+2. the D1 migrations (server);
+3. the D2 web deploy;
+4. the Android release that carries the D2 web code.
+
+**Owner decision recorded (2026-12-17):** D4 is split. D4a (this runbook)
+releases the server and web/Android only. The desktop stays on the released
+**v1.0.1** and is not part of D4a; its move to `save_observation` (D3, with
+B2 and C1) ships in a later desktop release, after a redesign of its
+conflict executor. That later release has its own runbook. The earlier
+decision that D3 lands with D4 is superseded.
+
+**D5 waits for that desktop release.** Nothing in this runbook enforces the
+new protocol on old clients. D5 (`claude/d5-enforcement`: revoke direct
+`UPDATE`, revoke the old identity and location RPCs, raise the client block)
+would stop every v1.0.1 upload, because every v1.0.1 observation write is a
+direct POST, PATCH or RPC call. D5 may not be proposed before §6's entry
+criteria hold.
+
+Each numbered step in §3 needs its own explicit authorization from the owner
+in the conversation that runs it. Approval of one step never covers the
+next.
+
+## 0. Exact candidates
+
+| Item | Repository | Reference | SHA |
+|---|---|---|---|
+| Server migrations + web + Android code | sporely-web | PR #100, branch `claude/d4-release-candidate` | code: `55267b963ea462b783cda726da1a2f990f10f3ac` |
+| Release candidate (code + contract + this runbook) | sporely-web | PR #100 head at authorization time | record here: `________` |
+| Shared contract, desktop copy | sporely-py | draft PR on branch `claude/d4a-contract` (docs only) | record here: `________` |
+| Desktop in use (unchanged) | sporely-py | tag `v1.0.1` | `07b633063d307927aa7ce64f05f1f9e2fcfff627` |
+| Web production before D4a | sporely-web | `main` | `810ed074fbdc3c7042b3b8596e75b6ce26173cd6` |
+
+The candidate is `main` + #95 (isolated DB-test runner) + #96 (D1) + #97
+(D2) + the D4a contract + this runbook + the version bump below. Every
+commit after the code SHA touches only `docs/`, except the version bump,
+which touches only the version lines of `package.json`, `package-lock.json`
+and `android/app/build.gradle`. Check before each step:
+
+    git diff --stat 55267b963ea462b783cda726da1a2f990f10f3ac <candidate SHA> -- . ':(exclude)docs'
+
+must list nothing but those three files, and their diff only the version
+lines. Any other code change after the code SHA needs the §1 evidence
+again.
+
+New migrations, both additive, applied in this order:
+
+- `20261214120000_save_observation_rpc.sql`: `observations.row_version`, the
+  `zzx_observations_row_version` trigger (`ENABLE ALWAYS`),
+  `save_observation`, `settle_save_attempt`, `get_active_taxonomy_release`,
+  receipts.
+- `20261214130000_schedule_save_receipt_image_purge.sql`: the pg_cron job
+  that purges receipt images, and its admin warnings. The three RPCs are
+  granted to `authenticated` only at the end of this migration.
+
+Production head checked read-only on 2026-12-17: `20261209120000`
+(`retired_key_sweep_unswept_first`), the same as sporely-web `main`. Both new
+versions are later, so no order exception is needed beyond the documented
+deferred `20260914090000`.
+
+**Version numbers (owner decision, open; required before §2).**
+`0.7.19` / versionCode 297 is released and must not be reused. Proposed:
+`0.8.0` / versionCode 298 (the save protocol changes). The bump has to be
+in the **web** deploy, not only in the Android build: the web and the apps
+report `package.json`'s version, and D5's activity check (sporely-web
+`claude/d5-enforcement`, `docs/plans/active/2026-12-17-d5-enforcement.md`,
+precondition 3) can tell D2 clients from pre-D2 clients only if D4a ships
+a new version. So, once the owner has chosen the number, a "Release vX"
+commit is added to PR #100 **before §2** (the CI and contract gate runs on
+the recorded SHA): `npm run release:version:minor` for `0.8.0` (it runs
+`npm version minor --no-git-tag-version`, which updates `package.json` and
+`package-lock.json`, then `sync-version.mjs --bump-code` for Gradle). The
+candidate SHA is recorded after it. It is not made before the owner
+chooses.
+
+## 1. Release-candidate evidence (recorded 2026-12-17, before §2)
+
+All runs on the isolated test stack (`sporely-web-dbtest`, ports
+55320–55330) or offline. None touched production.
+
+- [x] `node --test src/` at the code SHA: 1627 passed, 0 failed.
+- [x] `npm run test:db` at the code SHA (pgTAP, SQL and shell tests,
+      including `save_observation_client_test.sh`,
+      `save_observation_concurrency_test.sh` and
+      `save_observation_preflight_test.sh`): 110 passed, 0 failed,
+      4 known failures that predate D1 (listed in `scripts/test-db-local.sh`),
+      0 known failures passed unexpectedly. Run at `f1788d3` (same code as
+      the code SHA; later commits are docs only).
+- [x] **D4a wire check:** the released desktop v1.0.1 (tag checkout, real
+      sync code, offline Qt) against the D1 SQL at the code SHA, beside the
+      D2 web's `save_observation` calls and the released web's direct
+      PATCHes, with a three-layer guard that refuses any connection other
+      than the local stack (self-tested before each run). All 11 scenarios
+      behaved as stated; the guard recorded no request outside its self-test.
+      Compatibility (must pass for D4a):
+      - C1: v1.0.1 creates three rows, one POST each with its `sync_key`,
+        `row_version` 1, no RPC.
+      - C2: a v1.0.1 edit is one whole-row PATCH (45 columns); the trigger
+        moves `row_version` 1 → 2; the next sync writes nothing.
+      - C3: the released web's sparse and whole-form PATCHes are accepted
+        and move the version; an unchanged whole-form PATCH does not.
+      - C4: a D2 `save_observation` on a v1.0.1 row answers `updated`; a
+        new call (fresh mutation id) at the old version answers `conflict`
+        and writes nothing.
+      - C5: a D2 queue-style creation (INSERT with key, phase 2 at version
+        1) is pulled by v1.0.1 as one local row; v1.0.1 writes nothing.
+      - C6: v1.0.1 pulls every web edit (PATCH and `save_observation`) and
+        then stays quiet.
+      - C7a/C7b: a v1.0.1 point move goes in the PATCH without a provenance
+        pair (the server sets the pair NULL), or through
+        `set_observation_location` and then the PATCH with an attributed
+        pair (two writes, `row_version` +2); both are accepted.
+      Risks, reproduced as §7 describes:
+      - R1: a D2 save landing just before a v1.0.1 PATCH (version 4) is
+        overwritten by the desktop's baseline value (version 5); the web's
+        next save at version 4 answers `conflict`; the desktop's next sync
+        stays quiet, so the web edit is gone on both sides.
+      - R2: outside that window a same-field edit on both sides is held for
+        review by v1.0.1 (no PATCH; both values kept).
+      - R3: with that review open, a v1.0.1 public → private change is not
+        sent; the cloud row stays public (P1).
+      Harness: the session scratchpad `wirecheck/harness_d4a.py` and
+      `run_d4a.sh` (not committed; they import the desktop from a
+      `v1.0.1` checkout).
+- [ ] CI green on PR #100 at the candidate SHA (`gh pr checks 100`).
+- [ ] The contract file is byte-identical in the sporely-web candidate and
+      the sporely-py `claude/d4a-contract` head (`cmp` of the two files).
+
+Not run, by design: the desktop D3 wire check (no D3 desktop ships in D4a).
+
+## 2. Preconditions (all must hold, otherwise STOP)
+
+1. **Merges.** The candidate reaches sporely-web `main` only in step 3.3.
+   Merging to `main` deploys the web app (Cloudflare Pages); the D2 web code
+   fails without the D1 server, so the merge never comes before step 3.2 is
+   verified. The server step deploys from the candidate SHA through the
+   deploy tree (`prepare --ref <SHA>` accepts any committed ref; it does not
+   need the migrations on `main`). Between 3.2 and 3.3, production holds two
+   migrations that `main` does not: keep that window short and merge no
+   other migration PR to `main` inside it.
+2. **CI and contract gate.** The two open boxes of §1 are checked at the
+   recorded candidate SHA: every required check of PR #100 passed, and the
+   contract is byte-identical with the sporely-py PR head. A failed or
+   missing check is a STOP.
+3. **The migration files are unchanged** since the evidence in §1:
+
+       git diff --exit-code 55267b963ea462b783cda726da1a2f990f10f3ac <candidate SHA> -- \
+         supabase/migrations/20261214120000_save_observation_rpc.sql \
+         supabase/migrations/20261214130000_schedule_save_receipt_image_purge.sql
+
+4. **Production migration head** is still `20261209120000`. List it
+   read-only. Any newer version: STOP.
+5. **No other pending migration** except the documented deferred
+   `20260914090000` (`supabase/deploy-exceptions.json`).
+6. **Read-only preflight** immediately before the migration:
+
+       psql "$PROD_URL" -v ON_ERROR_STOP=1 -f supabase/save-observation-d4-preflight.sql
+
+   Expected (header of that file): `matches_reviewed_pre_d1 = t`,
+   `latest_migration = 20261209120000`, `read_only = on`, and the two
+   `spore_measurement_mosaics` TRIGGER holders. `supautils_version` at or
+   above 3.2.2 (4.0.1 on 2026-12-15); below that, STOP
+   (`docs/plans/active/2026-12-15-d1-follow-ups.md` §4).
+7. **Old clients keep working.** Verified on the isolated stack (§1): the
+   released desktop v1.0.1 creates, edits, moves a point and pulls; the
+   released web's PATCHes succeed; the trigger moves `row_version` for all
+   of them; nothing refuses them before D5.
+8. **No client block.** `private.sync_client_write_block` lists no version
+   the owner's desktop runs (v1.0.1). Read-only.
+9. **pg_cron** is available on production. Read-only:
+   `select extname, extversion from pg_extension where extname = 'pg_cron'`.
+   If it is missing, the second migration creates it: confirm with the owner
+   that this is acceptable, otherwise STOP.
+10. **Backup retention** (receipt-image privacy): read the project's backup
+   settings (Dashboard → Database → Backups) and record the retention and
+   whether point-in-time recovery is on, here and in
+   `docs/plans/active/2026-12-15-d1-follow-ups.md` §3. That section also
+   asks for the retention to be stated in the privacy text that covers
+   receipts: the owner decides where that text lives, approves its
+   wording, and it is published before §3.3 (a cleared receipt image lives
+   on in backups for the backup retention).
+
+       Daily backup retention: ________  PITR: ________
+
+11. **Cloudflare:** the web project's production branch is `main`. Record
+    the currently deployed production build (deployment id and commit); it
+    is the web rollback target.
+
+        Deployment id: ________  Commit: ________
+
+12. **Android:** record the current production version code in the Play
+    Console (the rollback is halting the staged rollout).
+
+        Production versionCode: ________
+
+13. **The owner has read §7** (the risks while desktop v1.0.1 remains in
+    use) and accepts operating under its advice.
+14. **The owner has authorized §3.1** in writing in the current conversation.
+
+## 3. Procedure
+
+### 3.1 Backup (authorization 1)
+
+- [ ] **Database:** a fresh logical backup of production before the
+      migration (Supabase dashboard backup, or a `pg_dump` of the `public`
+      and `private` schemas by the owner). Record the time (UTC), method,
+      size and where it is stored.
+
+      Time: ________ Method: ________ Size: ________ Location: ________
+
+- [ ] **Desktop data:** the desktop does not change in D4a, but it keeps
+      syncing against the new server. For every desktop installation that
+      syncs to the owner's account: quit Sporely and copy the database
+      outside the application's data directory. Record the path, size and
+      SHA-256, and check that `PRAGMA integrity_check` on the copy returns
+      `ok`.
+
+      Installation: ________ Backup path: ________ Size: ________
+      SHA-256: ________ integrity_check: ________
+
+- [ ] **Drain the desktop, then leave it closed** until step 3.2 is
+      verified, so no v1.0.1 write is in flight while the trigger is
+      installed. This sync is a production write by the owner's own
+      desktop (rows and media of the real account); authorization 1 covers
+      it. Afterwards the Sync log must show nothing pending, held, blocked
+      or in conflict review; otherwise resolve that first, or STOP and
+      record what remains.
+- [ ] Desktop smoke tests in 3.2 and 3.3 use a **separate desktop test
+      profile** signed in to the test account, never the owner's real
+      profile (a desktop database is bound to the account it syncs).
+- [ ] **Media:** D4a itself changes no R2 object. The drain above is an
+      ordinary desktop sync and can upload or delete the owner's media,
+      which the database backup cannot restore: before the drain, check in
+      the desktop that no photo deletion is pending unless the owner
+      intends it.
+
+### 3.2 Server: the D1 migrations (authorization 2)
+
+Authorization 2 covers: the two migrations (they add the column, the
+trigger, the receipt tables, the RPCs and their grants, revoke `TRIGGER` on
+`spore_measurement_mosaics` from `anon` and `authenticated`, and schedule
+the pg_cron purge, creating pg_cron if it is missing), and the smoke-test
+writes below on the test account (observation edits, and the receipts and
+budget row that `save_observation` records, `no_change` included).
+
+1. Verify the target right before use: the project ref is
+   `zkpjklzfwzefhjluvhfw` in `supabase/.temp/project-ref` of the linked
+   checkout, and the dashboard shows the same project.
+2. Pre-apply checks (read-only): §2.4–2.6 and §2.8–2.9 again;
+   `observations` has no `row_version` column; `save_observation` does not
+   exist.
+3. Deploy through the deploy tree only:
+
+       node scripts/supabase-deploy-tree.mjs prepare --allow 20261214120000,20261214130000 --ref <candidate SHA>
+       node <tree>/scripts/supabase-deploy-tree.mjs check --tree <tree>
+
+   `check` must report a dry run that pushes exactly these two versions.
+   Anything else: STOP. Then, inside the tree:
+
+       supabase db push --linked
+       node <tree>/scripts/supabase-deploy-tree.mjs post-verify --tree <tree>
+
+   Remove the tree afterwards. Never use `--include-all`, `migration repair`
+   or `apply_migration`.
+4. Post-apply checks (read-only):
+   - both versions are listed;
+   - every `observations` row has a non-null `row_version`;
+   - `zzx_observations_row_version` is enabled `ALWAYS` and sorts after every
+     BEFORE trigger that rewrites `NEW`, before `zzy_…` and `zzz_…`;
+   - `save_observation`, `settle_save_attempt` and
+     `get_active_taxonomy_release` are `EXECUTE`-able by `authenticated` and
+     not by `anon`;
+   - the cron job `observation-save-receipt-image-purge` exists and is
+     active.
+5. **Smoke test with the owner's test account only** (no fixtures on
+   production; the real account is not used for writes in this step):
+   - **released web** (production `main`, still the old build): edit one of
+     the test account's observations; the save succeeds and `row_version`
+     advances;
+   - **desktop v1.0.1** in its test profile, signed in to the test
+     account: edit one observation
+     and sync; it succeeds and `row_version` advances; a second sync writes
+     nothing;
+   - explicit test-account RPC calls (a test-account JWT, not the page:
+     Save on an unchanged page sends nothing): `save_observation` with a
+     fresh mutation id and a stale `p_expected_row_version` returns
+     `conflict` and writes nothing; with the current version and an
+     unchanged value it returns `no_change`; an identical resend of an
+     `updated` or `no_change` call returns `replay` (a `conflict` records no
+     receipt, so its resend is judged again). A first save of the account
+     may create its empty budget row even when it answers `conflict`.
+6. Watch the API and Postgres logs for 30 minutes: errors from the new
+   trigger, 5xx on `observations` PATCH, `terminated by signal`, cron
+   failures.
+
+**Server stop conditions:** a pre-apply check fails; `check` lists anything
+but the two versions; the push fails; any post-apply check or smoke
+assertion fails; a released client fails to save; a trigger error, a
+backend crash or a cron failure appears in the logs. Then stop and go to
+§4. Each migration runs in its own transaction: if the second fails, the
+first stays installed with the three RPCs granted to no client (old
+clients keep working). Record `supabase migration list` and the error, and
+do not retry without a new `check` and a new authorization for the
+remaining version.
+
+### 3.3 Web deploy (authorization 3)
+
+1. Record the current production web build again (rollback target).
+   Verify that the PR #100 head is the recorded candidate SHA (with the
+   version bump, §0) and that sporely-web `main` is still `810ed07`. If
+   `main` moved, STOP: the merge result is a new candidate and needs CI
+   and the §0 diff check again.
+2. Merge PR #100 to sporely-web `main` (one landing merge commit; it carries
+   #95, #96 and #97, which GitHub then shows as merged). In the same
+   session the owner merges the sporely-py contract PR (`claude/d4a-contract`)
+   so that both `main` branches hold the identical contract. Close the
+   superseded contract-only PRs: sporely-web #93, #98, #99 and sporely-py
+   #121 (their text is in the D4a contract or belongs to the later desktop
+   release). Production deploys from `main`: confirm that the deployed
+   commit is the merge commit.
+3. **Smoke test** with the test account, on the deployed site:
+   - edit and save a find: one `save_observation` call; the row version
+     advances;
+   - choose an AI candidate and save; set a point on the map and save;
+   - edit the same field of a find in a second tab, then save the stale
+     tab: the conflict UI keeps the stale tab's value in the form, names the
+     field changed on both sides, and overwrites nothing;
+   - an offline capture, then reconnect: one INSERT, and phase 2 at version
+     1 where the identity needs it; no duplicate row;
+   - **desktop v1.0.1** (test profile, test account): sync; the web edits arrive,
+     the desktop writes nothing; then edit one of those finds on the desktop
+     and sync; the web shows the desktop's edit after a reload;
+   - the Finds list and community views still load.
+4. Watch the logs for 30 minutes: 4xx/5xx on `rpc/save_observation`, 429
+   rates (`save_budget`, `taxon_rate`), `40P01`.
+5. Old browser tabs and installed PWAs keep the previous build until they
+   reload. They keep using the direct writes, which still work.
+
+**Web stop conditions:** any smoke failure; `save_observation` errors above
+background; unexpected 429s. Then stop, and decide with the owner between a
+fix forward and the web rollback in §4 (which has a cost).
+
+### 3.4 Android (authorization 4)
+
+1. The version commit is already on `main` (§0, 3.3).
+2. Push the tag `v<version>` on that commit. `release-android.yml` builds the
+   signed APK and AAB, and publishes the APK to a **public GitHub Release**
+   for the tag. The owner uploads the AAB to the Play Console and starts a
+   staged rollout. Record the version code.
+3. Smoke test on a device with the test account: a capture, an offline queue
+   flush, an edit, a conflict against a web edit.
+4. Older Android builds (0.7.19 and earlier) keep saving with direct
+   PATCHes until D5 (§7, risk 8). Track their share before D5.
+
+**Android stop conditions:** any failed smoke check in step 3, a crash, or
+a queue-flush failure in the staged group. Then do not promote, and halt
+the rollout.
+
+### 3.5 No desktop step
+
+The desktop stays on v1.0.1. There is no desktop build, no B2 repair and no
+desktop smoke test beyond the v1.0.1 checks in 3.2 and 3.3. The desktop
+release (B2 + C1 + D3 after the redesign) follows with its own runbook,
+backup and approvals, after §5 holds.
+
+## 4. Rollback and disable
+
+- **Web: prefer a fix forward.** A redeploy of the recorded previous build
+  is possible (it uses PATCH and the old RPCs, which keep working on the
+  additive D1 schema) but not clean: D2 moves the offline queue to
+  IndexedDB version 2 (`src/sync-queue.js`, `DB_VERSION`), and the previous
+  build opens version 1, so in every browser that ran D2 it fails with a
+  `VersionError` and can neither queue a new capture nor upload a queued
+  one. The stored captures stay in the browser until a D2 or later build
+  returns. A rollback is therefore an owner decision, taken with that cost
+  stated; no rollback build that opens version 2 exists.
+- **Android:** halt the staged rollout. Installed D2 builds cannot be
+  recalled and keep calling `save_observation`. A public GitHub Release can be marked
+  as a pre-release or deleted by the owner.
+- **Desktop:** nothing to roll back. v1.0.1 keeps working against the D1
+  server (§1). If its local data is wrong, the owner restores the §3.1 copy.
+- **Server:** the D1 schema is additive and stays. Released clients keep
+  working on it. Do not drop `row_version`, the trigger or the RPCs ad hoc:
+  removing them needs a reviewed compensating migration with its own
+  authorization, applied through the deploy tree. None is prepared. The
+  order, if ever needed, is in `docs/plans/active/2026-12-15-d1-follow-ups.md`
+  §3 (revoke `EXECUTE` on the three RPCs first, then unschedule the purge
+  before dropping its function). The RPCs stay callable while any D2 client
+  exists (installed Android builds, cached web clients, queued or
+  unsettled attempts): the D2 clients cannot save without them.
+- **Data:** if a write went wrong in production, stop all clients and assess
+  from the §3.1 database backup before restoring anything. A restore is a
+  separate, owner-authorized operation.
+
+## 5. Exit criteria for D4a
+
+D4a is done when all of these hold:
+- seven days with no `save_observation` errors above background, no
+  `terminated by signal` in the Postgres logs, and no unexplained conflicts
+  on the owner's account;
+- the receipt-purge job has run successfully on schedule:
+  `admin_sync_health` shows a `save_receipts.last_succeeded_at` within the
+  last two hours and no warning whose key starts with `save_receipt_`
+  (the purge family and `save_receipt_images_overdue`);
+- the staged Android rollout is at 100 % without a stop condition;
+- the §7 operating advice has been followed, and any v1.0.1 overwrite the
+  owner noticed is recorded here.
+
+D4a's exit is the entry condition for the desktop release. It is not the
+entry to D5.
+
+## 6. D5 waits for the desktop release
+
+D5 (`claude/d5-enforcement`) may be proposed only when §5 holds, the
+desktop release that moves to `save_observation` is published, and every
+precondition of the D5 plan (`docs/plans/active/2026-12-17-d5-enforcement.md`
+on that branch) holds. That plan still names D4 as one step with the D3
+desktop; read its desktop preconditions as "the desktop release after
+D4a". Its key gates:
+- **every desktop installation positively confirmed** upgraded or removed,
+  per installation. "Closed" is not enough: a v1.0.1 reopened after D5 with
+  a pending deletion deletes the media through the worker before its row
+  deletion is refused (the worker does not read the version block), which
+  leaves live rows pointing at missing files;
+- the activity check shows no web or app client below the D4a version
+  (which is why §0's version bump is required), and no desktop below the
+  version of the desktop release;
+- no queued captures from pre-D2 builds outstanding, and old web/PWA
+  builds refreshed;
+- a fresh capture of production grants right before it.
+
+## 7. Synchronization risks while desktop v1.0.1 remains in use
+
+Between D4a and the desktop release, three kinds of client write to the
+same observations: desktop v1.0.1 with unconditional direct writes, the D2
+web and Android with version-checked saves, and any not-yet-updated web tab
+or Android build with direct writes. The owner is the only desktop-sync
+user, so the risks that involve the desktop (1–7, 9) concern only the
+owner's own data and can be avoided by the operating advice. Risks 8 and
+the queue part of 4 also reach other web/Android users.
+
+Sources: the audit (sporely-py
+`docs/plans/active/2026-12-14-sync-integrity-audit.md` §2, finding IDs
+below), the D0 contract (sporely-py
+`docs/plans/active/2026-12-14-d0-save-observation-contract.md`), the D1 SQL,
+and the D4a wire check (§1, scenario IDs below). None of the audit's desktop
+fixes (#113, #115, B2, C1) are in v1.0.1 (tag `07b6330`, 2026-11-22): every
+desktop finding in the audit applies to it.
+
+| # | What can happen | Caused by | Do D1/D2 reduce it? | Severity | Operating advice | Closes |
+|---|---|---|---|---|---|---|
+| 1 | **Last writer wins against a web/Android save.** v1.0.1 PATCHes the whole observation (45 columns, wire C2) with no version. A web or Android save that lands between the desktop sync's read and its PATCH is overwritten on every column the desktop did not change: the desktop sends its baseline value back (audit D1; reproduced in wire R1: the web's `notes` was lost on both sides, and the desktop's next sync stayed quiet). The name can go back beside a newer web identity (I5). | desktop v1.0.1 | Partly. The trigger moves `row_version` on the v1.0.1 PATCH, so the D2 web/Android no longer overwrite the desktop: their next save at the old version is a `conflict` that shows the other edit (wire R1, C4). The desktop's overwrite of the web edit is not prevented. Outside that window, v1.0.1's three-way preflight keeps a two-sided edit for review (wire R2). | High (silent loss of an edit), rare (the window is one sync) | Do not edit an observation on web/Android while the desktop is syncing. Sync the desktop before and after a session of web/Android edits. When web/Android reports a conflict, check the other side's value before saving again. | desktop release (D3) |
+| 2 | **Baseline from a read after the write.** After its PATCH, v1.0.1 baselines from a fresh read; a web/Android edit landing between the PATCH and that read is treated as already seen. The pull then skips it, and a later desktop edit sends the stale local value over it (audit D2; the incremental pull can prune the row until a full pull). | desktop v1.0.1 | No (the desktop reads no version). The web/Android still notice a later desktop overwrite through `row_version`. | High, rare | As 1. If a web edit seems missing on the desktop, do not edit that observation on the desktop; fix it on the web, then sync the desktop. | desktop release |
+| 3 | **No receipts, no attempt record.** v1.0.1 has no mutation id. A lost PATCH answer is resent as a whole PATCH by a later sync (back into risk 1 if the web edited meanwhile). A lost INSERT answer repeats the same POST; the `sync_key` unique index refuses a second row (`23505`), and v1.0.1 adopts the row if its content is equal, otherwise opens a sync conflict. | desktop v1.0.1 | No for the desktop. The web/Android get receipts and `settle_save_attempt`. | Medium | After a network error during a desktop sync, sync again before editing elsewhere; open any reported conflict. | desktop release |
+| 4 | **Creation and identity.** v1.0.1 creates with a `sync_key` (wire C1, one POST per row, `row_version` 1), so a resend cannot duplicate. Remaining: the name travels in the POST/PATCH and the identity in a second RPC call (W2), so a crash, refusal or concurrent web identification between the two leaves a name beside another identity; an attributed point move is likewise a location RPC plus the PATCH (wire C7b, two versions); the one-time legacy recovery of pre-key rows can still create a visible duplicate ("possible duplicate of an earlier upload"). A D2 capture (INSERT with key, then phase 2 at version 1) is pulled by v1.0.1 as one ordinary row (wire C5); but if v1.0.1 pulls the row between the two phases and the owner edits it on the desktop before phase 2 runs, the row leaves version 1 and phase 2 becomes a sync conflict in the web/Android queue: the row stays without its name until the owner resolves it. A D2 identity change sets `species_guess` from the new name, replacing a guess the desktop wrote; v1.0.1 pulls that as a cloud change. | desktop v1.0.1; the phase gap is the coexistence of both | The D2 web/Android write name and identity atomically and never repeat a keyed creation automatically (an explicit Upload again on an item queued before sync keys can still duplicate an earlier INSERT); nothing changes for the desktop. | Medium | After an interrupted desktop sync, check the identification of the observations it was uploading. Check the Sync log for "possible duplicate" and delete a duplicate on one side only after comparing. Let a phone finish uploading its captures before editing them on the desktop. | desktop release |
+| 5 | **Lock-order deadlock.** A D2 save that changes the taxon and a v1.0.1 identity RPC or taxon PATCH on the same observation at the same moment can deadlock; PostgreSQL aborts one with `40P01` (D0 §3.7). The aborted statement writes nothing, but it cannot undo the name PATCH v1.0.1 already sent before its identity RPC, so the row can be left with the name and the old identity until the next desktop sync (as in risk 4). | both | It is introduced by the coexistence and ends with D5. | Low | None beyond risk 4's; a failed desktop sync is retried by the next sync. | D5 (and the desktop release for the split write) |
+| 5b | **Shared taxon rate limit.** Taxon changes from every client of one account share the per-user, per-minute shared-reference bucket (60 a minute, `20260830193144`): v1.0.1's identity RPCs and a D2 save that changes the taxon count against the same budget, also on different observations. A D2 save over the limit answers HTTP 429 `taxon_rate` with `Retry-After` and changes no observation (the guard counts its bucket). v1.0.1's direct writes use no D1 receipt budget. | both | Introduced as a visible 429 for D2; the bucket itself predates D1. | Low (transient) | After a large desktop identification sync, wait a minute before re-identifying on the web. The find-detail page says when to try again and the user saves again then; the offline queue waits and retries by itself. | none planned (it is the abuse limit) |
+| 6 | **Privacy narrowing waits behind a review (P1).** On v1.0.1, a public→private (or friends) change on the desktop is not sent while the observation has an open conflict review, except in the no-baseline identity case (Case F). The observation stays visible to others until the conflict is resolved (audit P1; reproduced in wire R3). | desktop v1.0.1 | No for the desktop. A narrowing made on the D2 web/Android is a versioned save, sent at once and independent of desktop reviews, but it can be refused (a conflict, the privacy quota, a legacy image without a storage path). | High (privacy), owner-controlled | Make privacy changes on the web or Android while v1.0.1 is in use, with the desktop not syncing: confirm the save succeeded (a conflict, a privacy-quota refusal or a legacy image can refuse it), then sync the desktop and check the audience again, because a v1.0.1 PATCH sent from a stale read could restore the old visibility (risk 1). After any desktop privacy change, check on the web (signed out, or as another account) that the observation is no longer shown. | desktop release (the P1 ordering is D3 work) |
+| 7 | **Photos and their metadata, measurements, mosaics.** Child rows are not versioned for any client until D6. v1.0.1 shapes an image PATCH against the live cloud row (`push_image_metadata`, three-way) but sends it unconditionally; its known limitations stay: the no-baseline refusal is not honoured on two paths, an automatic conflict finalization can snapshot an unresolved image, and an automatic plan can baseline an undecided image conflict (audit D8). Web image writes are direct too. Separately, the observation's cover keys (`image_key`, `thumb_key`) and `media_version` are outside `row_version`: a D2 photo deletion recomputes and PATCHes the cover unconditionally, as v1.0.1's lead-image upload does, so the last cover write wins and no client sees a version change for it. | desktop v1.0.1 and web/Android | No. D4a changes no child write and no cover write. | Medium (photo metadata); low (cover, cosmetic) | Edit photo metadata, order and deletions on one device at a time, and sync the desktop before and after. Do not delete a photo on the web while the desktop has unsynced changes to that observation. | D6, and the desktop release (the redesign removes automatic photo merging) |
+| 8 | **Old web tabs and Android builds keep direct writes.** A web tab or PWA that has not reloaded, and Android 0.7.19 or older, still save with PATCH. Android 0.7.19 predates the B1 sparse PATCH, so it sends the whole form and can revert a concurrent desktop edit (audit W1). | old web/Android builds | D2 removes it once the build is updated. | Medium, shrinking | Update the owner's own phones to the D4a Android build first; reload open web tabs after the deploy. | Android rollout; D5 blocks the rest |
+| 9 | **v1.0.1's local defects.** A desktop edit made while a sync runs can be stamped synced without being pushed (D3, S1); a pull can lose an altitude/accuracy or provenance conflict (D4, D10); a review marker can be cleared (D5, D7); a two-sided edit on a field without a dialog row blocks with no way to resolve it in the dialog (D6); the media retry can stamp pending work synced (D9); Download from Cloud can drop a pending image edit (S4). | desktop v1.0.1 | No: they are local to the desktop. | Medium | Do not edit on the desktop while it syncs. If an observation stays blocked with no dialog row, resolve it by editing that field on one side to match the other. | desktop release (#113, #115, B2, C1 are on sporely-py `main`), except D6: 30 synced fields still have no dialog row on `main`, which closes with C2 |
+| 10 | **D5 would block v1.0.1.** D5 revokes direct `UPDATE` and the old identity and location RPCs, which v1.0.1 needs for every edit, and its version block refuses v1.0.1's remaining creates, deletes and cover writes (which keep their grants). The media worker does not read that block (§6). | — | — | Blocking | D5 waits (§6). | desktop release, then D5 |
+
+What D4a does improve while v1.0.1 is in use: a D2 web or Android save of
+a versioned observation field no longer overwrites a desktop edit silently
+(W1 for D2 clients; a save from a stale version is a `conflict`), their
+creations have no duplicates or half-written identities, and every v1.0.1
+write that changes a versioned field moves `row_version`, so the D2 clients
+see it. Not covered: the cover keys, the observation DELETE and the child
+rows (risk 7).
+
+## 8. Out of scope
+
+The desktop release (B2, C1, D3 and the redesign), C2, C3, D5 and D6 (the
+children: `observation_images`, `spore_measurements`).

@@ -49,13 +49,16 @@ import {
   _scheduleFindsSearchReload,
   _selectFindsDropdownValue,
   _setFindsIntersectionObserverForTests,
+  _pendingStatusTextForTests,
+  _queuedCardButtonsForTests,
+  _findsPendingActionsChangedForTests,
 } from './finds.js'
 import { loadDetailObservation } from './find_detail.js'
 import { resetObservationIdentificationsTableAvailabilityForTests } from '../ai-identification.js'
 import { state } from '../state.js'
 import { AUTH_STATE, getAuthState, setAuthState } from '../auth-state.js'
 import { supabase } from '../supabase.js'
-import { formatDate, formatTime, getLocale, setLocale } from '../i18n.js'
+import { formatDate, formatTime, getLocale, setLocale, t } from '../i18n.js'
 
 function makeClassList(initial = []) {
   const values = new Set(initial)
@@ -1982,30 +1985,27 @@ for (const [label, missingColumn] of [
   })
 }
 
-test('owner detail read drops only the identity fields when observations lacks selected_sporely_taxon_id', async () => {
-  const ownerRow = { id: 733, user_id: 'user-a', visibility: 'public', is_draft: false, genus: 'Amanita', species: 'muscaria' }
+test('owner detail read loads row_version and never narrows its select on a missing column', async () => {
+  // Sync-integrity D2: the owner read is what a save is checked against, so
+  // it requires the production schema. A missing column is not retried with a
+  // narrower select (deletion item 6).
   const { client, calls } = makeSequencedClient({
     observations: [
       {
         data: null,
         error: { code: '42703', message: 'column observations.selected_sporely_taxon_id does not exist' },
       },
-      { data: ownerRow, error: null },
     ],
   })
 
-  const result = await loadDetailObservation(733, { client })
+  await loadDetailObservation(733, { client })
 
   const ownerCalls = calls.filter(call => call.table === 'observations')
-  assert.equal(ownerCalls.length, 2)
-  const retryFields = selectedFields(ownerCalls[1].columns)
-  for (const field of DETAIL_TAXON_IDENTITY_FIELDS) {
-    assert.ok(!retryFields.includes(field), `owner retry must drop ${field}`)
+  assert.equal(ownerCalls.length, 1, 'no narrower retry of the owner read')
+  const fields = selectedFields(ownerCalls[0].columns)
+  for (const field of [...DETAIL_TAXON_IDENTITY_FIELDS, 'row_version']) {
+    assert.ok(fields.includes(field), `owner read carries ${field}`)
   }
-  assert.ok(retryFields.includes('ai_selected_service'), 'owner retry must keep the AI-selection fields')
-  assert.equal(calls.filter(call => call.table !== 'observations').length, 0)
-  assert.equal(result.outcome, 'observation')
-  assert.equal(result.source, 'observations')
 })
 
 for (const [label, error] of [
@@ -5004,4 +5004,30 @@ test('card names escape owner-entered observation text', () => {
 test('species tiles escape the observation name', () => {
   const source = readFileSync(new URL('./finds.js', import.meta.url), 'utf8')
   assert.match(source, /<div class="find-tile-name">\$\{obs\.uncertain \? '\? ' : ''\}\$\{_esc\(name\)\}<\/div>/)
+})
+
+test('a create-uncertain queued find says so and offers Upload again beside Delete; other blocked finds do not', () => {
+  const uncertain = { id: 'queued-7', _pendingSync: true, _syncStage: 'blocked', _syncErrorCode: 'create_uncertain',
+    _syncBlockedReason: 'server text' }
+  assert.equal(_pendingStatusTextForTests(uncertain), t('finds.pendingCreateUncertain'))
+  const buttons = _queuedCardButtonsForTests(uncertain)
+  assert.match(buttons, /data-recreate-id="queued-7"/)
+  assert.match(buttons, /data-delete-id="queued-7"/)
+  assert.ok(buttons.indexOf('data-recreate-id') < buttons.indexOf('data-delete-id'))
+  assert.match(buttons, new RegExp(`aria-label="${t('finds.uploadAgain')}"`))
+
+  const other = { ...uncertain, _syncErrorCode: 'sync_identity_conflict' }
+  assert.equal(_pendingStatusTextForTests(other), 'server text')
+  assert.doesNotMatch(_queuedCardButtonsForTests(other), /data-recreate-id/)
+  assert.doesNotMatch(_queuedCardButtonsForTests({ ...uncertain, _syncStage: 'retrying' }), /data-recreate-id/)
+})
+
+test('a queued card on screen is rebuilt when it becomes create uncertain, so Upload again appears', () => {
+  const card = sig => ({ dataset: { id: 'queued-7', pendingSig: sig } })
+  const list = cards => ({ querySelectorAll: () => cards })
+  const obs = { id: 'queued-7', _pendingSync: true, _syncStage: 'blocked', _syncErrorCode: 'create_uncertain' }
+  assert.equal(_findsPendingActionsChangedForTests(list([card('pending')]), [obs]), true)
+  assert.equal(_findsPendingActionsChangedForTests(list([card('blocked:create_uncertain')]), [obs]), false)
+  assert.equal(_findsPendingActionsChangedForTests(list([card('pending')]), [{ ...obs, _syncStage: 'uploading-image' }]), false,
+    'upload progress does not rebuild the card')
 })
