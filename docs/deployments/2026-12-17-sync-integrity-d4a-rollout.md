@@ -44,10 +44,15 @@ was taken at the verified candidate `08e1f7b`. Recording this runbook
 changes the branch head, so every commit after `08e1f7b` must touch only
 `docs/`. Before each step in §3, at the PR #100 head that will be used:
 
+    git merge-base --is-ancestor 08e1f7b47550e7163165af0d6413b13fc61bb4ab HEAD && echo ancestor-ok
+    git log --format=%h 08e1f7b47550e7163165af0d6413b13fc61bb4ab..HEAD -- . ':!docs'
     git diff --stat 08e1f7b47550e7163165af0d6413b13fc61bb4ab HEAD -- . ':!docs'
 
-must print nothing. Any output is a STOP: that change needs the §1 evidence
-again. Between the code SHA and `08e1f7b` the only non-docs change is the
+must print `ancestor-ok` and then nothing. Any other output is a STOP: that
+change needs the §1 evidence again. Record the head each step uses (the
+tested base stays `08e1f7b`):
+
+    PR #100 head at 3.2: ________  at 3.3 (merged): ________ Between the code SHA and `08e1f7b` the only non-docs change is the
 version bump (`package.json`, `package-lock.json`,
 `android/app/build.gradle`, version lines only):
 
@@ -167,7 +172,7 @@ Not run, by design: the desktop D3 wire check (no D3 desktop ships in D4a).
 1. **Merges.** The candidate reaches sporely-web `main` only in step 3.3.
    Merging to `main` deploys the web app (Cloudflare Pages); the D2 web code
    fails without the D1 server, so the merge never comes before step 3.2 is
-   verified. The server step deploys from the candidate SHA through the
+   verified. The server step deploys from the recorded PR #100 head through the
    deploy tree (`prepare --ref <SHA>` accepts any committed ref; it does not
    need the migrations on `main`). Between 3.2 and 3.3, production holds two
    migrations that `main` does not: keep that window short and merge no
@@ -178,7 +183,7 @@ Not run, by design: the desktop D3 wire check (no D3 desktop ships in D4a).
    failed or missing check is a STOP.
 3. **The migration files are unchanged** since the evidence in §1:
 
-       git diff --exit-code 55267b963ea462b783cda726da1a2f990f10f3ac <candidate SHA> -- \
+       git diff --exit-code 55267b963ea462b783cda726da1a2f990f10f3ac HEAD -- \
          supabase/migrations/20261214120000_save_observation_rpc.sql \
          supabase/migrations/20261214130000_schedule_save_receipt_image_purge.sql
 
@@ -207,11 +212,16 @@ Not run, by design: the desktop D3 wire check (no D3 desktop ships in D4a).
    pg_available_extensions where name = 'pg_cron'`. It is expected to be
    installed already: `20260830193144` (in production) runs the same
    `CREATE EXTENSION IF NOT EXISTS pg_cron WITH SCHEMA pg_catalog`.
-   - Installed: nothing to do; record the version. Also record any job
-     already named `observation-save-receipt-image-purge` (none expected;
-     the migration reschedules it by name).
+   - Installed: nothing to do; record the version. In a separate read-only
+     query (it fails without pg_cron), list `cron.job`: expect
+     `shared-reference-policy-retention` and no
+     `observation-save-receipt-image-purge` (the migration schedules it by
+     name).
    - Missing but available: the owner has approved its creation. The
      second migration creates it inside authorization 2; no separate step.
+     Record that the older `shared-reference-policy-retention` job of
+     `20260830193144` is then missing too; D1 does not recreate it (a
+     follow-up, not a D4a stop).
    - Not available (no row in `pg_available_extensions`): STOP; the
      second migration would fail and leave the RPCs ungranted.
 
@@ -257,134 +267,161 @@ Owner decision 6 (2026-12-18): keep the pre-sync backup (checkpoint 1),
 and take a second recovery checkpoint after the final desktop sync
 (checkpoint 2), both before any migration. Authorization 1 covers 3.1.1 to
 3.1.5 and nothing else. The owner runs every command in their own terminal;
-the database password and connection string never appear in a file, a log
-or a report.
+the database password and connection string never appear in a file, a log,
+the shell history or a report.
 
 What each step changes in production:
 
 | Step | Production effect |
 |---|---|
-| 3.1.1 checkpoint 1, database dump | none (pg_dump reads in one repeatable-read snapshot) |
-| 3.1.2 checkpoint 1, desktop copies | none (local files only) |
-| 3.1.3 pending-deletion check | none (desktop opened, no sync started) |
-| 3.1.4 final desktop sync | **write**: the owner's real account, through v1.0.1's ordinary sync (rows, deletions, media uploads and deletions on R2) |
+| 3.1.1 checkpoint 1, database dump | none: pg_dump reads; `--db-url` makes the CLI call no Management API (no temporary login role, no network-ban change) |
+| 3.1.2 checkpoint 1, desktop copies | none: local files, the desktop is not started |
+| 3.1.3 pending-deletion check | none: SQL on the checkpoint-1 copies, the desktop is not started |
+| 3.1.4 final desktop sync | **write**: the real account, through v1.0.1's ordinary sync (rows, deletions, media uploads and deletions on R2; starting the app can also refresh its Auth session) |
 | 3.1.5 checkpoint 2 | none, as 3.1.1 and 3.1.2 |
 
-**Location and retention.** Everything goes to one folder outside any
-repository and outside iCloud-synced folders, readable by the owner only:
+**Location and retention.** One new folder outside any repository and
+outside iCloud-synced folders, readable by the owner only. `mkdir` without
+`-p` fails if the folder exists, so nothing is overwritten:
 
     umask 077
-    B="$HOME/SporelyBackups/d4a-$(date -u +%Y%m%dT%H%MZ)"
-    mkdir -p "$B/cp1" "$B/cp2"
+    B="$HOME/SporelyBackups/d4a-$(date -u +%Y%m%dT%H%M%SZ)"
+    mkdir -p "$HOME/SporelyBackups" && mkdir "$B" && mkdir "$B/cp1" "$B/cp2" || echo STOP
 
 The dumps hold personal data (accounts, e-mail addresses, locations). Keep
 both checkpoints until the desktop release after D4a is verified, and at
 least 30 days after §3.2; then the owner deletes the folder. Do not copy it
 to cloud storage.
 
-**3.1.1 Checkpoint 1: database dump.** First confirm in the dashboard
-(Database → Backups) that the latest daily backup exists, and record it
-with the §2.10 retention. Then, in the linked sporely-web checkout (the
-one whose `supabase/.temp/project-ref` reads `zkpjklzfwzefhjluvhfw`;
-check it, and that the dashboard shows the same project):
+**Connection.** Set the production connection string once per shell,
+without echo, from the dashboard (Connect → Session pooler, password
+percent-encoded); it is the same `$PROD_URL` as §2.6:
 
-    cat supabase/.temp/project-ref            # must print zkpjklzfwzefhjluvhfw
-    supabase db dump --linked --role-only -f "$B/cp1/roles.sql"
-    supabase db dump --linked              -f "$B/cp1/schema.sql"
-    supabase db dump --linked --data-only --use-copy -f "$B/cp1/data.sql"
-    ( cd "$B/cp1" && shasum -a 256 roles.sql schema.sql data.sql > SHA256SUMS && ls -l && cat SHA256SUMS )
+    unset SUPABASE_PROJECT_ID SUPABASE_DB_PASSWORD
+    read -rs PROD_URL; export PROD_URL
+    case "$PROD_URL" in *zkpjklzfwzefhjluvhfw*) echo ref-ok;; *) echo STOP;; esac
+
+**3.1.1 Checkpoint 1: database dump.** First confirm in the dashboard
+(Database → Backups) that the latest backup exists, and record the
+recoverable window: the daily backups and their retention, or, with PITR
+on, the PITR window (Supabase takes no daily backups while PITR is on).
+Then, from any directory:
+
+    supabase db dump --db-url "$PROD_URL" --role-only -f "$B/cp1/roles.sql"
+    supabase db dump --db-url "$PROD_URL"              -f "$B/cp1/schema.sql"
+    supabase db dump --db-url "$PROD_URL" --data-only --use-copy -f "$B/cp1/data.sql"
+    psql "$PROD_URL" -X -v ON_ERROR_STOP=1 -c "\copy (SELECT version, name FROM supabase_migrations.schema_migrations ORDER BY version) TO '$B/cp1/migrations.csv' CSV HEADER"
     grep -c '^COPY "public"."observations"' "$B/cp1/data.sql"     # must print 1
     grep -c '^COPY "private"\.' "$B/cp1/data.sql"                 # must be > 0
-    grep -c '^COPY "auth"."users"' "$B/cp1/data.sql"               # record (1 if auth data is included)
+    grep -c '^COPY "auth"."users"' "$B/cp1/data.sql"               # must print 1
+    ( cd "$B/cp1" && shasum -a 256 roles.sql schema.sql data.sql migrations.csv > SHA256SUMS && ls -l && cat SHA256SUMS )
 
-`supabase db dump` runs pg_dump in Docker with a version that matches the
-server, so a local pg_dump version does not matter. It prompts for the
-database password if the CLI does not have it. Media are on R2 and are not
-in the dump (see 3.1.3).
+Any output line `Initialising login role` or a mention of network bans
+means the CLI is calling the Management API: STOP (it must not, with
+`--db-url`). `supabase db dump` runs pg_dump in Docker at the server's
+version. The three files are taken at slightly different moments; that is
+acceptable for row-level recovery, the purpose of these checkpoints. They
+do not hold everything a whole-project restore needs (the
+`supabase_migrations` history is in `migrations.csv`; custom definitions in
+managed schemas, such as the `on_auth_user_created` trigger on
+`auth.users`, are not in `schema.sql`). A whole-project restore uses
+Supabase's own backups. Media are on R2 and in no dump.
 
     Checkpoint 1: time (UTC) ________ sizes ________ SHA-256 (SHA256SUMS) ________
-    auth.users included: ________ daily backup seen: ________
+    Recoverable window (daily retention or PITR): ________ latest backup: ________
 
 **3.1.2 Checkpoint 1: desktop copies.** For every desktop installation that
-syncs to the owner's account. Quit Sporely and confirm no Sporely process
-is left (`pgrep -fl -i sporely` prints nothing). The database is the file
-shown in Sporely's database settings; by default
+syncs to the owner's account. Quit Sporely. Take the two database paths
+from Sporely's database settings (v1.0.1 can keep `mushrooms.db` and
+`reference_values.db` in different places); by default both are in
+`$HOME/Library/Application Support/Sporely`:
 
-    D="$HOME/Library/Application Support/Sporely"
-    ls -l "$D"/mushrooms.db* "$D"/reference_values.db*
+    DB="$HOME/Library/Application Support/Sporely/mushrooms.db"
+    REF="$HOME/Library/Application Support/Sporely/reference_values.db"
+    H=macbook-real          # one name per installation and profile
+    lsof "$DB" "$REF"       # must print nothing (no process holds them, including `python main.py`)
+    ls -l "$DB"* "$REF"*    # both present and non-empty; any -wal absent or 0 bytes
 
-A `-wal` file must be absent or 0 bytes (an empty `-wal` and a `-shm` may
-stay after a clean quit); a non-empty `-wal` means committed data is not yet
-in the main file: STOP, start and quit Sporely properly, and check again. If
-the database settings point to another folder, use that folder for `D`. Then, per installation (`H` = a
-short name for the machine):
+A non-empty `-wal` means data may not be in the main file yet: STOP, start
+Sporely, quit it properly, and check again. Then:
 
-    H=macbook
-    cp -p "$D/mushrooms.db" "$B/cp1/desktop-$H-mushrooms.db"
-    cp -p "$D/reference_values.db" "$B/cp1/desktop-$H-reference_values.db"
+    cp -n "$DB"  "$B/cp1/desktop-$H-mushrooms.db"
+    cp -n "$REF" "$B/cp1/desktop-$H-reference_values.db"
+    cmp "$DB" "$B/cp1/desktop-$H-mushrooms.db" && cmp "$REF" "$B/cp1/desktop-$H-reference_values.db" && echo copy-ok
     ( cd "$B/cp1" && shasum -a 256 desktop-$H-*.db | tee -a SHA256SUMS )
     sqlite3 "file:$B/cp1/desktop-$H-mushrooms.db?immutable=1" 'PRAGMA integrity_check'          # must print ok
     sqlite3 "file:$B/cp1/desktop-$H-reference_values.db?immutable=1" 'PRAGMA integrity_check'   # must print ok
-    ( cd "$B/cp1" && shasum -a 256 -c SHA256SUMS )                                              # all OK: the check changed nothing
+    ( cd "$B/cp1" && shasum -a 256 -c SHA256SUMS )                                              # all OK: nothing changed
 
 (`immutable=1` opens the copy without a lock, `-wal` or `-shm` file, so the
-check cannot change it; a plain `-readonly` open of a WAL-mode copy fails.)
+check cannot change it.) The images folder is not copied: the owner's own
+file backup covers it, and 3.1.4 says how to keep the sync from deleting
+local originals.
 
-The images folder is not copied (the drain does not change local
-originals; the owner's own file backup covers it).
+    Installation/profile: ________ Size: ________ SHA-256: ________ integrity_check: ________
 
-    Installation: ________ Size: ________ SHA-256: ________ integrity_check: ________
+**3.1.3 Pending-deletion check (on the copy, no app).** The Sync log does
+not list queued deletions of observations that are already gone locally,
+so read the queues from the checkpoint-1 copy:
 
-**3.1.3 Pending-deletion check (no sync).** Open Sporely v1.0.1 with the
-real profile and do not press Sync (v1.0.1 starts no sync by itself:
-its start-up and timer sync hooks in `ui/observations_tab.py` return
-without syncing). In the Sync log and the observation list, check that no photo
-or observation deletion is pending unless the owner intends it: the sync
-in 3.1.4 deletes the media on R2, which no database backup can restore.
-Anything unintended: undo it first, or STOP.
+    sqlite3 "file:$B/cp1/desktop-$H-mushrooms.db?immutable=1" \
+      "SELECT 'observation', key, value FROM settings WHERE key LIKE 'sporely_cloud_observation_delete_pending_%';
+       SELECT 'photo', id, local_observation_id, local_image_id, deleted_cloud_id, deleted_at FROM image_tombstones WHERE delete_synced_at IS NULL;"
 
-**3.1.4 Final desktop sync (production write).** Press Sync once in each
-installation, one installation at a time. This is the drain: v1.0.1 sends
-every pending local change of the real account (POST, whole-row PATCH,
-identity and location RPCs, deletions) and uploads or deletes media on R2.
-It is a production write because it changes the real account's rows and
-media; it is the only production write in authorization 1. Afterwards the
-Sync log must show nothing pending, held, blocked or in conflict review.
-If something remains, resolve it (a further sync is part of this step), or
-STOP and record what remains. Then quit Sporely and **leave every desktop
-closed until §3.2 is verified**, so no v1.0.1 write is in flight while the
-trigger is installed and checkpoint 2 stays the desktop's last state.
+Every row is a deletion that 3.1.4 sends: an observation deletion removes
+its media on R2 before the rows, which no database backup can restore; a
+photo tombstone marks that photo deleted in the cloud. If any row is not
+intended, STOP and resolve it with the owner before the drain.
+
+**3.1.4 Final desktop sync (production write).** One installation at a
+time: start Sporely v1.0.1 with the real profile and use **Settings →
+Profile & Cloud → Sync now** (not the Sync button in the observation list:
+its follow-up also uploads pending photos to Artsobservasjoner). If the
+sync offers to delete local copies of photos, decline. This is the drain:
+v1.0.1 sends every pending local change of the real account (POST,
+whole-row PATCH, identity and location RPCs, the deletions found in
+3.1.3) and uploads or deletes media on R2. It is the only production write
+in authorization 1. Afterwards the Sync log must show nothing pending,
+held, blocked or in conflict review. If something remains, resolve it (a
+further Sync now is part of this step), or STOP and record what remains.
+Then quit Sporely and **leave the real desktop profile closed until §3.2
+is verified**, so no v1.0.1 write is in flight while the trigger is
+installed and checkpoint 2 stays the desktop's last state.
 
 **3.1.5 Checkpoint 2.** Repeat 3.1.1 and 3.1.2 exactly, with `cp2` in place
-of `cp1` (a new `SHA256SUMS` in `$B/cp2`). Checkpoint 1 stays untouched.
-Record:
+of `cp1`, and the 3.1.3 query on the `cp2` copy (it must return no rows).
+Checkpoint 1 stays untouched. Record:
 
     Checkpoint 2: time (UTC) ________ sizes ________ SHA-256 ________
-    Installation: ________ SHA-256: ________ integrity_check: ________
+    Installation/profile: ________ SHA-256: ________ integrity_check: ________
 
 Checkpoint 2 is the recovery point for the owner's desktop and the
 database just before the migrations. It is not a freeze: other web and
-Android users keep writing after it; their later writes are covered only by
-Supabase's own backups (and PITR if on). Start §3.2 in the same session.
+Android users keep writing after it, and their later writes are covered
+only by Supabase's own backups (with daily backups alone, writes after the
+last backup are not covered). Start §3.2 in the same session.
 
 **Stop conditions for 3.1** (stop, record, and do not start §3.2):
-- the project ref is not `zkpjklzfwzefhjluvhfw`, or the dashboard shows
-  another project;
-- a dump command fails, a file is empty, or the `observations` / `private`
-  `COPY` checks fail;
-- a desktop `-wal` file is not empty after quitting, a Sporely process is
-  still running, `integrity_check` is not `ok`, or `shasum -c` reports a
-  mismatch;
-- an unintended pending deletion that cannot be undone;
+- `$PROD_URL` does not contain `zkpjklzfwzefhjluvhfw`, the dashboard shows
+  another project, or the CLI prints `Initialising login role` or a
+  network-ban message;
+- a dump command fails, a file is empty, or a `COPY` check fails;
+- `lsof` shows a process holding a desktop database, a database file is
+  missing or empty, a `-wal` is not empty after quitting, `cp -n` or `cmp`
+  fails, `integrity_check` is not `ok`, or `shasum -c` reports a mismatch;
+- 3.1.3 shows a deletion the owner does not intend;
 - after 3.1.4 the Sync log is not clean and the remainder cannot be
-  resolved;
-- a desktop is opened or syncs between checkpoint 2 and the end of §3.2
-  (take checkpoint 2 again).
+  resolved, or the `cp2` deletion query returns rows;
+- the real desktop profile is opened or syncs after checkpoint 2: before
+  the `db push` of §3.2 step 3, retake checkpoint 2 into a new folder
+  `cp2b`; after it, keep checkpoint 2 as it is and record the event.
 
 - [ ] Desktop smoke tests in 3.2 and 3.3 use a **separate desktop test
       profile** signed in to the test account, never the owner's real
       profile (a desktop database is bound to the account it syncs).
-- [ ] D4a itself changes no R2 object; only the drain (3.1.4) can.
+- [ ] Within authorization 1 only the drain (3.1.4) changes R2. Later
+      steps can upload media too (the smoke tests' desktop syncs and
+      web/Android captures, on the test account).
 
 ### 3.2 Server: the D1 migrations (authorization 2)
 
@@ -403,7 +440,7 @@ budget row that `save_observation` records, `no_change` included).
    exist.
 3. Deploy through the deploy tree only:
 
-       node scripts/supabase-deploy-tree.mjs prepare --allow 20261214120000,20261214130000 --ref <candidate SHA>
+       node scripts/supabase-deploy-tree.mjs prepare --allow 20261214120000,20261214130000 --ref <PR #100 head recorded in §0>
        node <tree>/scripts/supabase-deploy-tree.mjs check --tree <tree>
 
    `check` must report a dry run that pushes exactly these two versions.
@@ -436,7 +473,7 @@ budget row that `save_observation` records, `no_change` included).
    - explicit test-account RPC calls (a test-account JWT, not the page:
      Save on an unchanged page sends nothing): `save_observation` with a
      fresh mutation id and a stale `p_expected_row_version` returns
-     `conflict` and writes nothing; with the current version and an
+     `conflict`, changes no observation and records no receipt; with the current version and an
      unchanged value it returns `no_change`; an identical resend of an
      `updated` or `no_change` call returns `replay` (a `conflict` records no
      receipt, so its resend is judged again). A first save of the account
@@ -458,8 +495,8 @@ remaining version.
 ### 3.3 Web deploy (authorization 3)
 
 1. Record the current production web build again (rollback target).
-   Verify that the PR #100 head is the recorded candidate SHA (with the
-   version bump, §0) and that sporely-web `main` is still `810ed07`. If
+   Verify that the PR #100 head passes the §0 check against the verified
+   candidate `08e1f7b` (docs-only after it), record that head in §0, and that sporely-web `main` is still `810ed07`. If
    `main` moved, STOP: the merge result is a new candidate and needs CI
    and the §0 diff check again.
 2. Merge PR #100 to sporely-web `main` (one landing merge commit; it carries
@@ -538,21 +575,29 @@ capability that a deployed client depends on.** That is:
   callable while any D2 client can exist, which after an Android release
   is effectively permanent: installed builds cannot be recalled.
 
-So no step below drops or revokes anything from D1. A removal would need a
-reviewed compensating migration, a proof that no deployed client calls the
-capability, and its own authorization; none is prepared and none is part
-of D4a.
+So once a D2 client can exist, no step below drops or revokes anything
+from D1. The only exception is the pre-3.3 emergency below, and only while
+no D2 client can exist. A removal would need a reviewed compensating
+migration, a proof that no deployed client calls the capability, and its
+own authorization; none is prepared and none is part of D4a. For the same
+reason, never restore a pre-D1 checkpoint over production once a D2 client
+can exist: it would remove the RPCs, the versions and the receipts. Restore
+a checkpoint into an isolated database and copy back only the rows needed.
 
 **Emergency procedures, by step:**
-- **After 3.2 (server), before 3.3.** No client calls the new RPCs yet
-  (production web is still the old build). Fix forward with a new
-  migration. If the trigger itself breaks released clients' writes (a
+- **After 3.2 (server), before 3.3.** Production web is still the old
+  build. Fix forward with a new migration. If the trigger itself breaks released clients' writes (a
   §3.2 stop condition), the emergency measure is a reviewed migration that
   disables only the row-version trigger
   (`ALTER TABLE public.observations DISABLE TRIGGER zzx_observations_row_version`)
   and revokes `EXECUTE` on the three RPCs from `authenticated` until the
-  fix; at that point no D2 client exists, so no deployed client loses a
-  capability. It is not prepared in advance; it needs Codex review and the
+  fix. It is allowed only when no D2 client can exist, verified at that
+  moment: the read-only count of `private.observation_save_receipts` and
+  `private.observation_save_budget` rows of accounts other than the smoke
+  test account is 0, and no build that calls `save_observation` against
+  production has been used (PR #100's Cloudflare preview points at the
+  production backend by default, `src/supabase.js`; no Android 0.8.0 build
+  has been distributed). Otherwise it is a fix forward. It is not prepared in advance; it needs Codex review and the
   owner's authorization. Do not proceed to 3.3.
 - **After 3.3 (web).** Fix forward. Emergency web rollback: redeploy the
   recorded previous Cloudflare build (§2.11). The server stays as it is.
@@ -569,12 +614,15 @@ of D4a.
   by the owner. A fix ships as a new versionCode.
 - **Desktop.** Nothing to roll back: v1.0.1 keeps working against the D1
   server (§1). If its local data is wrong, the owner restores the desktop
-  copy from checkpoint 2 (or checkpoint 1) of §3.1, with Sporely quit.
+  copy from checkpoint 2 (or checkpoint 1) of §3.1, with Sporely quit,
+  after moving any existing `-wal` and `-shm` beside the database aside.
 - **Data.** If a write went wrong in production, stop all clients the owner
   controls and assess from checkpoint 2 (and checkpoint 1, and Supabase's
-  backups) before restoring anything. A restore, even of single rows, is a
-  separate, owner-authorized production write; a whole-database restore
-  would also discard every other user's later writes and is a last resort.
+  backups), restored into an isolated database, before restoring anything.
+  A restore, even of single rows, is a separate, owner-authorized
+  production write. A whole-database restore would discard every other
+  user's later writes and, after D2 exposure, the D1 capabilities (see
+  above); it is not an option within this runbook.
 - **Purge job.** If the receipt-image purge fails, fix forward; do not
   unschedule it while receipts are written (`docs/plans/active/2026-12-15-d1-follow-ups.md`
   §3 gives the order if the receipts are ever retired: revoke `EXECUTE` on
