@@ -13,16 +13,22 @@ SELECT no_plan();
 
 INSERT INTO auth.users (id, aud, role, email, raw_user_meta_data, created_at, updated_at) VALUES
   ('00000000-0000-4000-8000-0000000d6a01', 'authenticated', 'authenticated', 'd6-owner@example.test', '{}', now(), now()),
-  ('00000000-0000-4000-8000-0000000d6a02', 'authenticated', 'authenticated', 'd6-other@example.test', '{}', now(), now());
+  ('00000000-0000-4000-8000-0000000d6a02', 'authenticated', 'authenticated', 'd6-other@example.test', '{}', now(), now()),
+  ('00000000-0000-4000-8000-0000000d6a03', 'authenticated', 'authenticated', 'd6-erasing@example.test', '{}', now(), now());
 INSERT INTO public.profiles (id, username, display_name, is_banned) VALUES
   ('00000000-0000-4000-8000-0000000d6a01', 'd6_owner', 'D6 Owner', false),
-  ('00000000-0000-4000-8000-0000000d6a02', 'd6_other', 'D6 Other', false);
+  ('00000000-0000-4000-8000-0000000d6a02', 'd6_other', 'D6 Other', false),
+  ('00000000-0000-4000-8000-0000000d6a03', 'd6_erasing', 'D6 Erasing', false);
 
 INSERT INTO public.observations (id, user_id, date, visibility, is_draft, notes) OVERRIDING SYSTEM VALUE VALUES
   (99160001, '00000000-0000-4000-8000-0000000d6a01', '2026-12-01', 'private', false, 'parent a'),
   (99160002, '00000000-0000-4000-8000-0000000d6a01', '2026-12-01', 'private', false, 'parent b'),
   (99160003, '00000000-0000-4000-8000-0000000d6a02', '2026-12-01', 'private', false, 'other parent'),
-  (99160004, '00000000-0000-4000-8000-0000000d6a01', '2026-12-01', 'private', false, 'legacy mixed parent');
+  (99160004, '00000000-0000-4000-8000-0000000d6a01', '2026-12-01', 'private', false, 'legacy mixed parent'),
+  (99160005, '00000000-0000-4000-8000-0000000d6a01', '2026-12-01', 'private', false, 'foreign measurement parent'),
+  (99160006, '00000000-0000-4000-8000-0000000d6a01', '2026-12-01', 'private', false, 'large parent'),
+  (99160007, '00000000-0000-4000-8000-0000000d6a03', '2026-12-01', 'private', false, 'erasing parent'),
+  (99160008, '00000000-0000-4000-8000-0000000d6a01', '2026-12-01', 'private', false, 'parent without photos');
 
 -- Metadata-only microscope photos (no storage key, so no key-ownership work).
 INSERT INTO public.observation_images (id, observation_id, user_id, storage_path, image_type, notes, row_version)
@@ -33,11 +39,19 @@ INSERT INTO public.observation_images (id, observation_id, user_id, storage_path
   (99161004, 99160004, '00000000-0000-4000-8000-0000000d6a01', NULL, 'microscope', 'owned photo', NULL),
   -- A legacy child owned by someone else under the owner's parent (written
   -- here by the trusted role, as rows from before the ownership triggers).
-  (99161005, 99160004, '00000000-0000-4000-8000-0000000d6a02', NULL, 'microscope', 'foreign photo', NULL);
+  (99161005, 99160004, '00000000-0000-4000-8000-0000000d6a02', NULL, 'microscope', 'foreign photo', NULL),
+  (99161006, 99160005, '00000000-0000-4000-8000-0000000d6a01', NULL, 'microscope', 'owned photo', NULL),
+  (99161007, 99160007, '00000000-0000-4000-8000-0000000d6a03', NULL, 'microscope', 'erasing photo', NULL);
+-- 2 001 photos: one above the supported inventory size.
+INSERT INTO public.observation_images (observation_id, user_id, storage_path, image_type)
+  SELECT 99160006, '00000000-0000-4000-8000-0000000d6a01', NULL, 'microscope' FROM generate_series(1, 2001);
 INSERT INTO public.spore_measurements (id, image_id, user_id, length_um, width_um, row_version)
   OVERRIDING SYSTEM VALUE VALUES
   (99162001, 99161001, '00000000-0000-4000-8000-0000000d6a01', 10.0, 5.0, 42),
-  (99162002, 99161002, '00000000-0000-4000-8000-0000000d6a01', 11.0, 6.0, NULL);
+  (99162002, 99161002, '00000000-0000-4000-8000-0000000d6a01', 11.0, 6.0, NULL),
+  -- Only the measurement is foreign (the legacy mismatch the measurement
+  -- ownership policy addresses).
+  (99162003, 99161006, '00000000-0000-4000-8000-0000000d6a02', 12.0, 7.0, NULL);
 
 CREATE FUNCTION pg_temp.iv(p_id bigint) RETURNS bigint LANGUAGE sql AS $$
   SELECT row_version FROM public.observation_images WHERE id = p_id $$;
@@ -191,6 +205,32 @@ UPDATE public.spore_measurements SET image_id = 99161002 WHERE id = 99162001;
 SELECT is(pg_temp.mv(99162001), 4::bigint, 'moving a measurement to another photo bumps the version');
 UPDATE public.spore_measurements SET image_id = 99161001 WHERE id = 99162001;
 
+-- Worker and retirement style media writes leave the content version.
+UPDATE public.observation_images SET canonical_bucket = 'private' WHERE id = 99161002;
+SELECT is(pg_temp.iv(99161002), 4::bigint, 'a canonical_bucket move (and its media_version bump) leaves the version');
+UPDATE public.spore_measurements SET image_key = '00000000-0000-4000-8000-0000000d6a01/m/k.webp',
+                                     thumb_key = '00000000-0000-4000-8000-0000000d6a01/m/k_thumb.webp'
+ WHERE id = 99162002;
+SELECT is(pg_temp.mv(99162002), 2::bigint, 'a measurement media-key write leaves the version');
+-- A replica-mode INSERT (a logical reload) starts at 1.
+SET LOCAL session_replication_role = replica;
+INSERT INTO public.observation_images (id, observation_id, user_id, storage_path, image_type, row_version)
+  OVERRIDING SYSTEM VALUE VALUES (99161090, 99160002, '00000000-0000-4000-8000-0000000d6a01', NULL, 'microscope', 77);
+SET LOCAL session_replication_role = origin;
+SELECT is(pg_temp.iv(99161090), 1::bigint, 'a replica-mode INSERT starts at version 1');
+
+-- Supplied versions from an authenticated client are overwritten too.
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-4000-8000-0000000d6a01","role":"authenticated"}', true);
+INSERT INTO public.observation_images (observation_id, user_id, storage_path, image_type, notes, row_version)
+  VALUES (99160002, '00000000-0000-4000-8000-0000000d6a01', NULL, 'microscope', 'client insert', 55);
+SELECT is((SELECT row_version FROM public.observation_images WHERE notes = 'client insert'), 1::bigint,
+          'an authenticated INSERT with a supplied version starts at 1');
+UPDATE public.observation_images SET notes = 'client patch', row_version = 9 WHERE notes = 'client insert';
+SELECT is((SELECT row_version FROM public.observation_images WHERE notes = 'client patch'), 2::bigint,
+          'an authenticated PATCH with a supplied version gets OLD + 1');
+RESET ROLE;
+
 -- ---------------------------------------------------------------------------
 -- The version-conditional PATCH the desktop sends, as the owner through RLS.
 -- ---------------------------------------------------------------------------
@@ -225,6 +265,9 @@ SELECT results_eq($$ EXECUTE cond_patch('on tombstone', 99161002, $$ || :'tomb_v
                   'a PATCH of a soft-deleted photo updates nothing');
 SELECT results_eq($$ EXECUTE cond_patch('not mine', 99161003, 1) $$, ARRAY[0],
                   'another owner''s photo is not visible to the PATCH (RLS)');
+SELECT results_eq($$ WITH u AS (UPDATE public.observation_images SET notes = 'mine now' WHERE id = 99161003
+                                RETURNING 1) SELECT count(*)::int FROM u $$, ARRAY[0],
+                  'filtering by id alone, another owner''s photo is still not visible (RLS)');
 
 -- ---------------------------------------------------------------------------
 -- The one-snapshot inventory.
@@ -234,6 +277,13 @@ SELECT is(public.get_observation_child_inventory(99160003), NULL,
           'another owner''s observation returns NULL, not an empty inventory');
 SELECT is(public.get_observation_child_inventory(99169999), NULL,
           'a missing observation returns NULL');
+-- The erasure fence: an account being deleted reads no inventory.
+RESET ROLE;
+INSERT INTO private.reference_account_deletions (user_id) VALUES ('00000000-0000-4000-8000-0000000d6a03');
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-4000-8000-0000000d6a03","role":"authenticated"}', true);
+SELECT is(public.get_observation_child_inventory(99160007), NULL, 'an account being erased reads NULL');
+SELECT set_config('request.jwt.claims', '{"sub":"00000000-0000-4000-8000-0000000d6a01","role":"authenticated"}', true);
 SELECT is(jsonb_array_length(public.get_observation_child_inventory(99160001) -> 'images'), 2,
           'both photos, the tombstone included');
 SELECT is(jsonb_array_length(public.get_observation_child_inventory(99160001) -> 'measurements'), 2,
@@ -247,11 +297,28 @@ SELECT ok((public.get_observation_child_inventory(99160001) -> 'observation' ? '
 SELECT is((public.get_observation_child_inventory(99160001) ->> 'complete')::boolean, true,
           'an inventory of the owner''s rows only is complete');
 SELECT is((public.get_observation_child_inventory(99160004) ->> 'complete')::boolean, false,
-          'a child owned by someone else makes the inventory incomplete');
+          'a photo owned by someone else makes the inventory incomplete');
+SELECT is(public.get_observation_child_inventory(99160004) ->> 'reason', 'foreign_child', 'reason: foreign_child');
 SELECT ok(NOT (public.get_observation_child_inventory(99160004) ? 'images')
           AND NOT (public.get_observation_child_inventory(99160004) ? 'measurements'),
           'an incomplete inventory carries no child rows at all');
-SELECT is(jsonb_array_length(public.get_observation_child_inventory(99160002) -> 'images'), 0,
+SELECT is((public.get_observation_child_inventory(99160005) ->> 'complete')::boolean, false,
+          'a measurement owned by someone else (photos all owned) makes it incomplete too');
+SELECT ok(NOT (public.get_observation_child_inventory(99160005) ? 'images')
+          AND NOT (public.get_observation_child_inventory(99160005) ? 'measurements'),
+          'and it carries no child rows');
+SELECT is(public.get_observation_child_inventory(99160006) ->> 'reason', 'too_large',
+          'more than 2 000 photos: incomplete, too_large, no rows');
+SELECT ok(NOT (public.get_observation_child_inventory(99160006) ? 'images'), 'no rows for an oversized inventory');
+-- Exact floats whatever the caller's setting.
+RESET ROLE;
+UPDATE public.observation_images SET scale_microns_per_pixel = 0.30000000000000004 WHERE id = 99161001;
+SET LOCAL ROLE authenticated;
+SET LOCAL extra_float_digits = 0;
+SELECT is((public.get_observation_child_inventory(99160001) -> 'images' -> 0 ->> 'scale_microns_per_pixel'),
+          '0.30000000000000004', 'floats are rendered exactly with the caller at extra_float_digits = 0');
+SET LOCAL extra_float_digits = 1;
+SELECT is(jsonb_array_length(public.get_observation_child_inventory(99160008) -> 'images'), 0,
           'an owned observation without photos returns an empty list');
 
 RESET ROLE;
@@ -269,7 +336,7 @@ SELECT is((SELECT prosecdef FROM pg_proc WHERE oid = 'public.get_observation_chi
 SELECT is((SELECT proowner::regrole::text FROM pg_proc
             WHERE oid = 'public.get_observation_child_inventory(bigint)'::regprocedure), 'postgres', 'owned by postgres');
 SELECT is((SELECT proconfig FROM pg_proc WHERE oid = 'public.get_observation_child_inventory(bigint)'::regprocedure),
-          ARRAY['search_path=""'], 'with an empty search_path');
+          ARRAY['search_path=""', 'extra_float_digits=1'], 'with an empty search_path and exact floats');
 SELECT is((SELECT provolatile::text FROM pg_proc
             WHERE oid = 'public.get_observation_child_inventory(bigint)'::regprocedure), 's', 'and STABLE');
 

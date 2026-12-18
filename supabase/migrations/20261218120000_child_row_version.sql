@@ -10,8 +10,12 @@
 --     as a side effect;
 --   * a client that wants a whole-row precondition PATCHes with
 --     id=eq.X&user_id=eq.U&row_version=eq.N; zero rows means "not the row I
---     read" (changed, deleted, or not mine), and "version unchanged" on a
---     reread proves an unanswered PATCH did not land.
+--     read" (changed, deleted, or not mine). "Version unchanged" on a reread
+--     proves that a known content-changing PATCH did not land, within one
+--     uninterrupted row history: a value-identical PATCH keeps the version,
+--     and a logical reload into tables with this trigger active (it is
+--     ENABLE ALWAYS, so a replica-mode INSERT sets 1) restarts every
+--     version, so clients rebaseline after a reload.
 --
 -- Versioned: every column except the unversioned list below. In particular
 -- deleted_at (soft delete and restore), the parent (observation_id,
@@ -28,6 +32,10 @@
 -- owner-gated operation (after D4a, before the redesigned desktop release).
 
 BEGIN;
+
+-- Each ADD COLUMN takes ACCESS EXCLUSIVE until commit: give up rather than
+-- queue image traffic behind a long measurement query; retry the deploy.
+SET LOCAL lock_timeout = '5s';
 
 DO $$
 BEGIN
@@ -188,48 +196,72 @@ ALTER TABLE public.spore_measurements ENABLE ALWAYS TRIGGER zzx_spore_measuremen
 -- (legacy rows predate the ownership triggers of 20260925160000), so an
 -- invoker function could return a partial inventory that looks complete.
 -- The function therefore runs as its owner, admits only the caller's own
--- parent (auth.uid()), returns only the caller's rows, and checks that no
--- child of the parent belongs to anyone else: if one does, it returns
--- {"observation": ..., "complete": false} and no child arrays, so a partial
--- set can never be used; nothing of the other user's rows is returned. It
--- returns NULL when the parent is missing or not the caller's, so a missing
--- parent never reads as an empty inventory. Consumers: the desktop's
--- identical-copy acknowledgement, review refinement, and jobs that need a
--- complete input set; they treat "complete": false as no coherent read.
+-- parent (auth.uid()), returns only the caller's rows, and refuses to
+-- return a set it cannot vouch for: {"observation": ..., "complete": false,
+-- "reason": ...} with no child arrays when a child belongs to someone else
+-- ("foreign_child"; nothing of the other user's rows is returned) or when
+-- the observation exceeds the supported size ("too_large": more than 2 000
+-- photo rows or 20 000 measurement rows, counted in the same snapshot before
+-- any array is built). It returns NULL when the parent is missing or not
+-- the caller's, or while the caller's account is being erased (the erasure
+-- fence of 20261126120000, as D1's save_writer_account_deleting reads it):
+-- a parent is never read as an empty inventory. Floats are rendered exactly
+-- (extra_float_digits = 1, as D1), whatever the caller's setting.
+-- Consumers: the desktop's identical-copy acknowledgement, review
+-- refinement, and jobs that need a complete input set; they treat
+-- "complete": false as no coherent read and leave the work pending.
 -- =============================================================
 
 CREATE FUNCTION public.get_observation_child_inventory(p_observation_id bigint)
-RETURNS jsonb
+RETURNS pg_catalog.jsonb
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
 SET search_path = ''
+SET extra_float_digits = 1
 AS $$
+  WITH parent AS (
+    SELECT o.*
+      FROM public.observations AS o
+     WHERE o.id = p_observation_id
+       AND o.user_id = (SELECT auth.uid())
+       AND NOT private.save_writer_account_deleting(o.user_id)
+  ), kids AS (
+    SELECT i.id, i.user_id
+      FROM public.observation_images AS i, parent
+     WHERE i.observation_id = parent.id
+  ), meas AS (
+    SELECT m.id, m.user_id
+      FROM public.spore_measurements AS m
+      JOIN kids ON kids.id = m.image_id
+  ), verdict AS (
+    SELECT CASE
+             WHEN EXISTS (SELECT 1 FROM kids, parent WHERE kids.user_id IS DISTINCT FROM parent.user_id)
+               OR EXISTS (SELECT 1 FROM meas, parent WHERE meas.user_id IS DISTINCT FROM parent.user_id)
+             THEN 'foreign_child'
+             WHEN (SELECT pg_catalog.count(*) FROM kids) > 2000
+               OR (SELECT pg_catalog.count(*) FROM meas) > 20000
+             THEN 'too_large'
+           END AS reason
+  )
   SELECT CASE
-    WHEN EXISTS (
-           SELECT 1 FROM public.observation_images AS i
-            WHERE i.observation_id = o.id AND i.user_id IS DISTINCT FROM o.user_id)
-      OR EXISTS (
-           SELECT 1 FROM public.spore_measurements AS m
-             JOIN public.observation_images AS i ON i.id = m.image_id
-            WHERE i.observation_id = o.id AND m.user_id IS DISTINCT FROM o.user_id)
-    THEN pg_catalog.jsonb_build_object('observation', pg_catalog.to_jsonb(o), 'complete', false)
+    WHEN verdict.reason IS NOT NULL
+    THEN pg_catalog.jsonb_build_object(
+      'observation', pg_catalog.to_jsonb(parent), 'complete', false, 'reason', verdict.reason)
     ELSE pg_catalog.jsonb_build_object(
-      'observation', pg_catalog.to_jsonb(o),
+      'observation', pg_catalog.to_jsonb(parent),
       'complete', true,
       'images', COALESCE((
         SELECT pg_catalog.jsonb_agg(pg_catalog.to_jsonb(i) ORDER BY i.id)
           FROM public.observation_images AS i
-         WHERE i.observation_id = o.id), '[]'::jsonb),
+         WHERE i.observation_id = parent.id), pg_catalog.jsonb_build_array()),
       'measurements', COALESCE((
         SELECT pg_catalog.jsonb_agg(pg_catalog.to_jsonb(m) ORDER BY m.id)
           FROM public.spore_measurements AS m
           JOIN public.observation_images AS i ON i.id = m.image_id
-         WHERE i.observation_id = o.id), '[]'::jsonb))
+         WHERE i.observation_id = parent.id), pg_catalog.jsonb_build_array()))
   END
-  FROM public.observations AS o
-  WHERE o.id = p_observation_id
-    AND o.user_id = (SELECT auth.uid())
+  FROM parent, verdict
 $$;
 
 ALTER FUNCTION public.get_observation_child_inventory(bigint) OWNER TO postgres;
@@ -237,8 +269,9 @@ ALTER FUNCTION public.get_observation_child_inventory(bigint) OWNER TO postgres;
 COMMENT ON FUNCTION public.get_observation_child_inventory(bigint) IS
   'D6 (version half): the caller''s observation row and every photo and '
   'measurement row of it (tombstones included), read in one snapshot. NULL '
-  'when the observation is not the caller''s; {"complete": false} and no '
-  'child rows when any child belongs to another user. Read-only.';
+  'when the observation is not the caller''s or the account is being erased; '
+  '{"complete": false, "reason": ...} and no child rows for a foreign-owned '
+  'child or an oversized observation. Read-only.';
 
 REVOKE ALL ON FUNCTION public.get_observation_child_inventory(bigint) FROM PUBLIC, anon, service_role;
 GRANT EXECUTE ON FUNCTION public.get_observation_child_inventory(bigint) TO authenticated;
