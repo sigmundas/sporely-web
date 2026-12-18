@@ -52,7 +52,9 @@ import { debugImagePipeline } from '../image-pipeline-debug.js'
 import { prepareImageBlobForUpload } from '../image_crop.js'
 import { INGEST_METHOD, isBlob, normalizeCoordinatePair } from '../observation-shapes.js'
 import { focusObservationOnMapScreen, openMapLocationPickerScreen } from '../map-loader.js'
-import { LOCATION_SOURCE, LOCATION_STATUS, setObservationLocation } from '../location-provenance.js'
+import { LOCATION_SOURCE, LOCATION_STATUS } from '../location-provenance.js'
+import { identityForSave, newMutationId, saveObservation, settleSaveAttempt } from '../save-observation.js'
+import { planDetailConflictMerge } from '../detail-save-conflict.js'
 import { buildExternalMapUrl, MAP_LINK_SERVICES } from '../map-links.js'
 import { confirmPublishIfNeeded, loadExistingObservationFacts } from '../publish-notice.js'
 import {
@@ -65,8 +67,8 @@ import {
   TAXON_IDENTITY_COLUMNS,
   externalTaxonomySelectionForCandidate,
   isProvenSporelySelection,
-  persistObservationIdentification,
   resolveExternalTaxonomySelection,
+  taxonIdentityPatchForSelection,
   taxonomySelectionForTaxon,
 } from '../taxonomy-v2.js'
 
@@ -543,8 +545,7 @@ export function getDetailDraftExplanationLines(obs = currentObs, now = Date.now(
   return lines
 }
 
-const DETAIL_SELECT = 'id, user_id, date, created_at, captured_at, genus, species, common_name, ai_selected_service, ai_selected_taxon_id, ai_selected_scientific_name, ai_selected_probability, ai_selected_at, red_list_category, red_list_categories_json, location, habitat, notes, uncertain, gps_latitude, gps_longitude, gps_altitude, gps_accuracy, visibility, is_draft, location_precision, selected_sporely_taxon_id, taxon_identity_state, taxon_identity_source_system, taxon_identity_namespace, taxon_identity_external_id, taxon_identity_raw_external_id'
-const DETAIL_SELECT_LEGACY = 'id, user_id, date, created_at, captured_at, genus, species, common_name, location, habitat, notes, uncertain, gps_latitude, gps_longitude, gps_altitude, gps_accuracy, visibility'
+const DETAIL_SELECT = 'id, user_id, date, created_at, captured_at, genus, species, common_name, ai_selected_service, ai_selected_taxon_id, ai_selected_scientific_name, ai_selected_probability, ai_selected_at, red_list_category, red_list_categories_json, location, habitat, notes, uncertain, gps_latitude, gps_longitude, gps_altitude, gps_accuracy, visibility, is_draft, location_precision, selected_sporely_taxon_id, taxon_identity_state, taxon_identity_source_system, taxon_identity_namespace, taxon_identity_external_id, taxon_identity_raw_external_id, row_version'
 const DETAIL_VIEW_SELECT = 'id, user_id, date, created_at, captured_at, genus, species, common_name, ai_selected_service, ai_selected_taxon_id, ai_selected_scientific_name, ai_selected_probability, ai_selected_at, red_list_category, red_list_categories_json, location, habitat, notes, uncertain, gps_latitude, gps_longitude, visibility, is_draft, location_precision, selected_sporely_taxon_id, taxon_identity_state, taxon_identity_source_system, taxon_identity_namespace, taxon_identity_external_id, taxon_identity_raw_external_id'
 const DETAIL_VIEW_SELECT_LEGACY = 'id, user_id, date, created_at, captured_at, genus, species, common_name, location, habitat, notes, uncertain, gps_latitude, gps_longitude, visibility'
 const DETAIL_AI_SELECTION_FIELDS = [
@@ -564,10 +565,10 @@ const DETAIL_AI_SELECTION_REDLIST_FIELDS = [
   'red_list_categories_json',
 ]
 // Taxonomy-v2 closeout Stage 2 Part B. `selected_sporely_taxon_id` is read
-// (never written here — only set_observation_selected_taxon_v2 may write it)
-// so the client can tell a resolved identity from a preserved-but-unresolved
-// one. The provenance columns land in a separate additive migration, so every
-// read and write degrades gracefully while a deployment still lacks them.
+// (written only through save_observation's identity unit) so the client can
+// tell a resolved identity from a preserved-but-unresolved one. The non-owner
+// detail views may still lack the provenance columns, so their reads degrade
+// gracefully.
 const DETAIL_TAXON_IDENTITY_FIELDS = [
   'selected_sporely_taxon_id',
   ...TAXON_IDENTITY_COLUMNS,
@@ -665,61 +666,6 @@ function _isMissingObservationColumnError(error, columnNames = []) {
   const message = String(error?.message || error?.details || error?.hint || '').toLowerCase()
   if (!message) return false
   return (Array.isArray(columnNames) ? columnNames : []).some(column => message.includes(`'${String(column).toLowerCase()}'`) || message.includes(String(column).toLowerCase()))
-}
-
-function _missingObservationColumnsFromError(error) {
-  const message = String(error?.message || error?.details || error?.hint || '')
-  const matchedColumns = new Set()
-  const regex = /could not find the '([^']+)' column/gi
-  let match
-  while ((match = regex.exec(message))) {
-    matchedColumns.add(match[1])
-  }
-  return matchedColumns
-}
-
-function _removeMissingObservationColumnsFromPatch(patch = {}, error = null, fieldNames = []) {
-  const nextPatch = { ...patch }
-  const missingColumns = _missingObservationColumnsFromError(error)
-  const normalizedMissing = new Set(Array.from(missingColumns, value => String(value).toLowerCase()))
-  let removed = false
-  for (const field of fieldNames || []) {
-    const normalizedField = String(field || '').toLowerCase()
-    if (normalizedMissing.has(normalizedField) || _isMissingObservationColumnError(error, [field])) {
-      if (field in nextPatch) {
-        delete nextPatch[field]
-        removed = true
-      }
-    }
-  }
-  return { patch: nextPatch, removed }
-}
-
-async function _withPhase7Fallback(makeQuery, columns, legacyColumns) {
-  const result = await makeQuery(columns)
-  // Taxonomy-v2 closeout Stage 2 Part B: drop only the taxon-identity
-  // provenance columns when their migration is not deployed yet, rather than
-  // collapsing all the way to the legacy select and losing the AI-selection
-  // columns too.
-  if (_isMissingTaxonIdentityColumnError(result.error)) {
-    const withoutIdentity = _stripTaxonIdentityFieldsFromSelect(columns)
-    if (withoutIdentity && withoutIdentity !== columns) {
-      return _withPhase7Fallback(makeQuery, withoutIdentity, legacyColumns)
-    }
-  }
-  // Sync-integrity B1: the owner read carries the Red List pair so a save can
-  // tell an unchanged assessment from a changed one. Without those columns,
-  // drop only them.
-  if (_isMissingRedListColumnError(result.error)) {
-    const withoutRedList = _stripRedListFieldsFromViewSelect(columns)
-    if (withoutRedList && withoutRedList !== columns) {
-      return _withPhase7Fallback(makeQuery, withoutRedList, legacyColumns)
-    }
-  }
-  if (_isPhase7ColumnError(result.error) || _isMissingObservationColumnError(result.error, DETAIL_AI_SELECTION_FIELDS)) {
-    return makeQuery(legacyColumns)
-  }
-  return result
 }
 
 // PostgREST reports missing view columns with code 42703. Older
@@ -828,7 +774,6 @@ async function _loadDetailViewWithCompatibility(makeQuery, viewSelect, viewLegac
 export async function loadDetailObservation(obsId, options = {}) {
   const client = options.client || supabase
   const detailSelect = options.detailSelect || DETAIL_SELECT
-  const detailLegacySelect = options.detailLegacySelect || DETAIL_SELECT_LEGACY
   const detailViewSelect = options.detailViewSelect || DETAIL_VIEW_SELECT
   const detailViewLegacySelect = options.detailViewLegacySelect || DETAIL_VIEW_SELECT_LEGACY
 
@@ -842,11 +787,10 @@ export async function loadDetailObservation(obsId, options = {}) {
     // 1) Owner path: raw table under RLS. Never surfaces the friend
     //    or public rows to a non-owner because of the raw-table
     //    lockdown (20260803120000).
-    const baseRes = await _withPhase7Fallback(
-      buildMakeQuery('observations'),
-      detailSelect,
-      detailLegacySelect,
-    )
+    // Sync-integrity D2: the production schema is required (row_version is
+    // the version a save is checked against), so there is no column-missing
+    // fallback on the owner read.
+    const baseRes = await buildMakeQuery('observations')(detailSelect)
     if (baseRes.data) {
       return {
         observation: baseRes.data,
@@ -1424,89 +1368,76 @@ export function buildDetailAiSelectionPatch(selectionState = {}, existingObs = n
 }
 
 
-/**
- * Apply an identification — bound concept, provenance and accepted name — as
- * ONE atomic change.
- *
- * Used by BOTH detail save paths. Prefers
- * `set_observation_identification_v2`, which writes all of it in a single
- * statement, so a partial failure is impossible rather than merely
- * compensated. Earlier drafts sequenced these writes and compensated on
- * failure; compensation is itself a write that can fail, so the split was only
- * ever narrowed.
- *
- * Falls back to the pre-atomic sequence only when that function is not
- * deployed. There the `taxon_identity_*` columns are absent too (same
- * migration series), so the fallback has a single identity write and the
- * caller keeps the name in its own patch.
- *
- * Returns `{ nameWritten }` so the caller knows whether the name columns were
- * already persisted and must not be written twice.
- */
-async function _applyDetailIdentification({ selection, writeName, nameColumns, skip = false }) {
-  if (skip || !currentObs?.id) return { nameWritten: false }
-  const resolved = await _resolveSelectionForIdentification(selection)
-  const genus = writeName ? (nameColumns?.genus ?? null) : null
-  const species = writeName ? (nameColumns?.species ?? null) : null
-  const commonName = writeName ? (nameColumns?.common_name ?? null) : null
-
-  const atomic = await persistObservationIdentification(currentObs.id, {
-    selection: resolved,
-    writeName,
-    genus,
-    species,
-    commonName,
-  })
-  if (atomic.applied) {
-    currentObs = {
-      ...currentObs,
-      selected_sporely_taxon_id: atomic.selectedSporelyTaxonId,
-      ...(atomic.columns || Object.fromEntries(
-        TAXON_IDENTITY_COLUMNS.map(column => [column, null]),
-      )),
-      ...(writeName ? { genus, species, common_name: commonName } : {}),
-    }
-    return { nameWritten: Boolean(writeName) }
+/** The identity unit of a row, as the server compares it (D0 §4.4). */
+function _detailIdentityUnit(row = {}) {
+  const value = key => (row[key] === undefined ? null : row[key])
+  return {
+    genus: value('genus'),
+    species: value('species'),
+    common_name: value('common_name'),
+    selected_sporely_taxon_id: row.selected_sporely_taxon_id == null ? null : Number(row.selected_sporely_taxon_id),
+    taxon_identity_state: value('taxon_identity_state'),
+    taxon_identity_source_system: value('taxon_identity_source_system'),
+    taxon_identity_namespace: value('taxon_identity_namespace'),
+    taxon_identity_external_id: value('taxon_identity_external_id'),
+    taxon_identity_raw_external_id: value('taxon_identity_raw_external_id'),
   }
-
-  // FAIL CLOSED. There is no safe way to apply a coupled identification
-  // without the atomic function, and an earlier draft got this wrong twice
-  // over:
-  //
-  //   * it fell back to `set_observation_selected_taxon_v2` and then let the
-  //     caller write the name separately — the exact split this revision
-  //     exists to remove. A failing second write left the new identity beside
-  //     the old name;
-  //   * for an unresolved selection it cleared the existing binding and never
-  //     persisted the `(source_system, namespace, external_id)` tuple at all.
-  //
-  // The justification for that fallback was also wrong: the provenance columns
-  // arrive in 20260922120000 and this function in 20260922140000, so a backend
-  // can genuinely have the columns without the function — and PostgREST's
-  // schema cache can lag behind a deployed function. "No function" therefore
-  // does NOT imply "no columns", and nothing may be inferred from it.
-  //
-  // Refusing leaves the observation exactly as it was, which is the only
-  // outcome that cannot corrupt it. The caller surfaces this; the user retries
-  // once the migration is deployed.
-  throw new IdentificationUnavailableError()
 }
 
 /**
- * The atomic identification writer is not available on this backend.
- *
- * Deliberately a distinct type so callers can refuse the coupled change
- * without mistaking it for an ordinary write failure.
+ * Sync-integrity D2: the `p_identity` for an accepted identification, or null
+ * when it would not change the row's identity unit. The bound concept, its
+ * provenance and the accepted name travel as one unit inside the one
+ * `save_observation` call, so they cannot end up describing different taxa.
+ * A selection is offered to the resolver first; a failed resolution keeps the
+ * provider's identifier (unresolved), never discards it.
  */
-export class IdentificationUnavailableError extends Error {
-  constructor() {
-    super(
-      'This version of the Sporely backend cannot save an identification '
-      + 'safely. The identification was left unchanged.',
-    )
-    this.name = 'IdentificationUnavailableError'
-    this.identificationUnavailable = true
+async function _detailIdentityForSave(selection, names, obs = currentObs) {
+  const resolved = await _resolveSelectionForIdentification(selection)
+  const identity = identityForSave({
+    columns: taxonIdentityPatchForSelection(resolved),
+    sporelyTaxonId: isProvenSporelySelection(resolved) ? resolved.sporelyTaxonId : null,
+    names,
+  })
+  const requested = _detailIdentityUnit({
+    genus: identity.genus,
+    species: identity.species,
+    common_name: identity.common_name,
+    selected_sporely_taxon_id: identity.action === 'set_sporely' ? identity.sporely_taxon_id : null,
+    taxon_identity_state: identity.action === 'set_sporely' ? 'sporely_v2'
+      : identity.action === 'set_external_unresolved' ? 'external_unresolved' : null,
+    taxon_identity_source_system: identity.provider?.source_system ?? null,
+    taxon_identity_namespace: identity.provider?.namespace ?? null,
+    taxon_identity_external_id: identity.provider?.external_id ?? null,
+    taxon_identity_raw_external_id: identity.provider?.raw_external_id ?? null,
+  })
+  const current = _detailIdentityUnit(obs || {})
+  return JSON.stringify(requested) === JSON.stringify(current) ? null : identity
+}
+
+/** The accepted name a save proposes: the patch's name, else the row's. */
+function _detailNamesForSave(patch, obs = currentObs) {
+  const source = _patchCarriesName(patch) ? patch : (obs || {})
+  return { genus: source.genus ?? null, species: source.species ?? null, common_name: source.common_name ?? null }
+}
+
+/**
+ * The scalar changes that go with an identity: an identity that replaces the
+ * taxon carries the AI selection it came with and the whole assessment pair
+ * (D0 §4.4), null where the save proposes none.
+ */
+function _withIdentityDependentColumns(changes, proposed) {
+  const out = _withTaxonDependentColumns(changes, proposed)
+  for (const column of OBSERVATION_RED_LIST_GROUP) {
+    if (!Object.prototype.hasOwnProperty.call(out, column)) out[column] = null
   }
+  return out
+}
+
+function _withoutNameColumns(patch) {
+  const out = { ...(patch || {}) }
+  for (const field of DETAIL_AI_SELECTION_TAXON_FIELDS) delete out[field]
+  return out
 }
 
 /** Whether a patch actually carries accepted-name columns to write. */
@@ -1527,11 +1458,291 @@ async function _resolveSelectionForIdentification(selection) {
   }
 }
 
-function _isTaxonIdentityConstraintViolation(error) {
-  if (String(error?.code || '') === '23514') return true
-  const message = String(error?.message || error?.details || '').toLowerCase()
-  return message.includes('observations_taxon_identity')
-    || message.includes('observations_unresolved_identity_has_no_selection')
+// ── Sync-integrity D2: one save_observation call per detail save ─────────
+
+// Save pauses after a 429 (D0 §3.4): a `save_budget` pause is owner-wide, a
+// `taxon_rate` pause belongs to one observation.
+let detailSaveBudgetPause = null            // { userId, until }
+const detailTaxonRatePause = new Map()      // observation id -> until
+// Attempts whose outcome is unknown, per owner and observation. Each is
+// settled before anything new is sent for that observation (D0 §3.4, §3.6).
+const detailPendingAttempts = new Map()     // `${userId}:${observationId}` -> mutation id
+// The same ids in localStorage, written before each dispatch: a reload
+// while a save is in flight still settles it before the next save.
+const DETAIL_PENDING_PREFIX = 'sporely-detail-pending-save:'
+
+function _getDetailPending(key) {
+  if (detailPendingAttempts.has(key)) return detailPendingAttempts.get(key)
+  try {
+    return globalThis.localStorage?.getItem(`${DETAIL_PENDING_PREFIX}${key}`) || null
+  } catch {
+    return null
+  }
+}
+
+function _setDetailPending(key, mutationId) {
+  detailPendingAttempts.set(key, mutationId)
+  try {
+    globalThis.localStorage?.setItem(`${DETAIL_PENDING_PREFIX}${key}`, mutationId)
+  } catch (error) {
+    console.warn('[detail] could not persist the pending save', error?.message || error)
+  }
+}
+
+function _deleteDetailPending(key) {
+  detailPendingAttempts.delete(key)
+  try {
+    globalThis.localStorage?.removeItem(`${DETAIL_PENDING_PREFIX}${key}`)
+  } catch {
+    // Settled already; a stale entry is settled again harmlessly.
+  }
+}
+
+/** The observation a save is for, captured before the save's first await. */
+function _detailSaveTarget(obs = currentObs) {
+  return { id: obs?.id, rowVersion: obs?.row_version, userId: state.user?.id || null }
+}
+
+/** Whether a save's answer still belongs to the observation on the page. */
+function _detailStillShowing(target) {
+  return Boolean(currentObs) && String(currentObs.id) === String(target.id)
+}
+
+function _pendingKey(target) {
+  return `${target.userId}:${target.id}`
+}
+
+function _recordDetailSavePause(target, outcome) {
+  // Every 429 the outcome carries, including one a settle followed; each
+  // scope keeps its later deadline.
+  for (const limited of [outcome, outcome?.blockedBy, outcome?.rateLimited]) {
+    if (limited?.kind !== 'rate_limited') continue
+    const until = Date.now() + (limited.retryAfterSeconds || 1) * 1000
+    if (limited.reason === 'taxon_rate') {
+      detailTaxonRatePause.set(String(target.id), Math.max(until, detailTaxonRatePause.get(String(target.id)) || 0))
+    } else if (!(detailSaveBudgetPause?.userId === target.userId && detailSaveBudgetPause.until > until)) {
+      detailSaveBudgetPause = { userId: target.userId, until }
+    }
+  }
+}
+
+function _activeDetailSavePause(target) {
+  const now = Date.now()
+  if (detailSaveBudgetPause && detailSaveBudgetPause.userId === target.userId && now < detailSaveBudgetPause.until) {
+    return { kind: 'rate_limited', reason: 'save_budget', retryAfterSeconds: Math.ceil((detailSaveBudgetPause.until - now) / 1000) }
+  }
+  const taxonUntil = detailTaxonRatePause.get(String(target.id)) || 0
+  if (now < taxonUntil) {
+    return { kind: 'rate_limited', reason: 'taxon_rate', retryAfterSeconds: Math.ceil((taxonUntil - now) / 1000) }
+  }
+  return null
+}
+
+/**
+ * Settle the unknown attempt for `target`, if there is one. Returns null when
+ * there is nothing to settle or it ended without moving the row, the settle
+ * outcome when it is still unknown, or a `conflict` with the current row when
+ * the observation moved meanwhile (the attempt landed, or another writer).
+ */
+async function _settleDetailPending(target) {
+  const key = _pendingKey(target)
+  const mutationId = _getDetailPending(key)
+  if (!mutationId) return null
+  const settled = await settleSaveAttempt(supabase, target.id, mutationId)
+  if (settled.kind === 'unknown') {
+    _recordDetailSavePause(target, settled)
+    // A reused id is never settled again (D0 §3.4): the row decides.
+    if (settled.blockedBy?.reused) _deleteDetailPending(key)
+    return settled
+  }
+  _deleteDetailPending(key)
+  if (settled.row && Number(settled.row.row_version) !== Number(target.rowVersion)) {
+    return { kind: 'conflict', reason: 'settled', row: settled.row }
+  }
+  return null
+}
+
+/**
+ * Send one save for `target` (captured before the caller's first await)
+ * against the version the page held then. Returns the save-observation
+ * outcome; a pending unknown attempt is settled first.
+ */
+async function _sendDetailSave(target, { changes = {}, identity = null, location = null } = {}) {
+  const paused = _activeDetailSavePause(target)
+  if (paused) return paused
+  const pending = await _settleDetailPending(target)
+  if (pending) return pending
+  const key = _pendingKey(target)
+  const mutationId = newMutationId()
+  _setDetailPending(key, mutationId)
+  let outcome
+  try {
+    outcome = await saveObservation(supabase, {
+      observationId: target.id,
+      expectedRowVersion: target.rowVersion,
+      changes,
+      identity,
+      location,
+    }, { mutationId })
+  } catch (error) {
+    // Thrown before any request (invalid arguments): nothing was sent.
+    _deleteDetailPending(key)
+    return { kind: 'error', code: null, hint: null, message: String(error?.message || error) }
+  }
+  if (outcome.kind !== 'unknown' || outcome.reused) _deleteDetailPending(key)
+  _recordDetailSavePause(target, outcome)
+  return outcome
+}
+
+/** The toast for an outcome that saved nothing, or null for saved/conflict. */
+function _detailSaveProblemMessage(outcome) {
+  switch (outcome?.kind) {
+    case 'saved':
+    case 'conflict':
+      return null
+    case 'rate_limited':
+      return t('detail.saveRateLimited', { minutes: Math.max(1, Math.ceil((outcome.retryAfterSeconds || 1) / 60)) })
+    case 'refused':
+      return t('detail.saveTaxonRefused')
+    case 'abandoned':
+      return t('detail.saveNotApplied')
+    case 'unknown':
+      return t('detail.saveUnknown')
+    default:
+      if (outcome?.hint === 'sporely_privacy_quota') return t('detail.savePrivacyQuota')
+      if (outcome?.hint === 'sporely_upgrade_required') return t('detail.saveUpgradeRequired')
+      if (outcome?.hint === 'sporely_account_suspended') return t('detail.saveAccountSuspended')
+      return t('detail.saveFailed', { message: outcome?.message || 'Unknown error' })
+  }
+}
+
+const DETAIL_CONFLICT_COLUMNS = ['taxon', 'location', 'habitat', 'notes', 'uncertain', 'visibility', 'is_draft', 'location_precision']
+
+/** The identity unit as one comparable value: a label alone hides a change. */
+function _detailTaxonKey(row) {
+  return JSON.stringify(_detailIdentityUnit(row || {}))
+}
+
+/** A row in the form's representation, `taxon` being its identity unit. */
+function _detailFormFromRow(row) {
+  const form = detailSaveBaseline(row || {})
+  form.taxon = _detailTaxonKey(row)
+  return form
+}
+
+/**
+ * What the form holds now, in the same representation, relative to `obs`
+ * (the row the form shows). A taxon the user typed or picked is a change of
+ * its own whatever its label.
+ */
+function _detailLiveForm(obs) {
+  const byId = id => document.getElementById(id)
+  const text = id => String(byId(id)?.value || '').trim() || null
+  const typed = String(byId('detail-taxon-input')?.value || '').trim()
+  const shown = formatDisplayName(obs?.genus || '', obs?.species || '', obs?.common_name || '').trim()
+  return {
+    location: text('detail-location'),
+    habitat: text('detail-habitat'),
+    notes: text('detail-notes'),
+    uncertain: !!byId('detail-uncertain')?.checked,
+    visibility: toCloudVisibility(document.querySelector('input[name="detail-vis"]:checked')?.value || 'public'),
+    is_draft: byId('detail-draft')?.checked !== false,
+    location_precision: detailLocationPrecisionForSave(obs?.location_precision, byId('detail-obscured')?.checked),
+    taxon: selectedTaxon || typed !== shown ? `typed:${typed}` : _detailTaxonKey(obs),
+  }
+}
+
+/** Put the server's value into one form control. */
+function _setDetailFormControl(column, row) {
+  const byId = id => document.getElementById(id)
+  switch (column) {
+    case 'taxon':
+      selectedTaxon = null
+      if (byId('detail-taxon-input')) {
+        byId('detail-taxon-input').value = formatDisplayName(row?.genus || '', row?.species || '', row?.common_name || '').trim()
+      }
+      break
+    case 'location':
+    case 'habitat':
+    case 'notes':
+      if (byId(`detail-${column}`)) byId(`detail-${column}`).value = row[column] || ''
+      break
+    case 'uncertain':
+      if (byId('detail-uncertain')) byId('detail-uncertain').checked = !!row.uncertain
+      break
+    case 'visibility': {
+      const vis = normalizeVisibility(row.visibility, 'public')
+      document.querySelectorAll('input[name="detail-vis"]').forEach(radio => {
+        radio.checked = radio.value === vis
+        radio.closest?.('.scope-tab')?.classList.toggle('active', radio.checked)
+      })
+      break
+    }
+    case 'is_draft':
+      if (byId('detail-draft')) byId('detail-draft').checked = row.is_draft !== false
+      break
+    case 'location_precision':
+      if (byId('detail-obscured')) byId('detail-obscured').checked = detailPrecisionIsObscured(row.location_precision)
+      break
+    default:
+  }
+}
+
+function _renderDetailCoords() {
+  const coordsEl = document.getElementById('detail-coords')
+  if (coordsEl) {
+    coordsEl.innerHTML = buildGpsMetaHtml({
+      lat: currentObs.gps_latitude,
+      lon: currentObs.gps_longitude,
+      altitude: currentObs.gps_altitude,
+      accuracy: currentObs.gps_accuracy,
+    })
+    coordsEl.style.display = currentObs.gps_latitude ? 'block' : 'none'
+  }
+  _syncDetailLocationActions()
+}
+
+/**
+ * Adopt a newer row into the page. Every control the user has not changed
+ * (judged against the row the form showed, using the controls as they are
+ * now) takes the row's value, so the next Save cannot echo an older value
+ * back; the user's own changes stay. Returns the columns both sides changed.
+ */
+function _reconcileDetailForm(row) {
+  const before = currentObs
+  const live = _detailLiveForm(before)
+  currentObs = { ...currentObs, ...(row || {}) }
+  const { adopt, conflicts } = planDetailConflictMerge({
+    edited: _detailFormFromRow(before),
+    proposed: live,
+    server: _detailFormFromRow(currentObs),
+    columns: DETAIL_CONFLICT_COLUMNS,
+  })
+  for (const column of adopt) _setDetailFormControl(column, currentObs)
+  _renderDetailCoords()
+  return conflicts
+}
+
+/**
+ * A conflict (or an ended attempt that left a newer row): adopt the row,
+ * keep the user's edits and name the fields both sides changed. Nothing is
+ * resent; the next Save is an explicit choice.
+ */
+function _applyDetailConflict(row, { message = null } = {}) {
+  const conflicts = _reconcileDetailForm(row)
+  showToast(message || (conflicts.length
+    ? t('detail.saveConflictFields', { fields: conflicts.map(column => t(`detail.conflictField.${column}`)).join(', ') })
+    : t('detail.saveConflictUpdated')))
+  return conflicts
+}
+
+/** Apply a saved outcome's row; a replayed or settled row may be newer. */
+function _adoptDetailSavedRow(outcome) {
+  if (outcome.replayed || outcome.settled) {
+    _reconcileDetailForm(outcome.row)
+  } else {
+    currentObs = { ...currentObs, ...(outcome.row || {}) }
+  }
 }
 
 async function _persistDetailAiSelection(selectionState = {}) {
@@ -1539,99 +1750,57 @@ async function _persistDetailAiSelection(selectionState = {}) {
 
   const patch = buildDetailAiSelectionPatch(selectionState, currentObs)
   if (!patch) return null
-  // Sync-integrity B1: the version this selection replaces, taken before the
-  // identification RPC updates `currentObs`.
+  // The observation and version this selection replaces, taken before any
+  // await: the user may open another find meanwhile.
+  const target = _detailSaveTarget()
   const editBaseline = { ...currentObs }
 
-  // Taxonomy-v2 closeout Stage 2 Part B: preserve the provider's own
-  // identifier. An Artsorakel candidate carries `NBIC:53482`; it is
-  // normalized to (nortaxa, nortaxa_taxon_id, 53482) under the declared
-  // namespace bridge, offered to `resolve_taxon_external_id_v2`, and
-  // persisted with the observation whether or not resolution succeeds. The
-  // identifier used to be dropped unparsed, so no resolution was ever
-  // attempted and the identity evidence was lost.
-  // Gated on name acceptance: if this candidate's name was not usable then
-  // `patch` deliberately kept the EXISTING identification, so applying this
-  // candidate's identity would pair one taxon's name with another's identity.
-  // The candidate's identifier is still recorded as provider history via the
-  // `ai_selected_*` columns in `patch`.
-  // Taxonomy-v2 closeout Stage 2 Part B: the identification — bound concept,
-  // provenance AND the accepted name — goes through the atomic RPC, so this
-  // path can no longer leave a successful identity change beside a failed name
-  // write. The remaining `ai_selected_*` / red-list columns are provider
-  // history and are genuinely independent, so they stay in the patch below.
+  // A candidate whose name was not usable keeps the EXISTING identification
+  // (`patch` has no name columns then), so applying its identity would pair
+  // one taxon's name with another's identity: no identity operation, and
+  // none of its assessment either (that describes the candidate's taxon,
+  // not the stored one). Only the five AI-history columns record the pick.
   const accepted = aiSelectionWarrantsIdentityTransition(selectionState.selectedPrediction)
-  let nameChanged = false
-  try {
-    const identification = await _applyDetailIdentification({
-      selection: accepted
-        ? externalTaxonomySelectionForCandidate(selectionState.selectedPrediction)
-        : null,
-      // A rejected candidate must not touch the name, and must not move
-      // identity either — `selection: null` would be an explicit clear, so
-      // skip entirely.
-      writeName: accepted && _patchCarriesName(patch),
-      nameColumns: patch,
-      skip: !accepted,
-    })
-    nameChanged = identification.nameWritten
-      && _changesAny(editBaseline, patch, DETAIL_AI_SELECTION_TAXON_FIELDS)
-  } catch (identityError) {
-    if (!identityError?.identificationUnavailable) throw identityError
-    // Fail closed: the identification is left exactly as it was. The name
-    // columns are part of that coupled set, so they must NOT be written
-    // independently here — doing so is the split this revision removes.
-    // `ai_selected_*` provider history is genuinely independent and still
-    // records what the observer picked.
-    console.warn('[detail] identification not applied — atomic writer unavailable')
-    showToast(t('common.errorPrefix', { message: identityError.message }))
-  }
-  // Fields the atomic call already wrote must not be written twice; fields it
-  // REFUSED to write must not be written at all.
-  for (const field of DETAIL_AI_SELECTION_TAXON_FIELDS) delete patch[field]
+  const identity = accepted
+    ? await _detailIdentityForSave(
+      externalTaxonomySelectionForCandidate(selectionState.selectedPrediction),
+      _detailNamesForSave(patch, editBaseline),
+      editBaseline,
+    )
+    : null
 
-  // Sync-integrity B1: send only the AI-selection and Red List columns this
-  // selection changed. An unchanged group is not rewritten, so a desktop
-  // change that landed since the page loaded is not reverted by an echo.
-  let updatePatch = diffObservationScalars(editBaseline, patch)
-  if (nameChanged) updatePatch = _withTaxonDependentColumns(updatePatch, patch)
-  if (!Object.keys(updatePatch).length) {
-    // The identification RPC may still have changed the name the results are
-    // matched against.
+  const proposed = _withoutNameColumns(patch)
+  if (!accepted) for (const column of OBSERVATION_RED_LIST_GROUP) delete proposed[column]
+  let changes = diffObservationScalars(editBaseline, proposed)
+  if (identity) changes = _withIdentityDependentColumns(changes, proposed)
+  if (!identity && !Object.keys(changes).length) {
+    if (_detailStillShowing(target)) {
+      _renderDetailAiTabs()
+      _renderDetailAiResults()
+    }
+    return null
+  }
+
+  const outcome = await _sendDetailSave(target, { changes, identity })
+  // An answer for a find the page no longer shows changes nothing on screen;
+  // that find is read afresh when it is opened again.
+  if (!_detailStillShowing(target)) return outcome.kind === 'saved' ? changes : null
+  if (outcome.kind === 'saved') {
+    _adoptDetailSavedRow(outcome)
+    _renderDetailAiTabs()
+    _renderDetailAiResults()
+    return changes
+  }
+  if ((outcome.kind === 'conflict' || outcome.kind === 'abandoned') && outcome.row) {
+    _applyDetailConflict(outcome.row)
     _renderDetailAiTabs()
     _renderDetailAiResults()
     return null
   }
-  let { error } = await supabase
-    .from('observations')
-    .update(updatePatch)
-    .eq('id', currentObs.id)
-    .eq('user_id', state.user.id)
-
-  // PostgREST names one missing column per error, in no fixed order, so the
-  // retry repeats until the error names none of the droppable columns.
-  const droppable = [...DETAIL_AI_SELECTION_REDLIST_FIELDS, ...DETAIL_AI_SELECTION_FIELDS]
-  while (error) {
-    const fallback = _removeMissingObservationColumnsFromPatch(updatePatch, error, droppable)
-    if (!fallback.removed) break
-    updatePatch = fallback.patch
-    if (!Object.keys(updatePatch).length) return null
-    ;({ error } = await supabase
-      .from('observations')
-      .update(updatePatch)
-      .eq('id', currentObs.id)
-      .eq('user_id', state.user.id))
-  }
-
-  if (error) throw error
-
-  currentObs = {
-    ...currentObs,
-    ...updatePatch,
-  }
-  _renderDetailAiTabs()
-  _renderDetailAiResults()
-  return updatePatch
+  const error = new Error(_detailSaveProblemMessage(outcome))
+  error.code = outcome.code || null
+  error.hint = outcome.hint || null
+  throw error
 }
 
 async function _persistDetailImageCrops() {
@@ -3490,15 +3659,9 @@ async function _runDetailAiComparison(serviceOverride = null) {
       if (selectionState.selectedPrediction) {
         saveTasks.push(_persistDetailAiSelection(selectionState).catch(error => {
           console.warn('Failed to persist detail AI selection:', error)
-          // Taxonomy-v2 closeout Stage 2 Part B: this path's other failures
-          // are transient and stay a log line, but losing the provider's
-          // preserved external identifier is the exact outcome this stage
-          // exists to prevent. It must not be invisible to the observer.
-          if (_isTaxonIdentityConstraintViolation(error)) {
-            showToast(t('common.errorPrefix', {
-              message: String(error?.message || error || 'Unknown error'),
-            }))
-          }
+          // Sync-integrity D2: the save's answer already says what happened
+          // (a refusal, the save pause, an unknown outcome); show it.
+          showToast(String(error?.message || error || 'Unknown error'))
           return null
         }))
       }
@@ -3747,12 +3910,12 @@ export function buildDetailLocationPatch(lat, lon) {
  * @param {{ gps_latitude: number, gps_longitude: number }} patch from buildDetailLocationPatch
  * @param {string} userId owner (used only by the pre-migration fallback filter)
  */
-export function buildDetailLocationRequest(observationId, patch, userId) {
+/** The D0 §5.1 `set_point` for a hand-placed point. */
+export function buildDetailSetPointOperation(patch) {
   return {
-    observationId,
-    userId,
-    lat: patch.gps_latitude,
-    lon: patch.gps_longitude,
+    op: 'set_point',
+    latitude: patch.gps_latitude,
+    longitude: patch.gps_longitude,
     altitude: null,
     accuracy: null,
     source: LOCATION_SOURCE.MANUAL,
@@ -3848,32 +4011,29 @@ async function _persistDetailLocation(observationId, picked) {
     return
   }
 
-  // A hand-placed point is manual/acquired, written atomically with the
-  // coordinates by the owner-only server operation. A plain PATCH would make
-  // the server drop attribution (legacy coordinate-change contract).
-  const { error } = await setObservationLocation(supabase, buildDetailLocationRequest(observationId, patch, state.user.id))
-
-  if (error) {
-    showToast(t('detail.locationSaveFailed', { message: error.message }))
+  // A hand-placed point is manual/acquired: one `set_point` in a
+  // save_observation call writes the coordinates with their provenance, and
+  // the server clears the old place's country and region (sync-integrity D2).
+  const target = _detailSaveTarget()
+  const outcome = await _sendDetailSave(target, { location: buildDetailSetPointOperation(patch) })
+  if (!_detailStillShowing(target)) return
+  if ((outcome.kind === 'conflict' || outcome.kind === 'abandoned') && outcome.row) {
+    // The picker has closed: the point was not saved, and the page now shows
+    // the newer row (its coordinates included). Placing it again is the
+    // user's choice.
+    _applyDetailConflict(outcome.row, { message: t('detail.locationConflict') })
+    return
+  }
+  if (outcome.kind !== 'saved') {
+    const message = _detailSaveProblemMessage(outcome)
+    showToast(outcome.kind === 'error' && !outcome.hint
+      ? t('detail.locationSaveFailed', { message: outcome.message })
+      : message)
     return
   }
 
-  currentObs.gps_latitude = patch.gps_latitude
-  currentObs.gps_longitude = patch.gps_longitude
-  currentObs.gps_accuracy = null
-  currentObs.gps_altitude = null
-
-  const coordsEl = document.getElementById('detail-coords')
-  if (coordsEl) {
-    coordsEl.innerHTML = buildGpsMetaHtml({
-      lat: currentObs.gps_latitude,
-      lon: currentObs.gps_longitude,
-      altitude: currentObs.gps_altitude,
-      accuracy: currentObs.gps_accuracy,
-    })
-    coordsEl.style.display = 'block'
-  }
-  _syncDetailLocationActions()
+  _adoptDetailSavedRow(outcome)
+  _renderDetailCoords()
   // The place name suggestions belonged to the old point. Re-running the
   // lookup replaces an auto-applied name and leaves a hand-typed one alone.
   _startDetailLocationLookup(currentObs)
@@ -4690,11 +4850,25 @@ async function _loadDetailPrivacyState(obs) {
   }
 }
 
-export function __setDetailPublishTestState({ obs = null, isOwner = true, publishNoticeOptions = {} } = {}) {
+export function __setDetailPublishTestState({ obs = null, isOwner = true, publishNoticeOptions = {}, taxon = null, aiPrediction = null } = {}) {
   currentObs = obs
   currentObsIsOwner = isOwner
-  selectedTaxon = null
+  selectedTaxon = taxon
+  detailAiState.selectedPrediction = aiPrediction
+  detailAiState.selectedService = aiPrediction?.service || null
   detailPublishNoticeOptions = publishNoticeOptions
+  detailSaveBudgetPause = null
+  detailTaxonRatePause.clear()
+  detailPendingAttempts.clear()
+}
+
+/** Show another observation, as opening a different find does. */
+export function __showDetailObservationForTests(obs) {
+  currentObs = obs
+}
+
+export function __persistDetailLocationForTests(observationId, picked) {
+  return _persistDetailLocation(observationId, picked)
 }
 
 export function __saveDetailForTests() {
@@ -4731,6 +4905,18 @@ async function _save() {
 
   const btn = document.getElementById('detail-save-btn')
   btn.disabled = true
+  try {
+    await _saveDetail()
+  } finally {
+    btn.disabled = false
+  }
+}
+
+async function _saveDetail() {
+  // Sync-integrity D2: the observation, its version and the row the form
+  // shows, taken before any await (the publish notice, the resolver).
+  const target = _detailSaveTarget()
+  const openedRow = currentObs
 
   // Sync-integrity B1: the form's scalar values. The AI-selection and Red List
   // columns are no longer copied in from `currentObs`: echoing the row as
@@ -4743,17 +4929,16 @@ async function _save() {
     uncertain:  document.getElementById('detail-uncertain').checked,
     visibility: toCloudVisibility(document.querySelector('input[name="detail-vis"]:checked')?.value || 'public'),
     is_draft: document.getElementById('detail-draft')?.checked !== false,
-    location_precision: detailLocationPrecisionForSave(currentObs.location_precision, document.getElementById('detail-obscured')?.checked),
+    location_precision: detailLocationPrecisionForSave(openedRow.location_precision, document.getElementById('detail-obscured')?.checked),
   }
-  // The version the user edited, as the form showed it. Taken before the
-  // identification RPC updates `currentObs`.
-  const editBaseline = detailSaveBaseline(currentObs)
+  // The version the user edited, as the form showed it.
+  const editBaseline = detailSaveBaseline(openedRow)
 
   const taxonInputValue = document.getElementById('detail-taxon-input').value.trim()
   const currentDisplayName = formatDisplayName(
-    currentObs.genus || '',
-    currentObs.species || '',
-    currentObs.common_name || '',
+    openedRow.genus || '',
+    openedRow.species || '',
+    openedRow.common_name || '',
   ).trim()
   const selectedPrediction = detailAiState.selectedPrediction || detailAiState.selectedPredictionByService?.[detailAiState.selectedService] || null
 
@@ -4770,19 +4955,24 @@ async function _save() {
         species: selectedTaxon.specificEpithet || null,
         common_name: selectedTaxon.vernacularName || null,
       },
-      currentObs,
+      openedRow,
     )
-    patch.ai_selected_service = detailAiState.selectedService || selectedPrediction?.service || null
-    patch.ai_selected_taxon_id = selectedPrediction?.taxonId || null
-    patch.ai_selected_scientific_name = selectedPrediction?.scientificName || null
-    patch.ai_selected_probability = detailAiState.selectedService
-      ? detailAiState.selectedProbabilityByService?.[detailAiState.selectedService] ?? selectedPrediction?.probability ?? null
-      : selectedPrediction?.probability ?? null
-    patch.ai_selected_at = new Date().toISOString()
-    if (selectedPrediction) {
-      patch.red_list_category = getPredictionRedlistCategory(selectedPrediction) || null
-      patch.red_list_categories_json = getPredictionRedlistCategoriesMap(selectedPrediction)
-    }
+    // Sync-integrity D2: the AI suggestion and its assessment describe the
+    // provider candidate the user clicked. A name picked from the taxon
+    // search is not that candidate, so it carries no AI suggestion and no
+    // assessment (both cleared), never a stale prediction's.
+    const prediction = selectedTaxon.providerCandidate ? selectedPrediction : null
+    patch.ai_selected_service = prediction ? (detailAiState.selectedService || prediction.service || null) : null
+    patch.ai_selected_taxon_id = prediction?.taxonId || null
+    patch.ai_selected_scientific_name = prediction?.scientificName || null
+    patch.ai_selected_probability = prediction
+      ? (detailAiState.selectedService
+        ? detailAiState.selectedProbabilityByService?.[detailAiState.selectedService] ?? prediction.probability ?? null
+        : prediction.probability ?? null)
+      : null
+    patch.ai_selected_at = prediction ? new Date().toISOString() : null
+    patch.red_list_category = prediction ? (getPredictionRedlistCategory(prediction) || null) : null
+    patch.red_list_categories_json = prediction ? getPredictionRedlistCategoriesMap(prediction) : null
   } else if (taxonInputValue !== currentDisplayName) {
     patch.genus       = null
     patch.species     = taxonInputValue || null
@@ -4820,99 +5010,70 @@ async function _save() {
   let publishConfirmed = true
   if (_changesAny(editBaseline, patch, OBSERVATION_PRIVACY_GROUP)) {
     publishConfirmed = await confirmPublishIfNeeded(
-      await _loadDetailPrivacyState(currentObs),
+      await _loadDetailPrivacyState(openedRow),
       patch,
       { when: 'save', ...detailPublishNoticeOptions, loadFacts: () => loadExistingObservationFacts({
         client: supabase,
-        observationId: currentObs.id,
-        userId: state.user.id,
+        observationId: target.id,
+        userId: target.userId,
       }) },
     )
   }
   if (!publishConfirmed) {
-    _restoreDetailPublishControls(currentObs)
-    btn.disabled = false
+    if (_detailStillShowing(target)) _restoreDetailPublishControls(currentObs)
     return
   }
 
-  let updatePatch = { ...patch }
-  let error = null
-  let nameChanged = false
+  // Sync-integrity D2: ONE save_observation call, checked against the version
+  // the page holds. It carries the scalar columns that differ from the version
+  // the user edited (B1), and, when the identification changed, the identity
+  // unit (concept, provenance and accepted name) with its dependent AI and
+  // assessment columns. A save that changes nothing sends nothing.
+  let identity = null
   try {
     if (identityWarranted) {
-      const identification = await _applyDetailIdentification({
-        selection: taxonomySelectionForTaxon(selectedTaxon),
-        writeName: _patchCarriesName(patch),
-        nameColumns: patch,
-      })
-      if (identification.nameWritten) {
-        nameChanged = _changesAny(editBaseline, patch, DETAIL_AI_SELECTION_TAXON_FIELDS)
-        for (const field of DETAIL_AI_SELECTION_TAXON_FIELDS) delete updatePatch[field]
-      }
+      identity = await _detailIdentityForSave(
+        taxonomySelectionForTaxon(selectedTaxon),
+        _detailNamesForSave(patch, openedRow),
+        openedRow,
+      )
     }
   } catch (identityError) {
-    // The identification was rejected and nothing was written: the RPC raises
-    // inside one function invocation, so its whole statement rolls back.
-    btn.disabled = false
     showToast(t('detail.saveFailed', {
       message: String(identityError?.message || identityError || 'Unknown error'),
     }))
     return
   }
+  const proposed = _withoutNameColumns(patch)
+  let changes = diffObservationScalars(editBaseline, proposed)
+  if (identity) changes = _withIdentityDependentColumns(changes, proposed)
 
-  // The remaining columns are independent of identity (location, notes,
-  // provider history, red list). Sync-integrity B1: only the columns that
-  // differ from the version the user edited are sent, and a save that changed
-  // none of them sends no PATCH at all. Compatibility retries drop only the
-  // columns an older deployment lacks.
-  updatePatch = diffObservationScalars(editBaseline, updatePatch)
-  if (nameChanged) updatePatch = _withTaxonDependentColumns(updatePatch, patch)
-  if (Object.keys(updatePatch).length) {
-    let result = await supabase
-      .from('observations')
-      .update(updatePatch)
-      .eq('id', currentObs.id)
-      .eq('user_id', state.user.id)
-    // PostgREST names one missing column per error, in no fixed order, so the
-    // retry repeats until the error names none of the droppable columns.
-    const droppable = [
-      ...DETAIL_AI_SELECTION_REDLIST_FIELDS,
-      ...DETAIL_AI_SELECTION_FIELDS,
-      'is_draft',
-      'location_precision',
-    ]
-    while (result.error) {
-      const fallback = _removeMissingObservationColumnsFromPatch(updatePatch, result.error, droppable)
-      if (!fallback.removed) break
-      updatePatch = fallback.patch
-      if (!Object.keys(updatePatch).length) {
-        result = { error: null }
-        break
-      }
-      result = await supabase
-        .from('observations')
-        .update(updatePatch)
-        .eq('id', currentObs.id)
-        .eq('user_id', state.user.id)
+  // With nothing to send, an earlier attempt of unknown outcome may still
+  // land: it is settled before the page reports the find as saved.
+  const outcome = identity || Object.keys(changes).length
+    ? await _sendDetailSave(target, { changes, identity })
+    : await _settleDetailPending(target)
+  if (!_detailStillShowing(target)) return
+  if (outcome && outcome.kind !== 'saved') {
+    if ((outcome.kind === 'conflict' || outcome.kind === 'abandoned') && outcome.row) {
+      _applyDetailConflict(outcome.row)
+    } else {
+      showToast(_detailSaveProblemMessage(outcome))
     }
-    error = result.error
-    if (!error) currentObs = { ...currentObs, ...updatePatch }
-  }
-
-  btn.disabled = false
-
-  if (error) {
-    showToast(t('detail.saveFailed', { message: error.message }))
     return
   }
-
-  // The identification was applied atomically above; nothing identity-related
-  // happens here.
+  if (outcome) _adoptDetailSavedRow(outcome)
+  if (outcome?.identityOutcome === 'enrichment_refused') {
+    // The other fields were saved; the name and provenance were not (the
+    // find's taxon is not in the active release). Stay on the page so the
+    // user sees what was refused.
+    showToast(t('detail.saveNameNotChanged'))
+    return
+  }
 
   if (detailImageCropDirty) {
     const cropError = await _persistDetailImageCrops()
     if (cropError) {
-      btn.disabled = false
       showToast(t('detail.saveFailed', { message: String(cropError?.message || cropError || 'Unknown error') }))
       return
     }

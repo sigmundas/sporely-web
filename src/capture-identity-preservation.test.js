@@ -10,22 +10,23 @@
  *      `_buildReviewObservationPayload`'s `taxonomySelectionForTaxon` produced
  *      no external selection at all. `NBIC:53482` survived only as
  *      `ai_selected_taxon_id` history and was never offered to resolution.
- *   2. Even with the identifier carried, the queue sent the selection to
- *      `persistObservationTaxonomySelection`, which returns `false` for an
- *      unresolved external selection WITHOUT persisting its tuple — and the
- *      queue ignored that result.
+ *   2. Even with the identifier carried, the queue sent the selection to a
+ *      narrow writer that returned `false` for an unresolved external
+ *      selection WITHOUT persisting its tuple — and the queue ignored that
+ *      result. Since D2 the queue sends the whole identity unit in phase 2.
  *
  * These cover the click → queued selection → save → reload chain.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { identityForSave } from './save-observation.js'
 
 import {
   EXTERNAL_TAXONOMY_IDENTITY_CAPABILITY,
   QUEUED_TAXONOMY_SELECTION_KEY,
   TAXONOMY_IDENTITY_CAPABILITY,
-  persistObservationIdentification,
   takeQueuedTaxonomySelection,
+  taxonIdentityPatchForSelection,
   taxonomySelectionForTaxon,
   taxonomySelectionFromObservationRow,
 } from './taxonomy-v2.js'
@@ -81,31 +82,21 @@ test('the selection survives the queue envelope', () => {
   assert.equal(databasePayload.taxon_identity_state, undefined)
 })
 
-test('the queue persists the unresolved tuple instead of dropping it', async () => {
-  // What the queue now does when resolution finds nothing: write identity and
-  // provenance together, with the name left alone (the INSERT already wrote
-  // it, and name-without-binding is a coherent state).
-  const calls = []
-  const client = {
-    rpc: async (name, args) => { calls.push({ name, args }); return { error: null } },
-  }
-  const selection = taxonomySelectionForTaxon(capturedTaxonFromPrediction(ENTOLOMA))
-
-  const result = await persistObservationIdentification(4242, {
-    selection, writeName: false,
-  }, { supabaseClient: client })
-
-  assert.equal(result.applied, true)
-  assert.equal(calls.length, 1)
-  const { name, args } = calls[0]
-  assert.equal(name, 'set_observation_identification_v2')
-  assert.equal(args.p_sporely_taxon_id, null)
-  assert.equal(args.p_identity_state, 'external_unresolved')
-  assert.equal(args.p_source_system, 'nortaxa')
-  assert.equal(args.p_namespace, 'nortaxa_taxon_id')
-  assert.equal(args.p_external_id, '53482')
-  assert.equal(args.p_raw_external_id, 'NBIC:53482')
-  assert.equal(args.p_write_name, false, 'the queued INSERT already wrote the name')
+test('the queue sends the unresolved tuple in phase 2 instead of dropping it', () => {
+  // What the queue freezes when resolution finds nothing (D2 stage 2): the
+  // whole identity unit with the provider tuple, written by save_observation
+  // after the INSERT.
+  const taxon = capturedTaxonFromPrediction(ENTOLOMA)
+  const selection = taxonomySelectionForTaxon(taxon)
+  const identity = identityForSave({
+    columns: taxonIdentityPatchForSelection(selection),
+    names: { genus: taxon.genus, species: taxon.specificEpithet, common_name: taxon.vernacularName },
+  })
+  assert.equal(identity.action, 'set_external_unresolved')
+  assert.equal(identity.genus, 'Entoloma')
+  assert.deepEqual(identity.provider, {
+    source_system: 'nortaxa', namespace: 'nortaxa_taxon_id', external_id: '53482', raw_external_id: 'NBIC:53482',
+  })
 })
 
 test('a captured NBIC identity round-trips through save and reload', () => {
@@ -130,23 +121,17 @@ test('a captured NBIC identity round-trips through save and reload', () => {
   assert.equal(restored.sporelyTaxonId, null)
 })
 
-test('a resolved capture binds the reviewed concept', async () => {
-  // Once Stage 3 restores the bridge, the same captured selection resolves and
-  // the atomic writer binds it — with the source tuple retained for audit.
-  const calls = []
-  const client = {
-    rpc: async (name, args) => { calls.push({ name, args }); return { error: null } },
-  }
+test('a resolved capture binds the reviewed concept', () => {
+  // Once resolution succeeds, phase 2 binds the concept with the source
+  // tuple retained for audit, and keeps it if the concept is outside the
+  // active release (D0 §4.2).
   const selection = taxonomySelectionForTaxon(capturedTaxonFromPrediction(ENTOLOMA))
   const resolved = { ...selection, capability: TAXONOMY_IDENTITY_CAPABILITY, sporelyTaxonId: '7821' }
-
-  await persistObservationIdentification(4242, { selection: resolved, writeName: false }, {
-    supabaseClient: client,
-  })
-  const { args } = calls[0]
-  assert.equal(args.p_sporely_taxon_id, '7821')
-  assert.equal(args.p_identity_state, 'sporely_v2')
-  assert.equal(args.p_external_id, '53482', 'the source tuple stays auditable')
+  const identity = identityForSave({ columns: taxonIdentityPatchForSelection(resolved), sporelyTaxonId: resolved.sporelyTaxonId, names: {} })
+  assert.equal(identity.action, 'set_sporely')
+  assert.equal(identity.sporely_taxon_id, 7821)
+  assert.equal(identity.provider.external_id, '53482', 'the source tuple stays auditable')
+  assert.equal(identity.fallback, 'external_unresolved')
 })
 
 test('a native capture selection is unaffected', () => {

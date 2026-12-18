@@ -161,7 +161,7 @@ SELECT is((SELECT j -> 'media_metadata' FROM empty_res),
 SELECT is(
   (SELECT array_agg(k ORDER BY k) FROM empty_res, jsonb_object_keys(j) k),
   ARRAY['activity_by_version_d7', 'desktop_versions', 'generated_at', 'media_metadata', 'min_desktop_version',
-        'schema_version', 'sync_key', 'taxonomy', 'warnings', 'write_block'],
+        'save_receipts', 'schema_version', 'sync_key', 'taxonomy', 'warnings', 'write_block'],
   'top-level keys match the schema_version 1 contract');
 
 -- ---------------------------------------------------------------

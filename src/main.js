@@ -510,6 +510,10 @@ function initSyncFeedback() {
     const imageCount = Number(event?.detail?.imageCount || 0)
     setLastSyncAt()
     showToast(t('review.uploadedComplete', { count: imageCount }))
+    // Phase 2 of the creation was refused (D0 §10): uploaded with its name only.
+    if (event?.detail?.identityRefused) {
+      showToast(t(event.detail.nameKept ? 'sync.identityRefused' : 'sync.identityRefusedNoName'))
+    }
 
     if (state.currentScreen === 'finds') requestFindsRefresh()
     if (state.currentScreen === 'home') void refreshHome()
