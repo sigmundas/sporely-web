@@ -32,58 +32,79 @@ next.
 
 | Item | Repository | Reference | SHA |
 |---|---|---|---|
-| Server migrations + web + Android code | sporely-web | PR #100, branch `claude/d4-release-candidate` | code: `55267b963ea462b783cda726da1a2f990f10f3ac` |
-| Release candidate (code + contract + this runbook) | sporely-web | PR #100 head at authorization time | record here: `________` |
-| Shared contract, desktop copy | sporely-py | draft PR on branch `claude/d4a-contract` (docs only) | record here: `________` |
+| Server migrations + web + Android code (D1 + D2) | sporely-web | PR #100, branch `claude/d4-release-candidate` | code: `55267b963ea462b783cda726da1a2f990f10f3ac` |
+| **Verified candidate** (code + version 0.8.0 / 298) | sporely-web | PR #100 | `08e1f7b47550e7163165af0d6413b13fc61bb4ab` |
+| Shared contract, desktop copy | sporely-py | draft PR #127, branch `claude/d4a-contract` (docs only) | `afd66e54420417074cc0b52173e3f0dcda79d8e6` |
 | Desktop in use (unchanged) | sporely-py | tag `v1.0.1` | `07b633063d307927aa7ce64f05f1f9e2fcfff627` |
 | Web production before D4a | sporely-web | `main` | `810ed074fbdc3c7042b3b8596e75b6ce26173cd6` |
 
 The candidate is `main` + #95 (isolated DB-test runner) + #96 (D1) + #97
-(D2) + the D4a contract + this runbook + the version bump below. Every
-commit after the code SHA touches only `docs/`, except the version bump,
-which touches only the version lines of `package.json`, `package-lock.json`
-and `android/app/build.gradle`. Check before each step:
+(D2) + the D4a contract + this runbook + the version bump. The §1 evidence
+was taken at the verified candidate `08e1f7b`. Recording this runbook
+changes the branch head, so every commit after `08e1f7b` must touch only
+`docs/`. Before each step in §3, at the PR #100 head that will be used:
 
-    git diff --stat 55267b963ea462b783cda726da1a2f990f10f3ac <candidate SHA> -- . ':(exclude)docs'
+    git diff --stat 08e1f7b47550e7163165af0d6413b13fc61bb4ab HEAD -- . ':!docs'
 
-must list nothing but those three files, and their diff only the version
-lines. Any other code change after the code SHA needs the §1 evidence
-again.
+must print nothing. Any output is a STOP: that change needs the §1 evidence
+again. Between the code SHA and `08e1f7b` the only non-docs change is the
+version bump (`package.json`, `package-lock.json`,
+`android/app/build.gradle`, version lines only):
 
-New migrations, both additive, applied in this order:
+    git diff --stat 55267b963ea462b783cda726da1a2f990f10f3ac 08e1f7b47550e7163165af0d6413b13fc61bb4ab -- . ':!docs'
 
-- `20261214120000_save_observation_rpc.sql`: `observations.row_version`, the
-  `zzx_observations_row_version` trigger (`ENABLE ALWAYS`),
-  `save_observation`, `settle_save_attempt`, `get_active_taxonomy_release`,
-  receipts.
-- `20261214130000_schedule_save_receipt_image_purge.sql`: the pg_cron job
-  that purges receipt images, and its admin warnings. The three RPCs are
-  granted to `authenticated` only at the end of this migration.
+New migrations, both additive, applied in this order (SHA-256 of the files
+at `08e1f7b`, unchanged since the code SHA):
+
+- `20261214120000_save_observation_rpc.sql`
+  (`96819158904fdc838ab9682aeb561b80bc6755503ddc435571a3fe50090c180e`):
+  `observations.row_version`, the `zzx_observations_row_version` trigger
+  (`ENABLE ALWAYS`), `save_observation`, `settle_save_attempt`,
+  `get_active_taxonomy_release`, receipts.
+- `20261214130000_schedule_save_receipt_image_purge.sql`
+  (`d14831c74a00efc160fbc8777af966c9f290e7251ae09261f77e61aeb2008936`): the
+  pg_cron job that purges receipt images, and its admin warnings. The three
+  RPCs are granted to `authenticated` only at the end of this migration.
+
+Preflight query `supabase/save-observation-d4-preflight.sql`:
+`a75409b34f3e2d47810ee93e2622b1591497bc443ed3719f90e83418fffb2973`.
+
+    shasum -a 256 supabase/migrations/20261214120000_save_observation_rpc.sql \
+      supabase/migrations/20261214130000_schedule_save_receipt_image_purge.sql \
+      supabase/save-observation-d4-preflight.sql
 
 Production head checked read-only on 2026-12-17: `20261209120000`
 (`retired_key_sweep_unswept_first`), the same as sporely-web `main`. Both new
 versions are later, so no order exception is needed beyond the documented
 deferred `20260914090000`.
 
-**Version numbers (owner decision, open; required before §2).**
-`0.7.19` / versionCode 297 is released and must not be reused. Proposed:
-`0.8.0` / versionCode 298 (the save protocol changes). The bump has to be
-in the **web** deploy, not only in the Android build: the web and the apps
-report `package.json`'s version, and D5's activity check (sporely-web
-`claude/d5-enforcement`, `docs/plans/active/2026-12-17-d5-enforcement.md`,
-precondition 3) can tell D2 clients from pre-D2 clients only if D4a ships
-a new version. So, once the owner has chosen the number, a "Release vX"
-commit is added to PR #100 **before §2** (the CI and contract gate runs on
-the recorded SHA): `npm run release:version:minor` for `0.8.0` (it runs
-`npm version minor --no-git-tag-version`, which updates `package.json` and
-`package-lock.json`, then `sync-version.mjs --bump-code` for Gradle). The
-candidate SHA is recorded after it. It is not made before the owner
-chooses.
+**Version (owner decision, 2026-12-18): `0.8.0` / versionCode 298.**
+`0.7.19` / 297 is released. The bump is in the web deploy as well as the
+Android build: the web and the apps report `package.json`'s version, and
+D5's activity check (sporely-web `claude/d5-enforcement`,
+`docs/plans/active/2026-12-17-d5-enforcement.md`, precondition 3) can tell
+D2 clients from pre-D2 clients only by it. It was made with
+`npm run release:version:minor` (`npm version minor --no-git-tag-version`,
+then `sync-version.mjs --bump-code`) in commit `08e1f7b`. No tag is pushed
+before §3.4.
 
-## 1. Release-candidate evidence (recorded 2026-12-17, before §2)
+## 1. Release-candidate evidence
 
 All runs on the isolated test stack (`sporely-web-dbtest`, ports
-55320–55330) or offline. None touched production.
+55320–55330) or offline. None touched production. First recorded at the code
+SHA on 2026-12-17; **rerun at the verified candidate `08e1f7b` on
+2026-12-18** (the final evidence for §2):
+
+- [x] `node --test src/` at `08e1f7b`: 1627 passed, 0 failed.
+- [x] `npm run test:db` at `08e1f7b`: 110 passed, 0 failed, 4 known
+      failures that predate D1, 0 known failures passed unexpectedly
+      (the same result as at the code SHA).
+- [x] D4a wire check at `08e1f7b`, against desktop `v1.0.1`
+      (`07b6330`): all 11 scenarios (C1–C7b, R1–R3) PASS as described
+      below; the guard refused all five self-test targets and recorded no
+      request outside its self-test.
+
+The 2026-12-17 runs at the code SHA:
 
 - [x] `node --test src/` at the code SHA: 1627 passed, 0 failed.
 - [x] `npm run test:db` at the code SHA (pgTAP, SQL and shell tests,
@@ -129,9 +150,15 @@ All runs on the isolated test stack (`sporely-web-dbtest`, ports
       Harness: the session scratchpad `wirecheck/harness_d4a.py` and
       `run_d4a.sh` (not committed; they import the desktop from a
       `v1.0.1` checkout).
-- [ ] CI green on PR #100 at the candidate SHA (`gh pr checks 100`).
-- [ ] The contract file is byte-identical in the sporely-web candidate and
-      the sporely-py `claude/d4a-contract` head (`cmp` of the two files).
+- [x] CI green on PR #100 at `08e1f7b` (2026-12-18): Node tests, CodeQL
+      (actions, javascript-typescript, python) and the Cloudflare Pages
+      preview all passed. Check again at the head used for §3
+      (`gh pr checks 100`).
+- [x] The contract file `docs/supabase-sync-contract.md` is byte-identical
+      in the sporely-web candidate and the sporely-py `claude/d4a-contract`
+      head `afd66e5` (`cmp`, 2026-12-18). Recheck at the heads used for §3.
+- [x] CI green on sporely-py PR #127 at `afd66e5`: both Python test jobs
+      and CodeQL passed.
 
 Not run, by design: the desktop D3 wire check (no D3 desktop ships in D4a).
 
