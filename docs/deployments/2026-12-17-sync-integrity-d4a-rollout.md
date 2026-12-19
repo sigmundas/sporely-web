@@ -52,7 +52,7 @@ must print `ancestor-ok` and then nothing. Any other output is a STOP: that
 change needs the §1 evidence again. Record the head each step uses (the
 tested base stays `08e1f7b`):
 
-    PR #100 head at 3.2: ________  at 3.3 (merged): ________ Between the code SHA and `08e1f7b` the only non-docs change is the
+    PR #100 head at 3.2: `782af95`  at 3.3 (merged): ________ Between the code SHA and `08e1f7b` the only non-docs change is the
 version bump (`package.json`, `package-lock.json`,
 `android/app/build.gradle`, version lines only):
 
@@ -241,6 +241,12 @@ Not run, by design: the desktop D3 wire check (no D3 desktop ships in D4a).
    (Cloudflare Workers Builds), which is a production change of its own.
 
        Daily backup retention: ________  PITR: ________
+
+   Recorded 2026-12-19: the organization is on the Supabase **Free** plan.
+   Checkpoints 1 and 2 (§3.1) are the backups this rollout relies on. The
+   privacy paragraph (sporely-landing PR #15) names the owner's own backups,
+   deleted at most 90 days after they are taken, and any provider backups
+   under the provider's retention, instead of a number.
 
 11. **Cloudflare:** the web project's production branch is `main`. Record
     the currently deployed production build (deployment id and commit); it
@@ -526,6 +532,52 @@ first stays installed with the three RPCs granted to no client (old
 clients keep working). Record `supabase migration list` and the error, and
 do not retry without a new `check` and a new authorization for the
 remaining version.
+
+### 3.2a Execution record (authorizations 1 and 2)
+
+**3.1 (2026-12-18).** Photo backup on the owner's external disk verified
+(12,421 files, checksum diff empty). Checkpoints 1 and 2 taken and verified
+(SHA256SUMS ok, desktop copies `integrity_check` ok, no pending deletions).
+Deviation: the final desktop sync ran with the **main build `c46cee9`**
+(sporely-py PR #124 merged), not v1.0.1. That build migrated the owner's real
+desktop database to the B2 sync-state tables, wrote 4 observations, 32
+measurements and photo metadata patches, and left 37 observations dirty with
+an identity-only local difference (same genus and species on both sides;
+mostly a local `sporely_v2` against a cloud `external_unresolved` with the
+same NorTaxa id). They are held unsent. Three errors were benign (photos
+deleted in the cloud are not resurrected; a local tombstone skips one cloud
+photo). Consequence: v1.0.1 has not been tested against the B2-migrated
+real database. The real desktop stays closed until the owner decides which
+build it uses before the desktop release (authorization 3).
+
+**3.2 (2026-12-18/19).** Preflight re-run immediately before the push (all
+§2 checks held; no `row_version`, no D1 functions; one cron job). `check`:
+the dry run pushed exactly `20261214120000, 20261214130000`. Both applied;
+`post-verify` matched the tree; the tree was removed. Post-apply checks all
+held (809 rows, 0 null `row_version`; trigger order; grants
+authenticated-only; cron job active; `TRIGGER` revoked on the mosaic
+table). The purge job `observation-save-receipt-image-purge` succeeded on
+every run (first 15:41 UTC; 16 runs by 2026-12-19 07:36, 0 failures).
+
+Smoke tests (2026-12-19), on the owner's second account (6 observations),
+not the real account:
+- released web: an edit on app.sporely.no saved; `row_version` advanced;
+- desktop **main build `c46cee9`** in a fresh test profile (the build the
+  owner's database now matches; v1.0.1 was not used, see 3.1): full pull,
+  then a sync that wrote no observation, then a photo-metadata edit that
+  saved (`row_version` 1 → 2) and a second sync that sent nothing. One
+  wart: the second sync resent soft deletes for two photos already deleted
+  in October; `deleted_at` was unchanged;
+- RPC sequence (updated, its replay, stale conflict that changes nothing,
+  no_change, its replay, exact restore): all passed. Password sign-in from a
+  script is refused by the auth captcha, so it ran in the browser console of
+  the signed-in web app with the page's own session (no password handled).
+  Three receipts recorded.
+
+Logs: no 5xx, no Postgres errors, no trigger errors, no cron failures. The
+4xx seen were token-refresh 400s and image-list 401s from a `python-requests`
+client between 22:00 and 00:00 UTC (no observation writes), the captcha
+refusal, and one missing avatar.
 
 ### 3.3 Web deploy (authorization 3)
 
