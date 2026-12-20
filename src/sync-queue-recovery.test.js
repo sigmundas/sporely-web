@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import vm from 'node:vm'
 import { getVariantPath, imageExtensionForMimeType, buildObservationImageStoragePath, buildObservationImageRowPayload } from './images.js'
 import { classifyQueueSyncError } from './sync-queue.js'
+import { buildCreateMarker } from './queue-create.js'
 import { normalizeIngestMethod } from './observation-shapes.js'
 import * as syncKeyModule from './sync-key.js'
 import { toCloudVisibility } from './visibility.js'
@@ -26,7 +27,7 @@ const functions = [
   '_persistPreparedQueuedImage', '_queuedImageReservation', '_fetchRemoteObservationState',
   '_finalizeSyncedQueueItem', '_runSyncQueue',
   '_needsQueuedSyncKeys', '_withQueuedSyncKeys', '_ensureQueuedSyncKeys', 'shouldAttemptRemoteRecovery',
-  'pickRecoveredRemoteObservationId', '_findRemoteObservationForQueueItem', '_adoptObservationBySyncKey',
+  'pickRecoveredRemoteObservationId', '_findRemoteObservationForQueueItem', '_freezeCreateMarker',
   '_verifyMissingQueuedReservation', '_fieldsWrittenAfterInsert',
 ].map(functionSource).join('\n')
 
@@ -58,6 +59,8 @@ function fixture({ count = 1, thumb = true, savedId = true, unprepared = false, 
     const context = vm.createContext({
       Blob, ArrayBuffer, Uint8Array, crypto, console: { info: noop, warn: noop, error: noop },
       ...syncKeyModule, buildObservationImageRowPayload, toCloudVisibility, normalizeObservationGeography, sanitizeQueuedLocationProvenance,
+      // These items have no identity to write: a one-phase create marker.
+      buildCreateMarker,
       isBlob: value => value instanceof Blob,
       normalizeIngestMethod,
       getVariantPath, imageExtensionForMimeType, buildObservationImageStoragePath, classifyQueueSyncError,

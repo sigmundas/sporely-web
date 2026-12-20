@@ -241,13 +241,23 @@ function recordSupabase() {
     }
     return chain
   }
-  supabase.rpc = async () => ({ data: { status: 'ok', contributions: [] }, error: null })
+  // Sync-integrity D2: a detail save is one save_observation call; its
+  // p_changes are recorded as the observation write.
+  supabase.rpc = async (name, args) => {
+    if (name === 'save_observation') {
+      writes.push({ table: 'observations', patch: args.p_changes })
+      // Stop the save here, as the old recorder's failing PATCH did: these
+      // tests end at the write.
+      return { data: null, error: { code: 'P0001', message: 'stop here' }, status: 400 }
+    }
+    return { data: { status: 'ok', contributions: [] }, error: null }
+  }
   return { writes, restore: () => { supabase.from = original; supabase.rpc = originalRpc } }
 }
 
 test('find detail save: Cancel writes nothing and restores the controls', async () => {
   state.user = { id: 'owner-1' }
-  const obs = { id: 5, user_id: 'owner-1', visibility: 'public', is_draft: true, location_precision: 'fuzzed' }
+  const obs = { id: 5, user_id: 'owner-1', row_version: 1, visibility: 'public', is_draft: true, location_precision: 'fuzzed' }
   const dom = detailDom({ draft: false, visibility: 'public', obscured: false })
   const db = recordSupabase()
   const dialog = dialogRecorder(false)
@@ -267,7 +277,7 @@ test('find detail save: Publish proceeds to the write; already-public save shows
   const db = recordSupabase()
   const dialog = dialogRecorder(true)
   let dom = detailDom({ draft: false, visibility: 'public', obscured: false })
-  __setDetailPublishTestState({ obs: { id: 6, user_id: 'owner-1', visibility: 'private', is_draft: false, location_precision: 'exact' }, publishNoticeOptions: { showDialog: dialog.showDialog } })
+  __setDetailPublishTestState({ obs: { id: 6, user_id: 'owner-1', row_version: 1, visibility: 'private', is_draft: false, location_precision: 'exact' }, publishNoticeOptions: { showDialog: dialog.showDialog } })
   try {
     await __saveDetailForTests()
     assert.equal(dialog.calls.length, 1)
@@ -275,7 +285,7 @@ test('find detail save: Publish proceeds to the write; already-public save shows
     assert.equal(db.writes.filter(w => w.table === 'observations').length, 1)
     dom.restore()
     dom = detailDom({ draft: false, visibility: 'public', obscured: false })
-    __setDetailPublishTestState({ obs: { id: 7, user_id: 'owner-1', visibility: 'public', is_draft: false, location_precision: 'exact' }, publishNoticeOptions: { showDialog: dialog.showDialog } })
+    __setDetailPublishTestState({ obs: { id: 7, user_id: 'owner-1', row_version: 1, visibility: 'public', is_draft: false, location_precision: 'exact' }, publishNoticeOptions: { showDialog: dialog.showDialog } })
     await __saveDetailForTests()
     assert.equal(dialog.calls.length, 1, 'already public, stays public')
   } finally { dom.restore(); db.restore(); __setDetailPublishTestState() }
@@ -419,7 +429,7 @@ test('edit notes on a hidden public observation keeps hidden and shows no notice
   // the screen shows a hidden observation as obscured (checked)
   const dom = detailDom({ draft: false, visibility: 'public', obscured: true })
   dom.byId['detail-notes'].value = 'new note'
-  __setDetailPublishTestState({ obs: { id: 8, user_id: 'owner-1', visibility: 'public', is_draft: false, location_precision: 'hidden' }, publishNoticeOptions: { showDialog: dialog.showDialog } })
+  __setDetailPublishTestState({ obs: { id: 8, user_id: 'owner-1', row_version: 1, visibility: 'public', is_draft: false, location_precision: 'hidden' }, publishNoticeOptions: { showDialog: dialog.showDialog } })
   try {
     await __saveDetailForTests()
     assert.equal(dialog.calls.length, 0)
@@ -436,7 +446,7 @@ test('find detail: unchecking obscured on a fuzzed public observation shows the 
   const db = recordSupabase()
   const dialog = dialogRecorder(false)
   const dom = detailDom({ draft: false, visibility: 'public', obscured: false })
-  __setDetailPublishTestState({ obs: { id: 9, user_id: 'owner-1', visibility: 'public', is_draft: false, location_precision: 'fuzzed' }, publishNoticeOptions: { showDialog: dialog.showDialog } })
+  __setDetailPublishTestState({ obs: { id: 9, user_id: 'owner-1', row_version: 1, visibility: 'public', is_draft: false, location_precision: 'fuzzed' }, publishNoticeOptions: { showDialog: dialog.showDialog } })
   try {
     await __saveDetailForTests()
     assert.equal(dialog.calls.length, 1)

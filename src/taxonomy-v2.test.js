@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { identityForSave } from './save-observation.js'
 import assert from 'node:assert/strict'
 
 import {
@@ -10,7 +11,6 @@ import {
   externalTaxonomySelectionForCandidate,
   normalizeTaxonomyV2Result,
   parsePrefixedExternalId,
-  persistObservationTaxonomySelection,
   resolveExternalTaxonomySelection,
   searchTaxaV2,
   takeQueuedTaxonomySelection,
@@ -265,20 +265,6 @@ test('resolution binds only on a single unambiguous match', async () => {
   )
 })
 
-test('an unresolved external identity is never sent to the selected-taxon RPC', async () => {
-  const calls = []
-  const client = { rpc: async (name, args) => { calls.push({ name, args }); return { error: null } } }
-  const selection = externalTaxonomySelectionForCandidate({ taxonId: 'NBIC:53482' })
-
-  // Not sent at all — not even as null, which would clear an existing cloud
-  // selection on the strength of a failed resolution.
-  assert.equal(
-    await persistObservationTaxonomySelection(321, selection, { supabaseClient: client }),
-    false,
-  )
-  assert.deepEqual(calls, [])
-})
-
 test('identity provenance columns describe resolved and unresolved selections', () => {
   const external = externalTaxonomySelectionForCandidate({ taxonId: 'NBIC:53482' })
   assert.deepEqual(taxonIdentityPatchForSelection(external), {
@@ -341,13 +327,6 @@ test('a preserved external identity round-trips through save and reload', () => 
   }), null)
 })
 
-test('persistence uses only the narrow taxonomy selection RPC', async () => {
-  const calls = []
-  const client = { rpc: async (name, args) => { calls.push({ name, args }); return { error: null } } }
-  await persistObservationTaxonomySelection(123, { capability: TAXONOMY_IDENTITY_CAPABILITY, sporelyTaxonId: '167' }, { supabaseClient: client })
-  assert.deepEqual(calls, [{ name: 'set_observation_selected_taxon_v2', args: { p_observation_id: 123, p_sporely_taxon_id: '167' } }])
-})
-
 test('the ordinary Save path preserves a clicked provider candidate', async () => {
   // Taxonomy-v2 closeout Stage 2 Part B, finding 3. The detail screen's AI
   // result click used to build `selectedTaxon` WITHOUT the provider's
@@ -373,14 +352,10 @@ test('the ordinary Save path preserves a clicked provider candidate', async () =
   assert.equal(selection.externalId, '53482')
   assert.equal(selection.rawExternalId, 'NBIC:53482')
 
-  // And that selection is never sent to the guarded RPC as null.
-  const calls = []
-  const client = { rpc: async (name, args) => { calls.push({ name, args }); return { error: null } } }
-  assert.equal(
-    await persistObservationTaxonomySelection(917, selection, { supabaseClient: client }),
-    false,
-  )
-  assert.deepEqual(calls, [])
+  // And it is saved as the provider tuple, never as a cleared identity.
+  const identity = identityForSave({ columns: taxonIdentityPatchForSelection(selection), names: selectedTaxon })
+  assert.equal(identity.action, 'set_external_unresolved')
+  assert.equal(identity.provider.external_id, '53482')
 
   // Save then reload round-trips the tuple.
   const row = {
