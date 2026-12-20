@@ -638,7 +638,9 @@ fix forward and the web rollback in §4 (which has a cost).
   profile (main build `c46cee9`) pulled the web edits without writing in
   that sync, then pushed the owner's desktop edit (observation PATCH,
   `set_observation_identification_v2`, one photo-metadata PATCH), which the
-  web showed after a reload. The desktop's pull marked that observation
+  web showed after a reload. The owner confirmed the identification change
+  (to the genus *Amanita*) was the desktop edit, so no web value was
+  overwritten. The desktop's pull marked that observation
   dirty for a local-only `species_guess` difference; nothing was sent for
   it in that sync and the cloud `species_guess` stayed empty.
 - Logs from the deploy on: every `save_observation` answered 200; no 5xx,
