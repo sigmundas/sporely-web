@@ -25,19 +25,31 @@ runs it. Nothing in this document has been run against production.
 | Tested revision (merge of `main` 9fac586 into the branch) | | `ff87312` (full SHA: `git rev-parse ff87312`) |
 | Last commit that changed the migration | | `784da585153d4c95ecab4b5ce29b0a65b5fc3c0f` |
 | Migration file | `supabase/migrations/20261218120000_child_row_version.sql` | SHA-256 `c5098bef1fc28038a9a73ce782eb85290f39da45e25e2ea5e39b1c52e72bd2ff`, git blob `986cfe7b0a2c1cc8847bff9735829a80aeb24277` |
-| Preflight query | `supabase/child-row-version-d6-preflight.sql` | SHA-256 `0e11aefabf8f976201d3d5639e0fb477413c6c2ff6313c673d146ae5d2a28011` |
-| Post-apply query | `supabase/child-row-version-d6-postcheck.sql` | SHA-256 `d00001094df760a969572bbcda058629e00585741a05b90b66af73ba4cf525f4` |
+| Preflight query | `supabase/child-row-version-d6-preflight.sql` | SHA-256 `8e3ac1ea008b5bd7fb25420165a18af961819ad989bef385271de050812618e2` |
+| Post-apply query | `supabase/child-row-version-d6-postcheck.sql` | SHA-256 `284bb08c4e5393179bf8f112ffd3b5969ba69828c722f61dd2d86b7c3ecf6488` |
+| Deploy helper fix (exit status of live CLI commands) | `scripts/supabase-deploy-tree.mjs` | commit `6d0db2c` |
 | Production before D6 (D4a) | sporely-web `main` | `9fac586` (web 0.8.0), migrations up to `20261214130000` |
 | Desktop in use | sporely-py | `v1.0.1` (`07b6330`) and main build `c46cee9` |
 
-At the PR #101 head used for §3, all of these must hold (any output other
-than the three `-ok` lines is a STOP):
+At the PR #101 head used for §3, run this from the sporely-web checkout.
+Every check stops the block on its own; the last line must be
+`candidate-ok`. Anything else is a STOP:
 
     ( set -euo pipefail
-      git merge-base --is-ancestor ff87312 HEAD && echo ancestor-ok
-      git diff --exit-code ff87312 HEAD -- supabase/migrations supabase/tests scripts && echo unchanged-ok
-      echo "c5098bef1fc28038a9a73ce782eb85290f39da45e25e2ea5e39b1c52e72bd2ff  supabase/migrations/20261218120000_child_row_version.sql" \
-        | shasum -a 256 -c - && echo sha-ok )
+      git merge-base --is-ancestor ff87312 HEAD
+      git diff --quiet ff87312 HEAD -- supabase/migrations supabase/tests
+      git diff --quiet 6d0db2c HEAD -- scripts
+      shasum -a 256 -c - <<'EOF'
+    c5098bef1fc28038a9a73ce782eb85290f39da45e25e2ea5e39b1c52e72bd2ff  supabase/migrations/20261218120000_child_row_version.sql
+    8e3ac1ea008b5bd7fb25420165a18af961819ad989bef385271de050812618e2  supabase/child-row-version-d6-preflight.sql
+    284bb08c4e5393179bf8f112ffd3b5969ba69828c722f61dd2d86b7c3ecf6488  supabase/child-row-version-d6-postcheck.sql
+    EOF
+      echo candidate-ok )
+
+(`shasum -c` prints one `OK` line per file before `candidate-ok`.) The
+migration and the tests are unchanged since the tested revision `ff87312`;
+the only later non-docs changes are the two check queries and the deploy
+helper fix, verified in §1.
 
 Record the head used: `PR #101 head at §3: ________`
 
@@ -129,7 +141,15 @@ three-layer guard (requests, adapter, socket) that refuses every host but
       fingerprint. Both are covered in §4.
 - [x] **The preflight and post-apply queries** run on the stack at the D4a
       head and after the local push give exactly the expected values in
-      their headers.
+      their headers (rechecked after the Codex fixes: the policy digest,
+      the per-trigger check, the RPC probe on an existing observation).
+- [x] **Deploy helper** (`6d0db2c`): `check` and `post-verify` now refuse
+      when a live CLI command exits non-zero, whatever it printed;
+      `scripts/supabase-deploy-tree.test.mjs` 20/20.
+- [x] **Codex challenge** (gpt-6.2-astra, read-only, `9fac586...e02744d`):
+      13 findings, each verified; the fixes to this runbook, the two
+      queries and the helper are in this revision. Open items for the owner
+      are in §6.
 
 Harnesses (session scratchpad, not committed):
 `r0/harness_desktop.py`, `r0/harness_clients.py`, `r0/reset_d6.sh`,
@@ -152,12 +172,24 @@ Harnesses (session scratchpad, not committed):
    Expected: `read_only = on`, `latest_migration = 20261214130000`,
    `d4a_installed = t`,
    `save_observation_fingerprint = 8119b721c6e4f65fa65b91e9f79be40a`,
-   `d6_absent = t`, and the two trigger lists exactly as in the file's
-   header. A different fingerprint or trigger list means production is not
-   the tested D4a state: STOP and compare with the same query on the local
-   stack reset to `20261214130000`. Record the two row estimates. If
-   `open_transactions_over_5s` is not 0, look at `pg_stat_activity` and wait
-   for a quiet moment.
+   `d6_absent = t`, the two trigger lists exactly as in the file's header,
+   `child_read_security_ok = t` and
+   `child_policies_md5 = d61093c133e585897a112a71c546b954` (the RPC runs as
+   its owner and returns whole rows; this proves the owner could read them
+   directly, as the pgTAP parity block does on the stack). A different
+   value means production is not the tested D4a state: STOP and compare
+   with the same query on the local stack reset to `20261214130000`.
+   Record the two row estimates. If `open_transactions_over_5s` or
+   `sessions_locking_child_tables` is not 0, look at `pg_stat_activity` and
+   `pg_locks` and wait for a quiet moment.
+
+   **Credentials.** As in the D4a runbook: `$PROD_URL` is read with
+   `read -rs`, never typed on a command line, written to a file or shown.
+   Run `set +x` first. `psql "$PROD_URL"` and `supabase db dump --db-url`
+   still put the URI in their process arguments while they run, visible to
+   other processes of the same macOS user: run them on the owner's own
+   machine with nothing else untrusted running, and `unset PROD_URL` when
+   done.
 5. **Quiet window.** The owner quits the desktop (real and test profiles)
    and closes app.sporely.no tabs for the few minutes of §3.2; other users
    cannot be paused and need not be (§3.2 explains the 5 s bound).
@@ -167,7 +199,8 @@ Harnesses (session scratchpad, not committed):
 7. **The owner has authorized §3 in this conversation**, after reading the
    exact operation: the checkpoint, the push of exactly
    `20261218120000`, the post-apply queries and the smoke-test writes on the
-   second test account. Nothing in §3 runs before it.
+   second test account, and has decided §6.1 (the inventory RPC size).
+   Nothing in §3 runs before it.
 
 ## 3. Procedure (one authorization)
 
@@ -177,11 +210,12 @@ As the D4a runbook §3.1.1 (folder, `umask 077`, `$PROD_URL` pattern check,
 `supabase db dump --db-url` three times, `migrations.csv`, `SHA256SUMS`,
 `dump-ok`), into a new folder `"$HOME/SporelyBackups/d6-<UTC time>/cp"`.
 No desktop copy and no final desktop sync are needed: the migration changes
-no desktop data. Keep the folder until the desktop release after D6 is
-verified, at least 30 days; it holds personal data; never copy it to
-cloud storage.
+no desktop data. It holds personal data (and save receipts): never copy it
+to cloud storage. Keep it at least 30 days and **delete it no later than 90
+days after it was taken** (the published privacy commitment for the
+owner's backups), even if the desktop release is later.
 
-    Checkpoint: time (UTC) ________ sizes ________ SHA-256 ________
+    Checkpoint: time (UTC) ________ sizes ________ SHA-256 ________ delete by ________
 
 ### 3.2 The migration (production write)
 
@@ -204,17 +238,31 @@ cloud storage.
    `apply_migration`.
 
    **Lock.** Each `ADD COLUMN` takes `ACCESS EXCLUSIVE` on its table until
-   the commit; the migration sets `lock_timeout = 5s`. If a long query holds
-   either table, the push fails with `55P03 … lock timeout` after at most
-   5 s per lock, changes nothing and records no version (shown in §1). While
-   it waits, new reads and writes of `observation_images` (and of
-   `spore_measurements` once its lock is requested) queue behind it: at
-   most about 5 s of stalled photo and measurement requests per attempt.
-   Clients retry. On `55P03`: confirm with `supabase migration list` that
-   `20261218120000` is not listed and with the preflight that `d6_absent =
-   t`, wait for a quiet moment, then retry from step 3 (a new `prepare` and
-   `check`; the authorization covers a retry of the same operation). Two
-   failed attempts: STOP and look at `pg_stat_activity` with the owner.
+   the commit; the migration sets `lock_timeout = 5s` per lock. The two
+   waits add up: photo requests can queue for up to about 5 s while the
+   image lock is requested, and then for up to about 5 s more while the
+   migration holds it and waits for the measurement lock, so **up to about
+   10 s** of stalled photo requests (and about 5 s of measurement requests)
+   per attempt, plus the DDL itself (0.3 s on the stack). If either wait
+   runs out, the push fails with `55P03 … lock timeout`, changes nothing and
+   records no version (shown in §1). Clients retry their requests.
+
+   **A failed or uncertain push.** Keep the deploy tree (a new `prepare` at
+   the same SHA refuses while it exists). Reconcile, read-only:
+   - `supabase migration list --linked` in the tree: `20261218120000` in
+     the **Remote** column or not (it is always in the Local column);
+   - the preflight: `d6_absent`;
+   - the postcheck, if the version is on Remote.
+
+   Then: Remote empty and `d6_absent = t` (a clean failure, e.g. `55P03`):
+   wait for a quiet moment, run `check` in the same tree again, and push
+   again (the authorization covers a retry of the same operation). Remote
+   lists it and the postcheck passes (the connection was lost around the
+   commit): continue with `post-verify` and step 4. Anything mixed (the
+   version without the objects, or objects without the version): STOP,
+   keep the tree and the output, and resolve it with the owner; never
+   `migration repair`. Two failed attempts: STOP and look at
+   `pg_stat_activity` and `pg_locks` with the owner.
 
    **Role.** The migration refuses to run as anything but `postgres`
    (`apply this migration as postgres, not …`): STOP, nothing applied.
@@ -229,17 +277,15 @@ cloud storage.
    `trigger_functions_private = t`,
    `save_observation_fingerprint = 066774961b630e2f89bdd6ba1c7ea823`,
    `inventory_without_user_is_null = t`.
-5. **PostgREST schema cache** (read-only, the public publishable key; no
-   user data is returned to `anon`):
-
-       curl -s -o /dev/null -w '%{http_code}\n' \
-         "https://zkpjklzfwzefhjluvhfw.supabase.co/rest/v1/observation_images?select=id,row_version&limit=1" \
-         -H "apikey: sb_publishable_nZrERVFN3WR4Aqn2yggc7Q_siAG1TCV"
-
-   Expected `200` (before the push this answers `400`). If it still answers
-   `400` a minute after the push, the cache did not reload: the remedy is
+5. **PostgREST schema cache.** `anon` holds no privilege on the child
+   tables (20260803120000), so the probe runs with the signed-in test
+   account, as the first block of §3.3: `row_version` selected on both
+   tables with `limit(0)` returns no error, and the RPC answers. An error
+   with code `PGRST204`, `PGRST202` or `42703` a minute after the push means
+   the cache did not reload; any other error code is a different problem
+   (STOP and read it). The remedy for a stale cache is
    `NOTIFY pgrst, 'reload schema'` as `postgres`, a production command that
-   needs its own approval. No released client reads the column, so this is
+   needs its own approval. No released client reads the column, so it is
    not urgent; record it.
 
 ### 3.3 Smoke tests (production writes on the second test account only)
@@ -248,26 +294,50 @@ Password sign-in from a script is refused by the auth captcha. Run these in
 the browser console of app.sporely.no, signed in to the owner's **second
 test account** (never the real account), with the page's own client and
 session; no password or token is copied anywhere. Pick an observation of
-that account with at least one photo (`OBS`), and note the photo id
-(`IMG`).
+that account with at least one photo (`OBS`), note the photo id (`IMG`),
+and copy the test account's user id (`TEST_UID`) from the dashboard
+(Authentication → Users) beforehand. The block refuses to write unless the
+page is signed in to that account, stops at the first error or unexpected
+answer, writes only with the version it expects, and restores the caption
+only if nobody else changed the photo meanwhile. Paste it as a whole:
 
-    const sb = globalThis.__sporelySupabaseClient__
-    const uid = (await sb.auth.getUser()).data.user.id
-    // 1. Reads: the column is served, the RPC answers.
-    await sb.from('observation_images').select('id,row_version').eq('observation_id', OBS)
-    await sb.rpc('get_observation_child_inventory', { p_observation_id: OBS })      // complete: true, rows carry row_version
-    await sb.rpc('get_observation_child_inventory', { p_observation_id: -1 })       // data: null
-    // 2. A released-client write moves the version by one; an identical one does not.
-    const { data: [before] } = await sb.from('observation_images').select('notes,row_version').eq('id', IMG)
-    await sb.from('observation_images').update({ notes: (before.notes || '') + ' d6' }).eq('id', IMG).eq('user_id', uid)
-    await sb.from('observation_images').select('row_version').eq('id', IMG)          // before.row_version + 1
-    await sb.from('observation_images').update({ notes: (before.notes || '') + ' d6' }).eq('id', IMG).eq('user_id', uid)
-    await sb.from('observation_images').select('row_version').eq('id', IMG)          // unchanged
-    // 3. A version-conditional PATCH at a stale version updates nothing.
-    await sb.from('observation_images').update({ notes: 'stale' }).eq('id', IMG).eq('user_id', uid)
-      .eq('row_version', before.row_version).select('id')                           // data: []
-    // 4. Restore the caption (one more version step).
-    await sb.from('observation_images').update({ notes: before.notes }).eq('id', IMG).eq('user_id', uid)
+    await (async () => {
+      const OBS = 0, IMG = 0, TEST_UID = '00000000-0000-0000-0000-000000000000'   // fill in
+      const sb = globalThis.__sporelySupabaseClient__
+      const must = (cond, what) => { if (!cond) throw new Error('STOP: ' + what) }
+      const ok = (r, what) => { must(!r.error, what + ': ' + JSON.stringify(r.error)); return r.data }
+      const uid = ok(await sb.auth.getUser(), 'getUser').user.id
+      must(uid === TEST_UID, 'signed in to another account')
+      // 1. Reads: the column is served on both tables, the RPC answers.
+      ok(await sb.from('observation_images').select('id,row_version').limit(0), 'images row_version')
+      ok(await sb.from('spore_measurements').select('id,row_version').limit(0), 'measurements row_version')
+      const inv = ok(await sb.rpc('get_observation_child_inventory', { p_observation_id: OBS }), 'inventory')
+      must(inv && inv.complete === true && inv.images.every(i => Number.isInteger(i.row_version)), 'inventory complete with versions')
+      must(ok(await sb.rpc('get_observation_child_inventory', { p_observation_id: -1 }), 'inventory -1') === null, 'unknown id: null')
+      // 2. A released-client write moves the version by one; an identical one does not.
+      const [b] = ok(await sb.from('observation_images').select('notes,row_version,user_id').eq('id', IMG), 'read')
+      must(b && b.user_id === TEST_UID, 'IMG is not the test account\'s photo')
+      const edited = (b.notes || '') + ' d6'
+      let rows = ok(await sb.from('observation_images').update({ notes: edited }).eq('id', IMG).eq('user_id', TEST_UID)
+        .eq('row_version', b.row_version).select('row_version'), 'edit')
+      must(rows.length === 1 && rows[0].row_version === b.row_version + 1, 'edit moved the version by one')
+      rows = ok(await sb.from('observation_images').update({ notes: edited }).eq('id', IMG).eq('user_id', TEST_UID)
+        .select('row_version'), 'identical edit')
+      must(rows.length === 1 && rows[0].row_version === b.row_version + 1, 'identical edit kept the version')
+      // 3. A version-conditional PATCH at a stale version updates nothing.
+      rows = ok(await sb.from('observation_images').update({ notes: 'stale' }).eq('id', IMG).eq('user_id', TEST_UID)
+        .eq('row_version', b.row_version).select('id'), 'stale')
+      must(rows.length === 0, 'stale version updated nothing')
+      // 4. Restore the caption, only at the version this block left.
+      rows = ok(await sb.from('observation_images').update({ notes: b.notes }).eq('id', IMG).eq('user_id', TEST_UID)
+        .eq('row_version', b.row_version + 1).select('row_version'), 'restore')
+      must(rows.length === 1, 'restore (0 rows: someone changed the photo meanwhile; restore it by hand)')
+      return 'smoke-ok, version ' + b.row_version + ' -> ' + rows[0].row_version
+    })()
+
+Expected: `smoke-ok, version N -> N+2`. A `STOP:` error is a stop
+condition; an error code `PGRST204`, `PGRST202` or `42703` in step 1 is
+the stale schema cache of §3.2.5.
 
 Then:
 - **web 0.8.0 UI**: on the same account, change a photo crop in the detail
@@ -318,18 +388,22 @@ so `ADD COLUMN` is a catalog change regardless of table size.
 a stale cache harms nobody; the redesigned desktop (not released) treats a
 missing column as "cloud not ready" (redesign R1).
 
-**Restore resets versions.** A logical reload (dump and restore, or any
-re-insert) restarts every child at version 1: the trigger is `ENABLE
-ALWAYS`, so even a replica-mode restore cannot carry old versions. A
-desktop baseline at version N then sees a mismatch and re-reads, which is
-safe, but "version unchanged proves not landed" assumes one uninterrupted
-row history: **after any restore, every option-B desktop rebaselines**
-(stated limit, migration header). A physical restore (Supabase backup or
-PITR) keeps the values. A restore or repair that runs `DISABLE/ENABLE
-TRIGGER USER` (or `ALL`) leaves the triggers `ENABLE` instead of `ENABLE
-ALWAYS`: after any restore or trigger repair, run the post-apply query; a
-`triggers_always = f` or a changed fingerprint needs a reviewed fix
-(`ALTER TABLE … ENABLE ALWAYS TRIGGER …` as a new migration). Never restore a
+**Restore changes versions.** A data reload into tables whose trigger is
+already installed (a data-only restore, any re-insert) restarts every child
+at version 1: the trigger is `ENABLE ALWAYS`, so even replica mode cannot
+carry old versions (shown in §1). A schema-and-data restore that creates the
+triggers after loading the data keeps the dumped versions, and a physical
+restore (Supabase backup or PITR) rewinds them to that point in time. Either
+way a version an option-B desktop holds can reappear on different content
+(a desktop holding version 1, or a rewound counter), so "version unchanged"
+proves nothing across a restore. **After any restore, every option-B
+desktop must rebaseline before it writes again**; how that is enforced for
+offline profiles is an open design item for the desktop release (§6). A
+restore or repair that runs `DISABLE/ENABLE TRIGGER USER` (or `ALL`)
+leaves the triggers `ENABLE` instead of `ENABLE ALWAYS`, and edits made
+while a trigger was disabled never moved a version: after any restore or
+trigger repair, run the post-apply query; `triggers_always = f` or a
+changed fingerprint needs a reviewed fix (a new migration). Never restore a
 pre-D6 database over production once an option-B desktop is released.
 
 **Fix forward first.** A defect is fixed by a new, reviewed, additive
@@ -360,3 +434,42 @@ Seven days with no errors from the version triggers, no `55P03` outside
 the deploy, no `terminated by signal`, and no child write failures from any
 client on the owner's accounts. Then R0 is done and option-B desktop
 stages may be released (each with its own runbook).
+
+## 6. Open items for the owner (from the Codex challenge)
+
+None of these blocks the R0 deploy of the tested migration by itself; the
+first is a decision before it, the others before the option-B desktop
+release.
+
+1. **Inventory RPC size (decide before §3).** The RPC is granted to
+   `authenticated` as soon as the migration lands and builds one JSONB
+   value of whole rows: up to 2 000 photo rows and 20 000 measurement rows,
+   with unbounded text fields (notes), in one backend. PostgREST's direct
+   reads are capped by the project's API max rows setting (Supabase's
+   default is 1 000; check Settings → API); this scalar value is not. A signed-in user
+   who builds a huge observation can make the server build a very large
+   value, repeatedly. No released client calls it. Options: (a) deploy as
+   tested and add a byte budget (`pg_column_size` over the candidate rows,
+   answered as `complete: false, reason: "too_large"`) in a follow-up
+   migration before the desktop starts calling it; (b) add the budget to
+   this migration now, which changes the tested revision and needs pgTAP and
+   the wire checks again; (c) deploy without the `EXECUTE` grant and grant
+   it with the budget later. Recommendation: (a), since nothing calls it
+   yet and the exposure is the account owner's own rows.
+2. **An unchanged version does not settle an in-flight PATCH (desktop
+   release).** A version-conditional PATCH whose answer was lost can still
+   be waiting on a row lock when the desktop rereads and sees the old
+   version; it commits afterwards. "Version unchanged" therefore proves
+   "not landed" only once the original request can no longer commit. The
+   sync contract's lost-answer rule must keep such an operation uncertain
+   (resend with the same expectation, which is safe) instead of dropping it,
+   unless the server can fence it. A correction to the contract text, for
+   the redesign's R1/R4.
+3. **Restore and offline desktops (desktop release).** §4: a restore can
+   make a held version match different content. Before option B ships,
+   define an enforced rebaseline after a restore (for example a server
+   generation value that the desktop stores with its baselines and that a
+   restore rotates).
+4. **Contract copies.** `docs/supabase-sync-contract.md` differs between
+   this branch and sporely-py (`main` and the redesign branch). They must be
+   byte-identical before PR #101 is merged (§3.5).
