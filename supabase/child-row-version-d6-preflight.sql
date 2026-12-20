@@ -23,6 +23,10 @@
 --                                  trg_000_writer_not_banned,
 --                                  trg_spore_measurements_touch_observation_updated_at,
 --                                  zzy_media_key_retirement_guard,zzz_sync_identity_guard_measurement
+--   child_read_security_ok         t
+--   child_policies_md5             d61093c133e585897a112a71c546b954 (the policies of the migration chain;
+--                                  on a mismatch, list pg_policies for the two tables here and on the local
+--                                  stack and compare before deciding)
 -- Informational: the row estimates of the two tables and the sessions that
 -- hold a transaction open longer than 5 s right now (each one would make
 -- the migration wait for its lock; at 5 s it gives up and changes nothing).
@@ -61,8 +65,34 @@ SELECT
     WHERE c.oid = 'public.observation_images'::pg_catalog.regclass) AS images_rows_estimate,
   (SELECT c.reltuples::pg_catalog.int8 FROM pg_catalog.pg_class c
     WHERE c.oid = 'public.spore_measurements'::pg_catalog.regclass) AS measurements_rows_estimate,
+  -- What the inventory RPC (SECURITY DEFINER) relies on to return no more
+  -- than the owner can read directly: RLS on, not forced, table SELECT for
+  -- authenticated only, and exactly the reviewed policies (all PERMISSIVE;
+  -- md5 over name, command, mode, roles and both expressions).
+  (    (SELECT pg_catalog.bool_and(c.relrowsecurity AND NOT c.relforcerowsecurity
+                                   AND pg_catalog.has_table_privilege('authenticated', c.oid, 'SELECT')
+                                   AND NOT pg_catalog.has_table_privilege('anon', c.oid, 'SELECT'))
+          FROM pg_catalog.pg_class c
+         WHERE c.oid IN ('public.observation_images'::pg_catalog.regclass,
+                         'public.spore_measurements'::pg_catalog.regclass))
+   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policies
+                    WHERE schemaname = 'public' AND tablename IN ('observation_images', 'spore_measurements')
+                      AND permissive <> 'PERMISSIVE')
+  ) AS child_read_security_ok,
+  (SELECT pg_catalog.md5(pg_catalog.string_agg(
+            tablename::pg_catalog.text || '|' || policyname::pg_catalog.text || '|' || cmd || '|' || permissive || '|'
+            || pg_catalog.array_to_string(roles, '+') || '|' || COALESCE(qual, '') || '|' || COALESCE(with_check, ''),
+            E'\n' ORDER BY tablename::pg_catalog.text COLLATE "C", policyname::pg_catalog.text COLLATE "C"))
+     FROM pg_catalog.pg_policies
+    WHERE schemaname = 'public' AND tablename IN ('observation_images', 'spore_measurements')) AS child_policies_md5,
   (SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_activity a
     WHERE a.pid <> pg_catalog.pg_backend_pid() AND a.xact_start IS NOT NULL
-      AND a.xact_start < pg_catalog.now() - interval '5 seconds') AS open_transactions_over_5s;
+      AND a.xact_start < pg_catalog.now() - interval '5 seconds') AS open_transactions_over_5s,
+  -- Sessions other than this one holding any lock on the two tables now:
+  -- each would make the migration wait (and give up after 5 s).
+  (SELECT pg_catalog.count(DISTINCT l.pid) FROM pg_catalog.pg_locks l
+    WHERE l.pid <> pg_catalog.pg_backend_pid() AND l.locktype = 'relation'
+      AND l.relation IN ('public.observation_images'::pg_catalog.regclass,
+                         'public.spore_measurements'::pg_catalog.regclass)) AS sessions_locking_child_tables;
 
 ROLLBACK;
