@@ -174,7 +174,7 @@ Harnesses (session scratchpad, not committed):
    `save_observation_fingerprint = 8119b721c6e4f65fa65b91e9f79be40a`,
    `d6_absent = t`, the two trigger lists exactly as in the file's header,
    `child_read_security_ok = t` and
-   `child_policies_md5 = d61093c133e585897a112a71c546b954` (the RPC runs as
+   `child_policies_md5 = 9af879084efa3ac9656116e35c804ed9` (corrected 2026-12-21; see §3.5) (the RPC runs as
    its owner and returns whole rows; this proves the owner could read them
    directly, as the pgTAP parity block does on the stack). A different
    value means production is not the tested D4a state: STOP and compare
@@ -364,11 +364,39 @@ API logs: 4xx/5xx on `observation_images`, `spore_measurements` and
 
 ### 3.5 Execution record
 
-    Preflight (time, values): ________
-    Checkpoint: ________
-    check output (allowed set): ________  push: ________  post-verify: ________
-    Postcheck: ________  PostgREST probe: ________
-    Smoke: ________  Logs: ________
+Executed 2026-12-21 under the owner's authorization, at PR #101 head
+`35b9c25` (§0 gate: `candidate-ok`; CI green).
+
+- **Preflight** (read-only, through the read-only query tool, so
+  `read_only` showed `off`; the query has no writes): `latest_migration =
+  20261214130000`, `d4a_installed = t`, fingerprint `8119b721…`,
+  `d6_absent = t`, both trigger lists as expected, `child_read_security_ok
+  = t`, estimates 5,795 photos / 9,515 measurements, 0 long transactions,
+  0 sessions locking the child tables. `child_policies_md5` was
+  `9af879084efa3ac9656116e35c804ed9`, not the `d61093c1…` this runbook
+  expected. The isolated stack built from the tested chain gives the same
+  `9af879…`, and all eight policies match one by one (name, command, both
+  expression hashes), so the expected value in §2 was wrong; production
+  was in the tested state.
+- **Checkpoint:** not retaken, by the owner's decision. Checkpoint 2 of
+  D4a (2026-12-18) is the recovery point; since then only the owner's
+  second test account changed data. It must be deleted by 2027-03-17.
+- **Deploy tree:** `check`: the dry run pushes exactly `20261218120000`;
+  the owner answered `y`; `Finished supabase db push`; `post-verify`:
+  remote matches the tree, deferred migrations absent; tree removed.
+- **Postcheck:** every value as expected (`columns_ok`, `rows_not_at_1 =
+  0 0`, `triggers_always`, both trigger tails, `inventory_grants_ok`,
+  `trigger_functions_private`, fingerprint `066774961b630e2f89bdd6ba1c7ea823`,
+  `inventory_without_user_is_null`).
+- **Smoke** (second test account): the console block returned `smoke-ok,
+  version 1 -> 3` on photo 4212 (caption restored; the inventory RPC
+  answered 200, so the schema cache had reloaded); a web 0.8.0 crop save
+  moved photo 7990 to version 2 (`save_observation` 200); desktop `c46cee9`
+  in its test profile pulled without errors, then a photo-metadata edit
+  moved photo 6475 from 1 to 2. No other photo or measurement moved from 1.
+- **Logs** from the push on: no 4xx/5xx on the child tables or the RPC, no
+  `PGRST204`/`42703`/`55P03`, no Postgres errors. Only the known missing
+  avatar 400.
 
 Afterwards PR #101 is marked ready and merged by the owner, so `main`
 holds the version production has (keep that window short; merge no other
