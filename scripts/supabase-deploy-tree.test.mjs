@@ -133,6 +133,15 @@ test('check accepts exactly the one allowlisted migration', (t) => {
   assert.deepEqual(calls, ['migration list --linked', 'db push --linked --dry-run'], 'only read-only commands are run')
 })
 
+test('a live command that exits non-zero refuses, whatever it printed', (t) => {
+  const { tree } = prepared(t)
+  const okButFailed = (_cwd, args) => ({ status: 1, output: args[0] === 'migration' ? LIST_TREE_ONE_NEW : dryRun([NEW]) })
+  assert.ok(checkDeployTree({ tree, run: okButFailed }).some((e) => e.includes('exited with status 1')))
+  const dryRunFails = (_cwd, args) => ({ status: args[0] === 'migration' ? 0 : 1, output: args[0] === 'migration' ? LIST_TREE_ONE_NEW : dryRun([NEW]) })
+  assert.ok(checkDeployTree({ tree, run: dryRunFails }).some((e) => e.includes('db push --linked --dry-run exited')))
+  assert.ok(postVerifyDeployTree({ tree, run: okButFailed }).some((e) => e.includes('migration list --linked exited')))
+})
+
 test('an unexpected second pending migration refuses the deploy', (t) => {
   const { tree } = prepared(t, { extraMigration: '20260927120000_unreviewed.sql' })
   const listText = migrationList([...APPLIED.map((v) => [v, v]), ['20260926120000', ''], ['20260927120000', '']])
