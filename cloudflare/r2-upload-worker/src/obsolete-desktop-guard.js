@@ -9,7 +9,9 @@
 //
 // Same identification rule as private.sync_brake_guard(): the lower-cased
 // User-Agent starts with `python-requests/` (the default every shipped
-// desktop sends) and there is no `x-sporely-sync-identity: 2` header. The
+// desktop sends) and there is no `x-sporely-sync-identity` header of 2 or 3
+// (3 is the media-key-retirement client; the database accepts both since
+// 20261126120000). The
 // /upload/ routes accept only end-user JWTs (audience `authenticated`), so the
 // database's role condition holds here by construction. Web and Android send
 // browser User-Agents and are not affected.
@@ -24,7 +26,8 @@ export const UPGRADE_REQUIRED_MESSAGE =
   'Install the latest version from sporely.no. Nothing was changed in the cloud.'
 
 const SYNC_IDENTITY_HEADER = 'x-sporely-sync-identity'
-const SYNC_KEY_PROTOCOL = '2'
+// Exact values, as in private.sync_brake_guard(): IN ('2', '3').
+const ACCEPTED_SYNC_IDENTITIES = new Set(['2', '3'])
 const OBSOLETE_DESKTOP_USER_AGENT_PREFIX = 'python-requests/'
 // Every route under /upload/ that is not a read creates, replaces, binds or
 // deletes a media object (today PUT and DELETE). Refusing any other method
@@ -34,7 +37,7 @@ const MEDIA_READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 export function isObsoleteDesktopRequest(request) {
   const headers = request?.headers
   if (!headers) return false
-  if (String(headers.get(SYNC_IDENTITY_HEADER) ?? '') === SYNC_KEY_PROTOCOL) return false
+  if (ACCEPTED_SYNC_IDENTITIES.has(String(headers.get(SYNC_IDENTITY_HEADER) ?? ''))) return false
   const userAgent = String(headers.get('User-Agent') || '').toLowerCase()
   return userAgent.startsWith(OBSOLETE_DESKTOP_USER_AGENT_PREFIX)
 }
@@ -80,4 +83,16 @@ export function isObsoleteDesktopBrakeActive() {
     headers: { 'User-Agent': 'python-requests/2.32.3' },
   })
   return obsoleteDesktopRefusal(probe, null)?.status === 426
+}
+
+// Self-check for /healthz (`syncIdentity3Accepted`): a shipped-desktop upload
+// that sends sync identity 3 passes the guard. Distinguishes this build from
+// the identity-2-only one that must never be deployed after the desktop
+// release that sends 3 (plan 2026-10-20, rollback table step 2).
+export function isSyncIdentity3Accepted() {
+  const probe = new Request(BRAKE_SELF_CHECK_URL, {
+    method: 'PUT',
+    headers: { 'User-Agent': 'python-requests/2.32.3', 'x-sporely-sync-identity': '3' },
+  })
+  return obsoleteDesktopRefusal(probe, null) === null
 }
