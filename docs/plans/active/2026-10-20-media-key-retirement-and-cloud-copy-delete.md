@@ -1023,3 +1023,32 @@ Not deployed yet (each needs its own approval):
 - Stage 0b Worker retirement check (`media_key_is_retired`), sporely-py Stage 1, and the
   follow-up migration requiring `is_banned = false` in the three SQL admin reports.
 
+
+## Stage 0b, Stage 1 and the web delete (2026-12-25): implemented, nothing live yet
+
+Owner decision 2026-12-24: deleting a measured microscope photo on the web, like unticking it on
+the desktop, removes only its picture. Its measurements and mosaic spores stay.
+
+**Go-live order (each step needs its own approval): Worker, then a desktop release, then the web
+merge.** Desktop 1.1.0 does not know that a missing picture was removed on purpose and would upload
+it again.
+
+- **Stage 0b (Worker), smaller than planned.** The retirement check runs once, before the first R2
+  write, in every upload mode, and fails closed. The planned second check before the commit was
+  built, reviewed and dropped: its rollback could delete another upload's object after that upload
+  had answered 201, and could refund quota twice, while it only guards against an upload that runs
+  in the same second as the release. Known limit: such an upload leaves an object under a key that
+  no row names; the retired-key sweep finds it. The database refuses to attach the key again in
+  any case. The key syntax rule (`valid` in the fixture) is not applied in the Worker: production
+  has no live key it would refuse, and the web upload queue deletes its row after any 4xx.
+- **Stage 1 (sporely-py), rebuilt on the 1.1.0 sync.** `photo_release.py`: one stored attempt per
+  photo (release id and expected keys) instead of the marker lifecycle of S1.2; removals made
+  elsewhere are adopted at the start of each child pass (S1.5). No SQLite schema change.
+- **Web.** The photo page's delete button releases the picture of a measured microscope photo
+  (`planDetailImageDeletion`, `releaseDetailImagePicture`); rows without a picture are not shown
+  or counted as photos.
+- The contract for all three is `docs/supabase-sync-contract.md`, "Release of a measured photo's
+  picture".
+- Old data: 10 measured microscope photos were unticked on the desktop before this change and
+  still have their picture in the cloud. With the new desktop, ticking and unticking each one and
+  syncing removes it.
