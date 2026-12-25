@@ -2288,7 +2288,7 @@ which stay in the statistics and the spore mosaic.
   removal sender for a photo whose measurements need its row): the photo's
   outstanding write is settled first and a review of it holds the release.
   What is asked for is stored in
-  `settings["sporely_cloud_image_release_<obs>_<img>"]` before the request, in
+  `settings["sporely_cloud_picture_release_<obs>_<img>"]` before the request, in
   the transaction that finds the removal still queued, and cleared when the
   objects are deleted; until then the removal stays queued, so a lost answer
   or a failed object deletion is finished by the next sync under the same id.
