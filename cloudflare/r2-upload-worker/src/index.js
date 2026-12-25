@@ -51,7 +51,7 @@ const DEFAULT_ALLOWED_HEADER_NAMES = DEFAULT_ALLOWED_HEADERS
 const JWKS_CACHE_TTL_MS = 10 * 60 * 1000
 const ARTS_MAX_DIST = 0.006
 const NOMINATIM_INTERVAL_MS = 1000
-const WORKER_VERSION_MARKER = 'sporely-r2-upload-worker@obsolete-desktop-brake-1'
+const WORKER_VERSION_MARKER = 'sporely-r2-upload-worker@retired-media-keys-1'
 const ARTSORAKEL_UPSTREAM_URL = 'https://ai.artsdatabanken.no/identify'
 
 function resolveArtsorakelToken(env) {
@@ -532,6 +532,12 @@ async function handleUpload(request, env, ctx, url) {
   }
   if (rawProfile?.is_banned === true) {
     throw httpError(403, 'user_banned', 'User is banned from uploading media')
+  }
+  // A released or purged picture's key is never written again, whatever the
+  // upload type. Asked before the row checks: a released row no longer holds
+  // the key and would answer storage_path_mismatch.
+  if (await isMediaKeyRetired(env, claims.sub, key)) {
+    throw mediaKeyReleasedError()
   }
   const profile = normalizeCloudPlanProfile(rawProfile)
   assertStorageQuotaAllowsUpload(profile, storageDelta, env)
@@ -1283,6 +1289,36 @@ async function finalizeMediaDeleteAccounting(env, userId, key) {
     storage_used_bytes: Number(profile.storage_used_bytes || 0),
     image_count: Number(profile.image_count || 0),
   } : null
+}
+
+/**
+ * Whether the picture under this key was released or purged
+ * (public.media_key_is_retired, 20261126120000_media_key_retirement.sql).
+ * The database derives the key's root, so thumbs and other variants of a
+ * retired picture are retired too. Fails closed: anything but a clear
+ * true/false is an error.
+ */
+async function isMediaKeyRetired(env, userId, key) {
+  let retired = null
+  try {
+    const response = await supabaseRestFetch(env, '/rest/v1/rpc/media_key_is_retired', {
+      method: 'POST',
+      body: JSON.stringify({ p_user: userId, p_key: key }),
+    })
+    if (response.ok) retired = await response.json()
+  } catch (error) {
+    console.error('Media key retirement lookup failed', safeOperationError(error))
+  }
+  if (typeof retired !== 'boolean') {
+    throw httpError(503, 'media_retirement_check_failed',
+      'Could not check whether this picture was removed from the cloud')
+  }
+  return retired
+}
+
+function mediaKeyReleasedError() {
+  return httpError(409, 'media_key_released',
+    'This picture was removed from the cloud and its key cannot be used again')
 }
 
 function hasSupabaseServiceRole(env) {

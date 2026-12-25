@@ -14,6 +14,7 @@ Cloudflare Worker for authenticated media uploads to the `sporely-media` R2 buck
 - Accepts only `image/*` uploads (no SVG/XML, no missing type, no `application/octet-stream`).
 - Refuses uploads from an account with no `profiles` row (`403 profile_missing`), and removes an upload whose profile was deleted while it ran.
 - Overwrites go through a `<key>.pending-<nonce>` temp key in both storage modes, so a failed request keeps the previous object.
+- Refuses to write under a retired key (a picture that was released or purged): `409 media_key_released`, for every upload type. The Worker asks `public.media_key_is_retired` once, before the first R2 write. An upload already running when its picture is released can still finish: its object is then left at a key no row names (known limit; a retired-key sweep finds it). If the check itself fails, the upload fails with `503 media_retirement_check_failed`. `DELETE` still works for a retired key.
 - Tracks successful upload/delete byte deltas in `public.profiles`.
 - Enforces the free-plan storage quota: `FREE_STORAGE_QUOTA_BYTES` (2 GiB), or a non-null `profiles.storage_quota_bytes`. Pro accounts are unlimited. Over quota returns `413 storage_quota_exceeded`.
 - `POST /account/media-sweep`: deletes every object under the caller's own `<sub>/` prefix in every bucket, only when the caller has no `profiles` row (otherwise `409 profile_exists`). The `delete-account` Edge Function calls it first as a readiness check and again after deleting the profile. At most 5,000 objects per call; repeat until the response says `done: true`.
@@ -33,7 +34,7 @@ See `wrangler.toml` and `wrangler.toml.example`.
 - optional `SUPABASE_JWT_ISSUER`
 - optional `SUPABASE_JWKS_URL`
 - optional `SUPABASE_JWT_SECRET`
-- secret `SUPABASE_SERVICE_ROLE_KEY` — required: profile lookup (ban, deletion, quota) and storage tally. Uploads return `503 upload_unavailable` and the sweep `503 sweep_unavailable` without it.
+- secret `SUPABASE_SERVICE_ROLE_KEY` — required: profile lookup (ban, deletion, quota), storage tally and retired-key check. Uploads return `503 upload_unavailable` and the sweep `503 sweep_unavailable` without it.
 - secret `ARTSORAKEL_API_TOKEN` — Artsdatabanken Artsorakel `/identify` bearer token. Required for `/artsorakel` and `/artsorakel/media` routes.
 - `FREE_STORAGE_QUOTA_BYTES` (0 = unlimited)
 - rate limiters `UPLOAD_RATE_LIMITER`, `ARTSORAKEL_RATE_LIMITER`, `LOCATION_RATE_LIMITER` (optional; unbound means no limit)
@@ -42,6 +43,13 @@ Deploy the worker before any `delete-account` version that calls
 `/account/media-sweep`. Never roll the worker back to a version without that
 route while such a function is live: every account deletion then stops at
 `sweep_preflight` (nothing deleted, but deletion is unavailable).
+
+The database must have migration `20261126120000_media_key_retirement.sql`
+before this worker is deployed: without `media_key_is_retired` every upload
+fails with `503 media_retirement_check_failed`. Once a desktop that releases
+pictures has shipped, never roll the worker back to a version without the
+retired-key check or without sync identity 3; if the check was ever off, run a
+full retired-key sweep afterwards.
 
 ## Deploy
 
@@ -60,7 +68,8 @@ route while such a function is live: every account deletion then stops at
    that the obsolete-desktop brake is still active. Both checks must pass.
    - `curl -s https://upload.sporely.no/healthz` must report
      `"obsoleteDesktopBrake": true`. A missing field or `false` means the
-     guard is not in the deployed code.
+     guard is not in the deployed code. `workerVersion` must be the
+     `WORKER_VERSION_MARKER` of the deployed source.
    - The 426 probe: a PUT with an old-desktop User-Agent to a throwaway key
      under your own test account, with no token, must return **426** with
      `X-Sporely-Error-Code: sporely_upgrade_required` and
