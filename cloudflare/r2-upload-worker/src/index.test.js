@@ -48,12 +48,43 @@ function createWorkerAuthToken() {
   return { jwtSecret, token }
 }
 
+// Default answers of the upload-gate mocks: not retired, no deletion marker. A test can
+// pass `isRetired(payload, callIndex)` returning true/false, or a Response.
+function isUploadGateUrl(url) {
+  return url.includes('/rest/v1/rpc/media_key_is_retired')
+    || url.includes('/rest/v1/rpc/media_prefix_owner_status')
+}
+
+function retiredKeyResponse(options = {}, init = {}, url = '') {
+  options.retiredKeyCalls = options.retiredKeyCalls || []
+  const payload = JSON.parse(String(init?.body || '{}'))
+  if (url.includes('/rest/v1/rpc/media_prefix_owner_status')) {
+    // A live account, no deletion marker.
+    return new Response(JSON.stringify([{
+      user_id: payload.p_user_ids?.[0] ?? 'user-123', has_profile: true, has_auth_user: true,
+      deletion_marked: false, sweepable: false,
+    }]), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+  options.retiredKeyCalls.push(payload)
+  const answer = typeof options.isRetired === 'function'
+    ? options.isRetired(payload, options.retiredKeyCalls.length - 1)
+    : false
+  if (answer instanceof Response) return answer
+  return new Response(JSON.stringify(answer === true), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
 function installProfileFetchMock(profileRow, storageDeltaRow = null, onStorageDelta = null, options = {}) {
   const originalFetch = globalThis.fetch
   const preparedDeletes = new Map()
   let finalizeFailuresRemaining = options.failFinalizeOnce ? 1 : 0
   globalThis.fetch = async (input, init = {}) => {
     const url = typeof input === 'string' ? input : String(input?.url || '')
+    if (isUploadGateUrl(url)) {
+      return retiredKeyResponse(options, init, url)
+    }
     if (url.includes('/rest/v1/profiles?')) {
       return new Response(JSON.stringify([profileRow]), {
         status: 200,
@@ -270,7 +301,7 @@ test('healthz exposes media policy values', async () => {
   assert.equal(response.status, 200)
   assert.equal(payload.ok, true)
   assert.equal(payload.service, 'sporely-r2-upload-worker')
-  assert.equal(payload.workerVersion, 'sporely-r2-upload-worker@obsolete-desktop-brake-1')
+  assert.equal(payload.workerVersion, 'sporely-r2-upload-worker@media-key-retirement-1')
   assert.equal(payload.obsoleteDesktopBrake, true)
   assert.deepEqual(payload.mediaPolicy, {
     fullResizeMaxPixels: 21_000_000,
@@ -593,6 +624,8 @@ function installMockFetchStage2(handlers) {
         })
       }
     }
+    // Retirement check default (not retired) unless a handler above took it.
+    if (isUploadGateUrl(url)) return retiredKeyResponse({}, init, url)
     return new Response('null', { status: 404 })
   }
   return () => { globalThis.fetch = originalFetch }
@@ -1162,6 +1195,7 @@ test('Stage2h: private full, thumb, and original uploads target only the private
         if (url.includes('/rest/v1/observation_images?id=eq.42') && init.method === 'PATCH') {
           return new Response(JSON.stringify([{}]), { status: 200 })
         }
+        if (isUploadGateUrl(url)) return retiredKeyResponse({}, {}, url)
         throw new Error(`Unexpected fetch: ${url}`)
       }
       try {
@@ -1254,6 +1288,7 @@ test('Stage2h: backfill-era private write does not double-count a legacy copy', 
     if (url.includes('/rest/v1/observation_images?id=eq.42') && init.method === 'PATCH') {
       return new Response(JSON.stringify([{}]), { status: 200 })
     }
+    if (isUploadGateUrl(url)) return retiredKeyResponse({}, {}, url)
     throw new Error(`Unexpected fetch: ${url}`)
   }
   try {
@@ -1364,6 +1399,7 @@ test('Stage2h: private mosaic upload validates its row and targets private stora
     if (url.includes('/rest/v1/spore_measurement_mosaics?id=eq.77') && init.method === 'PATCH') {
       return new Response(JSON.stringify([{}]), { status: 200 })
     }
+    if (isUploadGateUrl(url)) return retiredKeyResponse({}, {}, url)
     throw new Error(`Unexpected fetch: ${url}`)
   }
   try {
@@ -1417,6 +1453,7 @@ test('Stage2h: failed mosaic finalization rolls back the actual private write ta
     if (url.includes('/rest/v1/spore_measurement_mosaics?id=eq.77') && init.method === 'PATCH') {
       return new Response('failed', { status: 500 })
     }
+    if (isUploadGateUrl(url)) return retiredKeyResponse({}, {}, url)
     throw new Error(`Unexpected fetch: ${url}`)
   }
   try {
@@ -1608,6 +1645,7 @@ test('Stage2a-r3: overwrite in private mode PROMOTES temp→final on success', a
       patchCalls.push('canonical_bucket_patch')
       return new Response(JSON.stringify([{}]), { status: 200 })
     }
+    if (isUploadGateUrl(url)) return retiredKeyResponse({}, {}, url)
     throw new Error(`Unexpected fetch: ${url}`)
   }
 
@@ -1674,6 +1712,7 @@ test('Stage2a-r3: overwrite in private mode PRESERVES prior bytes when canonical
           total_storage_bytes: 100, storage_used_bytes: 100, image_count: 1,
         }]), { status: 200 })
       }
+      if (isUploadGateUrl(url)) return retiredKeyResponse({}, {}, url)
       throw new Error(`Unexpected fetch: ${url}`)
     }
     try {
@@ -1714,6 +1753,7 @@ function installLegacyOverwriteFetchMock({ failTally = false } = {}) {
   const originalFetch = globalThis.fetch
   globalThis.fetch = async input => {
     const url = typeof input === 'string' ? input : String(input?.url || '')
+    if (isUploadGateUrl(url)) return retiredKeyResponse({}, {}, url)
     if (url.includes('/rest/v1/profiles?')) {
       return new Response(JSON.stringify([{
         is_pro: true, cloud_plan: 'pro', storage_quota_bytes: null,
@@ -2933,6 +2973,7 @@ test('an upload whose profile is deleted mid-request is rolled back', async () =
       // The profile row was deleted between the check and the tally.
       return new Response('[]', { status: 200 })
     }
+    if (isUploadGateUrl(url)) return retiredKeyResponse({}, {}, url)
     throw new Error(`Unexpected fetch: ${url}`)
   }
   const bucket = makeMockBucketStage2()
@@ -3245,6 +3286,7 @@ test('a same-size overwrite whose profile is deleted before the write finishes i
       tallyCalls += 1
       return new Response('[]', { status: 200 })
     }
+    if (isUploadGateUrl(url)) return retiredKeyResponse({}, {}, url)
     throw new Error(`Unexpected fetch: ${url}`)
   }
   try {
@@ -3303,4 +3345,398 @@ test('uploads are refused when the worker has no service role for the profile lo
   assert.equal(response.status, 503)
   assert.equal((await response.json()).error, 'upload_unavailable')
   assert.equal(puts, 0)
+})
+
+// ═══════════════════════════════════════════════════════════════════
+// Media-key retirement (plan 2026-10-20, Stage 0b): public.media_key_is_retired
+// is checked before any R2 write and again before the commit.
+// ═══════════════════════════════════════════════════════════════════
+
+const RETIRE_IMAGE_KEY = 'user-123/obs-123/0_000000.webp'
+const RETIRE_THUMB_KEY = 'user-123/obs-123/thumb_0_000000.webp'
+const RETIRE_ORIGINAL_KEY = 'user-123/obs-123/originals/42/source.webp'
+const RETIRE_MOSAIC_KEY = 'user-123/obs-123/spore_mosaic_v1_abc.webp'
+
+// `retired` and `marked` are the scripted answers per call of
+// media_key_is_retired and media_prefix_owner_status (deletion_marked): an
+// array of true / false / 'error' / 'garbage' / 'throw' (the last entry
+// repeats).
+function installRetirementFetchMock({ retired = [false], marked = [false] } = {}) {
+  const originalFetch = globalThis.fetch
+  const calls = { retired: [], owner: [], deltas: [], patches: [] }
+  const json = (body, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  })
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : String(input?.url || '')
+    const method = String(init?.method || 'GET').toUpperCase()
+    if (url.includes('/rest/v1/rpc/media_key_is_retired')) {
+      calls.retired.push({
+        payload: JSON.parse(String(init?.body || '{}')),
+        authorization: new Headers(init?.headers).get('Authorization'),
+      })
+      const answer = retired[Math.min(calls.retired.length - 1, retired.length - 1)]
+      if (answer === 'throw') throw new TypeError('network down')
+      if (answer === 'error') return new Response('{"message":"boom"}', { status: 500 })
+      if (answer === 'garbage') return json({ retired: true })
+      return json(answer === true)
+    }
+    if (url.includes('/rest/v1/rpc/media_prefix_owner_status')) {
+      const payload = JSON.parse(String(init?.body || '{}'))
+      calls.owner.push(payload)
+      const answer = marked[Math.min(calls.owner.length - 1, marked.length - 1)]
+      if (answer === 'throw') throw new TypeError('network down')
+      if (answer === 'error') return new Response('{"message":"boom"}', { status: 500 })
+      if (answer === 'garbage') return json([])
+      if (answer === 'gone') {
+        // Fully deleted account: the marker cascaded with the auth user.
+        return json([{
+          user_id: payload.p_user_ids?.[0], has_profile: false, has_auth_user: false,
+          deletion_marked: false, sweepable: true,
+        }])
+      }
+      return json([{
+        user_id: payload.p_user_ids?.[0], has_profile: true, has_auth_user: true,
+        deletion_marked: answer === true, sweepable: false,
+      }])
+    }
+    if (url.includes('/rest/v1/profiles?')) {
+      return json([{
+        is_pro: true, cloud_plan: 'pro', storage_quota_bytes: null,
+        total_storage_bytes: 0, storage_used_bytes: 0, image_count: 0, is_banned: false,
+      }])
+    }
+    if (url.includes('/rest/v1/rpc/apply_profile_storage_delta')) {
+      calls.deltas.push(JSON.parse(String(init?.body || '{}')))
+      return json([{ total_storage_bytes: 4, storage_used_bytes: 4, image_count: 1 }])
+    }
+    if (url.includes('/rest/v1/observation_images?')) {
+      if (method === 'PATCH') { calls.patches.push(url); return json([{}]) }
+      return json([{
+        id: 42,
+        storage_path: RETIRE_IMAGE_KEY,
+        original_storage_path: RETIRE_ORIGINAL_KEY,
+        canonical_bucket: 'legacy',
+      }])
+    }
+    if (url.includes('/rest/v1/spore_measurement_mosaics?')) {
+      if (method === 'PATCH') { calls.patches.push(url); return json([{}]) }
+      return json([{ id: 7, observation_id: 'obs-123', storage_key: RETIRE_MOSAIC_KEY, canonical_bucket: 'legacy' }])
+    }
+    throw new Error(`Unexpected fetch: ${method} ${url}`)
+  }
+  return { calls, restore: () => { globalThis.fetch = originalFetch } }
+}
+
+const RETIREMENT_MODES = [
+  { name: 'legacy full, no image id', storage: 'legacy', key: RETIRE_IMAGE_KEY, type: 'full' },
+  { name: 'legacy thumb, no image id', storage: 'legacy', key: RETIRE_THUMB_KEY, type: 'thumb' },
+  { name: 'legacy original, no image id', storage: 'legacy', key: RETIRE_ORIGINAL_KEY, type: 'original' },
+  { name: 'legacy mosaic, no mosaic id', storage: 'legacy', key: RETIRE_MOSAIC_KEY, type: 'spore_mosaic' },
+  { name: 'legacy full with image id', storage: 'legacy', key: RETIRE_IMAGE_KEY, type: 'full', imageId: '42' },
+  { name: 'private full with image id', storage: 'private', key: RETIRE_IMAGE_KEY, type: 'full', imageId: '42' },
+  { name: 'private thumb with image id', storage: 'private', key: RETIRE_THUMB_KEY, type: 'thumb', imageId: '42' },
+  { name: 'private original with image id', storage: 'private', key: RETIRE_ORIGINAL_KEY, type: 'original', imageId: '42' },
+  { name: 'private mosaic with mosaic id', storage: 'private', key: RETIRE_MOSAIC_KEY, type: 'spore_mosaic', mosaicId: '7' },
+]
+
+function retirementUpload(mode, token, extraHeaders = {}) {
+  return new Request(`https://upload.sporely.no/upload/${mode.key}`, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'image/webp',
+      'X-Sporely-Upload-Variant': mode.type,
+      ...(mode.imageId ? { 'X-Sporely-Image-Id': mode.imageId } : {}),
+      ...(mode.mosaicId ? { 'X-Sporely-Mosaic-Id': mode.mosaicId } : {}),
+      ...extraHeaders,
+    },
+    body: new TextEncoder().encode('DATA'),
+  })
+}
+
+function retirementEnv(mode, jwtSecret, buckets) {
+  return {
+    ...TEST_ENV,
+    MEDIA_STORAGE_MODE: mode.storage,
+    MEDIA_BUCKET: buckets.legacy,
+    ...(mode.storage === 'private' ? { PRIVATE_MEDIA_BUCKET: buckets.priv } : {}),
+    MEDIA_PUBLIC_BASE_URL: 'https://media.sporely.no',
+    SUPABASE_URL: 'https://example.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-key',
+    SUPABASE_JWT_SECRET: jwtSecret,
+  }
+}
+
+function sumDeltas(deltas) {
+  return deltas.reduce((acc, d) => ({
+    storage: acc.storage + Number(d.p_storage_delta || 0),
+    images: acc.images + Number(d.p_image_delta || 0),
+  }), { storage: 0, images: 0 })
+}
+
+function bucketPuts(...buckets) {
+  return buckets.flatMap(bucket => bucket.events.filter(event => event.op === 'put'))
+}
+
+test('retirement: a retired key is refused before any R2 write, in every upload mode', async t => {
+  for (const mode of RETIREMENT_MODES) {
+    await t.test(mode.name, async () => {
+      const { jwtSecret, token } = createWorkerAuthToken()
+      const buckets = { legacy: makeMockBucketStage2(), priv: makeMockBucketStage2() }
+      const mock = installRetirementFetchMock({ retired: [true] })
+      try {
+        const res = await worker.fetch(retirementUpload(mode, token),
+          retirementEnv(mode, jwtSecret, buckets), {})
+        assert.equal(res.status, 409)
+        assert.equal(res.headers.get('X-Sporely-Error-Code'), 'media_key_released')
+        assert.equal((await res.json()).error, 'media_key_released')
+        assert.deepEqual(bucketPuts(buckets.legacy, buckets.priv), [], 'no R2 write')
+        assert.deepEqual(mock.calls.deltas, [], 'no quota accounting')
+        assert.deepEqual(mock.calls.patches, [], 'no row PATCH')
+        assert.equal(mock.calls.retired.length, 1)
+        assert.deepEqual(mock.calls.retired[0].payload, { p_user: 'user-123', p_key: mode.key })
+        assert.equal(mock.calls.retired[0].authorization, 'Bearer service-role-key',
+          'the RPC is called with the service role')
+      } finally { mock.restore() }
+    })
+  }
+})
+
+test('retirement: an unretired key is checked twice and the upload succeeds, in every upload mode', async t => {
+  for (const mode of RETIREMENT_MODES) {
+    await t.test(mode.name, async () => {
+      const { jwtSecret, token } = createWorkerAuthToken()
+      const buckets = { legacy: makeMockBucketStage2(), priv: makeMockBucketStage2() }
+      const mock = installRetirementFetchMock({ retired: [false] })
+      try {
+        const res = await worker.fetch(retirementUpload(mode, token),
+          retirementEnv(mode, jwtSecret, buckets), {})
+        assert.equal(res.status, 201)
+        assert.equal(mock.calls.retired.length, 2)
+        const target = mode.storage === 'private' ? buckets.priv : buckets.legacy
+        assert.equal(target._has(mode.key), true)
+      } finally { mock.restore() }
+    })
+  }
+})
+
+test('retirement between authorization and commit: write and tally are compensated, in every upload mode', async t => {
+  for (const mode of RETIREMENT_MODES) {
+    await t.test(mode.name, async () => {
+      const { jwtSecret, token } = createWorkerAuthToken()
+      const buckets = { legacy: makeMockBucketStage2(), priv: makeMockBucketStage2() }
+      const mock = installRetirementFetchMock({ retired: [false, true] })
+      try {
+        const res = await worker.fetch(retirementUpload(mode, token),
+          retirementEnv(mode, jwtSecret, buckets), {})
+        assert.equal(res.status, 409)
+        assert.equal(res.headers.get('X-Sporely-Error-Code'), 'media_key_released')
+        assert.equal(mock.calls.retired.length, 2)
+        assert.equal(bucketPuts(buckets.legacy, buckets.priv).length, 1, 'the write happened')
+        assert.equal(buckets.legacy._has(mode.key), false, 'written bytes removed')
+        assert.equal(buckets.priv._has(mode.key), false, 'written bytes removed')
+        assert.equal(mock.calls.deltas.length, 2, 'charged, then reversed')
+        assert.notDeepEqual(sumDeltas([mock.calls.deltas[0]]), { storage: 0, images: 0 })
+        assert.deepEqual(sumDeltas(mock.calls.deltas), { storage: 0, images: 0 }, 'quota restored')
+        assert.deepEqual(mock.calls.patches, [], 'canonical_bucket not changed')
+      } finally { mock.restore() }
+    })
+  }
+})
+
+test('retirement between authorization and commit of an overwrite keeps the previous bytes', async () => {
+  const { jwtSecret, token } = createWorkerAuthToken()
+  const mode = RETIREMENT_MODES.find(m => m.name === 'private full with image id')
+  const previous = new TextEncoder().encode('OLD-BYTES')
+  const buckets = {
+    legacy: makeMockBucketStage2(),
+    priv: makeMockBucketStage2({ [mode.key]: { body: previous } }),
+  }
+  const mock = installRetirementFetchMock({ retired: [false, true] })
+  try {
+    const res = await worker.fetch(retirementUpload(mode, token),
+      retirementEnv(mode, jwtSecret, buckets), {})
+    assert.equal(res.status, 409)
+    const puts = bucketPuts(buckets.priv)
+    assert.equal(puts.length, 1)
+    assert.match(puts[0].key, /\.pending-[0-9a-f]+$/, 'only the temp key was written')
+    assert.equal(buckets.priv._has(puts[0].key), false, 'temp key removed')
+    assert.equal(buckets.priv._has(mode.key), true, 'previous bytes kept')
+    assert.deepEqual(sumDeltas(mock.calls.deltas), { storage: 0, images: 0 }, 'quota restored')
+  } finally { mock.restore() }
+})
+
+for (const failure of ['error', 'garbage', 'throw']) {
+  test(`retirement check unavailable (${failure}) before the write fails closed`, async () => {
+    const { jwtSecret, token } = createWorkerAuthToken()
+    const mode = RETIREMENT_MODES[0]
+    const buckets = { legacy: makeMockBucketStage2(), priv: makeMockBucketStage2() }
+    const mock = installRetirementFetchMock({ retired: [failure] })
+    try {
+      const res = await worker.fetch(retirementUpload(mode, token),
+        retirementEnv(mode, jwtSecret, buckets), {})
+      assert.equal(res.status, 503)
+      assert.equal(res.headers.get('X-Sporely-Error-Code'), 'upload_gate_unavailable')
+      assert.deepEqual(bucketPuts(buckets.legacy, buckets.priv), [], 'no R2 write')
+      assert.deepEqual(mock.calls.deltas, [], 'no quota accounting')
+    } finally { mock.restore() }
+  })
+
+  test(`retirement check unavailable (${failure}) before the commit fails closed and compensates`, async () => {
+    const { jwtSecret, token } = createWorkerAuthToken()
+    const mode = RETIREMENT_MODES.find(m => m.name === 'private full with image id')
+    const buckets = { legacy: makeMockBucketStage2(), priv: makeMockBucketStage2() }
+    const mock = installRetirementFetchMock({ retired: [false, failure] })
+    try {
+      const res = await worker.fetch(retirementUpload(mode, token),
+        retirementEnv(mode, jwtSecret, buckets), {})
+      assert.equal(res.status, 503)
+      assert.equal(res.headers.get('X-Sporely-Error-Code'), 'upload_gate_unavailable')
+      assert.equal(buckets.priv._has(mode.key), false, 'written bytes removed')
+      assert.equal(mock.calls.deltas.length, 2)
+      assert.deepEqual(sumDeltas(mock.calls.deltas), { storage: 0, images: 0 }, 'quota restored')
+      assert.deepEqual(mock.calls.patches, [], 'canonical_bucket not changed')
+    } finally { mock.restore() }
+  })
+}
+
+test('retirement: desktops sending sync identity 2 or 3 reach the retirement check', async () => {
+  for (const identity of ['2', '3']) {
+    const { jwtSecret, token } = createWorkerAuthToken()
+    const mode = RETIREMENT_MODES.find(m => m.name === 'private full with image id')
+    const buckets = { legacy: makeMockBucketStage2(), priv: makeMockBucketStage2() }
+    const mock = installRetirementFetchMock({ retired: [true] })
+    try {
+      const res = await worker.fetch(retirementUpload(mode, token, {
+        'User-Agent': 'python-requests/2.32.3',
+        'X-Sporely-Sync-Identity': identity,
+      }), retirementEnv(mode, jwtSecret, buckets), {})
+      assert.equal(res.status, 409, `identity ${identity}`)
+      assert.equal(res.headers.get('X-Sporely-Error-Code'), 'media_key_released')
+    } finally { mock.restore() }
+  }
+})
+
+for (const failure of ['error', 'garbage', 'throw']) {
+  test(`owner status unavailable (${failure}) fails closed at both checks`, async () => {
+    for (const marked of [[failure], [false, failure]]) {
+      const { jwtSecret, token } = createWorkerAuthToken()
+      const mode = RETIREMENT_MODES.find(m => m.name === 'private full with image id')
+      const buckets = { legacy: makeMockBucketStage2(), priv: makeMockBucketStage2() }
+      const mock = installRetirementFetchMock({ marked })
+      try {
+        const res = await worker.fetch(retirementUpload(mode, token),
+          retirementEnv(mode, jwtSecret, buckets), {})
+        assert.equal(res.status, 503, JSON.stringify(marked))
+        assert.equal(res.headers.get('X-Sporely-Error-Code'), 'upload_gate_unavailable')
+        assert.equal(buckets.priv._has(mode.key), false, 'nothing left in R2')
+        assert.deepEqual(sumDeltas(mock.calls.deltas), { storage: 0, images: 0 })
+        assert.equal(bucketPuts(buckets.priv).length, marked.length === 1 ? 0 : 1)
+      } finally { mock.restore() }
+    }
+  })
+}
+
+test('account-deletion marker: refused before any R2 write, in every upload mode', async t => {
+  for (const mode of RETIREMENT_MODES) {
+    await t.test(mode.name, async () => {
+      const { jwtSecret, token } = createWorkerAuthToken()
+      const buckets = { legacy: makeMockBucketStage2(), priv: makeMockBucketStage2() }
+      const mock = installRetirementFetchMock({ marked: [true] })
+      try {
+        const res = await worker.fetch(retirementUpload(mode, token),
+          retirementEnv(mode, jwtSecret, buckets), {})
+        assert.equal(res.status, 403)
+        assert.equal(res.headers.get('X-Sporely-Error-Code'), 'account_deletion_in_progress')
+        assert.deepEqual(bucketPuts(buckets.legacy, buckets.priv), [], 'no R2 write')
+        assert.deepEqual(mock.calls.deltas, [], 'no quota accounting')
+        assert.deepEqual(mock.calls.owner, [{ p_user_ids: ['user-123'] }])
+      } finally { mock.restore() }
+    })
+  }
+})
+
+test('account-deletion marker set between the checks: write and tally are compensated', async () => {
+  const { jwtSecret, token } = createWorkerAuthToken()
+  const mode = RETIREMENT_MODES.find(m => m.name === 'legacy full, no image id')
+  const buckets = { legacy: makeMockBucketStage2(), priv: makeMockBucketStage2() }
+  const mock = installRetirementFetchMock({ marked: [false, true] })
+  try {
+    const res = await worker.fetch(retirementUpload(mode, token),
+      retirementEnv(mode, jwtSecret, buckets), {})
+    assert.equal(res.status, 403)
+    assert.equal(res.headers.get('X-Sporely-Error-Code'), 'account_deletion_in_progress')
+    assert.equal(bucketPuts(buckets.legacy).length, 1)
+    assert.equal(buckets.legacy._has(mode.key), false, 'written bytes removed')
+    assert.equal(mock.calls.deltas.length, 2)
+    assert.deepEqual(sumDeltas(mock.calls.deltas), { storage: 0, images: 0 }, 'quota restored')
+  } finally { mock.restore() }
+})
+
+test('upload keys that private.media_key_is_valid refuses are refused before any RPC or write', async () => {
+  for (const path of [
+    'user-123/obs-123/SMALL_0_000000.webp',
+    'user-123/obs-123/thumb_',
+    'user-123/obs-123//0_000000.webp',
+    'user-123/obs-123/100%25.webp',
+    'user-123/obs-123/%200_000000.webp',
+    'user-123/obs-123/0_000000.webp%C2%A0',
+    'user-123/obs-123/0_000000.webp%7F',
+  ]) {
+    const { jwtSecret, token } = createWorkerAuthToken()
+    const mode = { ...RETIREMENT_MODES[0], key: path }
+    const buckets = { legacy: makeMockBucketStage2(), priv: makeMockBucketStage2() }
+    const mock = installRetirementFetchMock()
+    try {
+      const res = await worker.fetch(retirementUpload(mode, token),
+        retirementEnv(mode, jwtSecret, buckets), {})
+      assert.equal(res.status, 400, path)
+      assert.equal(res.headers.get('X-Sporely-Error-Code'), 'media_key_invalid', path)
+      assert.deepEqual(bucketPuts(buckets.legacy, buckets.priv), [], path)
+      assert.deepEqual(mock.calls.retired, [], path)
+    } finally { mock.restore() }
+  }
+})
+
+test('/healthz tells this build apart: identity 3 accepted, retirement check present', async () => {
+  const res = await worker.fetch(new Request('https://upload.sporely.no/healthz'),
+    { MEDIA_BUCKET: makeMockBucketStage2() }, {})
+  const payload = await res.json()
+  assert.equal(payload.workerVersion, 'sporely-r2-upload-worker@media-key-retirement-1')
+  assert.equal(payload.syncIdentity3Accepted, true)
+  assert.equal(payload.mediaKeyRetirementCheck, true)
+  assert.equal(payload.obsoleteDesktopBrake, true)
+})
+
+test('fully deleted account (no marker, no profile, no auth user) at check 2: refused and compensated', async () => {
+  const { jwtSecret, token } = createWorkerAuthToken()
+  const mode = RETIREMENT_MODES.find(m => m.name === 'legacy full, no image id')
+  const buckets = { legacy: makeMockBucketStage2(), priv: makeMockBucketStage2() }
+  const mock = installRetirementFetchMock({ marked: [false, 'gone'] })
+  try {
+    const res = await worker.fetch(retirementUpload(mode, token),
+      retirementEnv(mode, jwtSecret, buckets), {})
+    assert.equal(res.status, 403)
+    assert.equal(res.headers.get('X-Sporely-Error-Code'), 'profile_missing')
+    assert.equal(buckets.legacy._has(mode.key), false, 'written bytes removed')
+    assert.deepEqual(sumDeltas(mock.calls.deltas), { storage: 0, images: 0 }, 'quota restored')
+  } finally { mock.restore() }
+})
+
+test('README deploy probe: an unknown upload type is refused after both gate RPCs and before any write', async () => {
+  const { jwtSecret, token } = createWorkerAuthToken()
+  const mode = { ...RETIREMENT_MODES[0], type: 'bogus' }
+  const buckets = { legacy: makeMockBucketStage2(), priv: makeMockBucketStage2() }
+  const mock = installRetirementFetchMock()
+  try {
+    const res = await worker.fetch(retirementUpload(mode, token),
+      retirementEnv(mode, jwtSecret, buckets), {})
+    assert.equal(res.status, 400)
+    assert.equal(res.headers.get('X-Sporely-Error-Code'), 'invalid_upload_type')
+    assert.equal(mock.calls.retired.length, 1)
+    assert.equal(mock.calls.owner.length, 1)
+    assert.deepEqual(bucketPuts(buckets.legacy, buckets.priv), [])
+    assert.deepEqual(mock.calls.deltas, [])
+  } finally { mock.restore() }
 })

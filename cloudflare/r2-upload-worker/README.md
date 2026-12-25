@@ -90,6 +90,28 @@ route while such a function is live: every account deletion then stops at
    did not commit and cannot commit. Once the
    migration has committed, the rule above is absolute: never deploy or roll
    back to a worker without the guard.
+9. **Mandatory after every worker deploy from media-key retirement Stage 0b
+   on** (plan `docs/plans/active/2026-10-20-media-key-retirement-and-cloud-copy-delete.md`):
+   `curl -s https://upload.sporely.no/healthz` must report
+   `"workerVersion": "sporely-r2-upload-worker@media-key-retirement-1"` (or a
+   later marker), `"syncIdentity3Accepted": true` and
+   `"mediaKeyRetirementCheck": true`. Every upload calls the service-role RPCs
+   `public.media_key_is_retired` and `public.media_prefix_owner_status`
+   (migrations `20261126120000`, `20261126130000`) before the R2 write and
+   again before the commit, and fails closed (503 `upload_gate_unavailable`)
+   when they are missing or unreachable, so deploy it only against a
+   database that has both. From the first deploy of this build on, roll back
+   only to a build that reports all three fields (identity 2 and 3 accepted
+   and retired keys refused): the release RPC is already live, so a retired
+   key may exist before any identity-3 desktop ships. If retired-key
+   refusal was ever off in production, run a full retired-key sweep
+   afterwards.
+   The fields are constants, so also prove the live RPC calls with a
+   write-free authenticated probe: a PUT from your own test account to an
+   owned, never-used key with `X-Sporely-Upload-Type: bogus` must return
+   **400 `invalid_upload_type`**. That refusal comes after both gate RPCs
+   and before any R2 write; a 503 `upload_gate_unavailable` means the
+   Worker cannot call them.
 
 ## Request Format
 
