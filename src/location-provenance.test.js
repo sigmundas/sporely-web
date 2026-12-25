@@ -1,7 +1,6 @@
 import test, { afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import vm from 'node:vm'
 
 import { state } from './state.js'
 import {
@@ -14,19 +13,13 @@ import {
   startLocationWatch,
 } from './geo.js'
 import {
-  LOCATION_SOURCE,
-  LOCATION_STATUS,
   applyLocationProvenanceToPayload,
-  buildSetObservationLocationArgs,
   exifGpsSourceForIngest,
   isCompatibleLocationProvenance,
-  isMissingLocationProvenanceError,
   locationOutcomeFromGeoError,
   resolveSaveLocationProvenance,
   sanitizeQueuedLocationProvenance,
-  setObservationLocation,
   withLocationSource,
-  withoutLocationProvenance,
 } from './location-provenance.js'
 
 // ── Pure contract helpers ────────────────────────────────────────────────────
@@ -113,102 +106,6 @@ test('queue sanitizer leaves legacy payloads untouched and drops half/incompatib
   assert.equal('location_status' in wrong, false)
   const good = sanitizeQueuedLocationProvenance({ gps_latitude: null, gps_longitude: null, location_source: 'none', location_status: 'timeout' })
   assert.equal(good.location_status, 'timeout')
-  assert.deepEqual(withoutLocationProvenance({ a: 1, location_source: 'x', location_status: 'y' }), { a: 1 })
-})
-
-test('missing-schema detection covers absent columns and the absent RPC only', () => {
-  assert.equal(isMissingLocationProvenanceError({ code: 'PGRST204', message: "Could not find the 'location_source' column of 'observations' in the schema cache" }), true)
-  assert.equal(isMissingLocationProvenanceError({ code: '42703', message: 'column "location_status" of relation "observations" does not exist' }), true)
-  assert.equal(isMissingLocationProvenanceError({ code: 'PGRST202', message: 'Could not find the function public.set_observation_location(p_gps_accuracy, ...) in the schema cache' }), true)
-  assert.equal(isMissingLocationProvenanceError({ code: 'PGRST204', message: "Could not find the 'captured_at' column" }), false)
-  assert.equal(isMissingLocationProvenanceError({ code: '23514', message: 'violates check constraint observations_location_provenance_check' }), false)
-  assert.equal(isMissingLocationProvenanceError({ code: '42501', message: 'Observation not available to owner' }), false)
-})
-
-test('aware RPC request: complete seven arguments for manual assignment and deliberate clearing', () => {
-  assert.deepEqual(
-    buildSetObservationLocationArgs({ observationId: 7, lat: 63.4, lon: 10.4, source: 'manual', status: 'acquired' }),
-    {
-      p_observation_id: 7,
-      p_gps_latitude: 63.4,
-      p_gps_longitude: 10.4,
-      p_gps_altitude: null,
-      p_gps_accuracy: null,
-      p_location_source: 'manual',
-      p_location_status: 'acquired',
-    },
-  )
-  assert.deepEqual(
-    buildSetObservationLocationArgs({ observationId: 7, source: LOCATION_SOURCE.NONE, status: LOCATION_STATUS.SKIPPED }),
-    {
-      p_observation_id: 7,
-      p_gps_latitude: null,
-      p_gps_longitude: null,
-      p_gps_altitude: null,
-      p_gps_accuracy: null,
-      p_location_source: 'none',
-      p_location_status: 'skipped',
-    },
-  )
-  // Same enum pair for a new fix is allowed (device_gps → new device_gps).
-  assert.equal(buildSetObservationLocationArgs({ observationId: 7, lat: 1, lon: 2, source: 'device_gps', status: 'acquired' }).p_location_source, 'device_gps')
-  assert.equal(buildSetObservationLocationArgs({ observationId: 7, lat: 1, lon: 2, source: 'none', status: 'skipped' }), null)
-  assert.equal(buildSetObservationLocationArgs({ observationId: 7, source: 'manual', status: 'acquired' }), null)
-  assert.equal(buildSetObservationLocationArgs({ observationId: 7, lat: 1, lon: 2, source: 'manual' }), null)
-  assert.equal(buildSetObservationLocationArgs({ lat: 1, lon: 2, source: 'manual', status: 'acquired' }), null)
-})
-
-function _fakeClient({ rpcError = null, updateError = null } = {}) {
-  const calls = []
-  return {
-    calls,
-    async rpc(name, args) {
-      calls.push({ kind: 'rpc', name, args })
-      return { data: args.p_observation_id, error: rpcError }
-    },
-    from(table) {
-      const call = { kind: 'update', table, patch: null, filters: [] }
-      calls.push(call)
-      const builder = {
-        update(patch) { call.patch = patch; return builder },
-        eq(column, value) {
-          call.filters.push([column, value])
-          return call.filters.length >= 2 ? Promise.resolve({ error: updateError }) : builder
-        },
-      }
-      return builder
-    },
-  }
-}
-
-test('setObservationLocation writes through the RPC only', async () => {
-  const client = _fakeClient()
-  const result = await setObservationLocation(client, { observationId: 9, userId: 'u1', lat: 1, lon: 2, source: 'manual', status: 'acquired' })
-  assert.deepEqual(result, { error: null, legacyFallback: false })
-  assert.equal(client.calls.length, 1)
-  assert.equal(client.calls[0].name, 'set_observation_location')
-  assert.equal(client.calls[0].args.p_location_source, 'manual')
-})
-
-test('setObservationLocation falls back to a plain coordinate update only when the RPC is absent', async () => {
-  const missing = _fakeClient({ rpcError: { code: 'PGRST202', message: 'Could not find the function public.set_observation_location' } })
-  const result = await setObservationLocation(missing, { observationId: 9, userId: 'u1', lat: 1, lon: 2, source: 'manual', status: 'acquired' })
-  assert.deepEqual(result, { error: null, legacyFallback: true })
-  assert.deepEqual(missing.calls[1].patch, { gps_latitude: 1, gps_longitude: 2, gps_altitude: null, gps_accuracy: null })
-  assert.deepEqual(missing.calls[1].filters, [['id', 9], ['user_id', 'u1']])
-  assert.equal('location_source' in missing.calls[1].patch, false)
-
-  // A real refusal (non-owner, CHECK) is surfaced, never retried as a legacy write.
-  const denied = _fakeClient({ rpcError: { code: '42501', message: 'Observation not available to owner' } })
-  const deniedResult = await setObservationLocation(denied, { observationId: 9, userId: 'u1', lat: 1, lon: 2, source: 'manual', status: 'acquired' })
-  assert.equal(deniedResult.error.code, '42501')
-  assert.equal(denied.calls.length, 1)
-
-  // Invalid bundle never reaches the server.
-  const invalid = _fakeClient()
-  const invalidResult = await setObservationLocation(invalid, { observationId: 9, lat: 1, lon: 2, source: 'none', status: 'skipped' })
-  assert.ok(invalidResult.error)
-  assert.equal(invalid.calls.length, 0)
 })
 
 test('EXIF GPS source: original images are image_exif; Sporely Cam EXIF carries the written source', () => {
@@ -375,60 +272,15 @@ test('outcomes are not recorded outside a capture session', async () => {
 
 const queueSource = fs.readFileSync(new URL('./sync-queue.js', import.meta.url), 'utf8')
 
-function _queueFunction(name) {
-  const start = queueSource.search(new RegExp(`^(?:export )?(?:async )?function ${name}\\(`, 'm'))
-  assert.ok(start >= 0, `Missing production function ${name}`)
-  return queueSource.slice(start, queueSource.indexOf('\n}', start) + 2)
-}
-
-function _queueInsertRuntime(responses) {
-  const inserts = []
-  const context = vm.createContext({
-    console: { warn() {} },
-    isMissingLocationProvenanceError,
-    withoutLocationProvenance,
-    supabase: {
-      from(table) {
-        assert.equal(table, 'observations')
-        return {
-          insert(payload) {
-            inserts.push(structuredClone(payload))
-            const response = responses[inserts.length - 1]
-            return { select: () => ({ single: async () => response }) }
-          },
-        }
-      },
-    },
-  })
-  vm.runInContext(_queueFunction('_retryObservationInsertWithoutProvenance'), context)
-  return { context, inserts }
-}
-
-test('queue sanitizes provenance before the single observation insert', () => {
+test('queue sanitizes provenance before the frozen create marker and its single insert', () => {
+  // The INSERT sends the frozen marker's phase 1 (D0 §10): the pair is
+  // sanitized before the marker is built, and the INSERT is never retried
+  // with another payload.
   const sanitizeAt = queueSource.indexOf('sanitizeQueuedLocationProvenance(repairedPayload)')
-  const insertAt = queueSource.indexOf("supabase.from('observations').insert(repairedPayload)")
-  assert.ok(sanitizeAt > 0 && insertAt > sanitizeAt)
-})
-
-test('queue retries without the pair only when the target lacks the provenance columns', async () => {
-  const payload = { gps_latitude: 1, gps_longitude: 2, location_source: 'device_gps', location_status: 'acquired' }
-  const missing = { code: 'PGRST204', message: "Could not find the 'location_source' column of 'observations'" }
-  const { context, inserts } = _queueInsertRuntime([{ data: { id: 5 }, error: null }])
-  const result = await context._retryObservationInsertWithoutProvenance(missing, null, payload)
-  assert.equal(result.data.id, 5)
-  assert.equal(result.error, null)
-  assert.deepEqual(inserts, [{ gps_latitude: 1, gps_longitude: 2 }])
-  assert.deepEqual(result.payload, { gps_latitude: 1, gps_longitude: 2 })
-
-  // A CHECK refusal (or success) is not retried and keeps the payload.
-  const check = { code: '23514', message: 'violates check constraint "observations_location_provenance_check"' }
-  const second = _queueInsertRuntime([])
-  const refused = await second.context._retryObservationInsertWithoutProvenance(check, null, payload)
-  assert.equal(refused.error, check)
-  assert.equal(second.inserts.length, 0)
-  const ok = await second.context._retryObservationInsertWithoutProvenance(null, { id: 9 }, payload)
-  assert.equal(ok.payload, payload)
-  assert.equal(second.inserts.length, 0)
+  const freezeAt = queueSource.indexOf('_freezeCreateMarker(item, repairedPayload, queuedTaxonomySelection)')
+  const insertAt = queueSource.indexOf("supabase.from('observations').insert(marker.phase1)")
+  assert.ok(sanitizeAt > 0 && freezeAt > sanitizeAt && insertAt > freezeAt)
+  assert.equal(queueSource.indexOf('withoutLocationProvenance'), -1, 'no insert retry without the pair')
 })
 
 // Stale continuations must change neither the session outcome nor the

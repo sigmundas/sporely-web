@@ -133,6 +133,12 @@ WITH
     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
       AND n.nspname NOT LIKE 'pg\_%'
       AND p.oid IS DISTINCT FROM (SELECT oid FROM rpc)
+      -- save_observation (20261214120000) writes the provenance pair and
+      -- returns the caller's own row only: it locks the row by
+      -- user_id = auth.uid() and answers not_owner otherwise
+      -- (save_observation_test.sql). An owner-scoped writer, like the rpc.
+      AND p.oid IS DISTINCT FROM pg_catalog.to_regprocedure(
+            'public.save_observation(bigint,bigint,uuid,jsonb,jsonb,jsonb)')
       AND (pg_catalog.has_function_privilege('anon', p.oid, 'EXECUTE')
         OR pg_catalog.has_function_privilege('authenticated', p.oid, 'EXECUTE'))
       AND (p.prosrc ~ '(ingest_method|location_source|location_status)'

@@ -14,15 +14,15 @@ import { isBlob, normalizeIngestMethod } from './observation-shapes.js'
 import { normalizeObservationGeography } from './observation-geography.js'
 import {
   isProvenSporelySelection,
-  persistObservationIdentification,
-  persistObservationTaxonomySelection,
   resolveExternalTaxonomySelection,
   takeQueuedTaxonomySelection,
   taxonIdentityPatchForSelection,
 } from './taxonomy-v2.js'
 import { canPerformCloudMutation } from './capabilities.js'
-import { isMissingLocationProvenanceError, sanitizeQueuedLocationProvenance, withoutLocationProvenance } from './location-provenance.js'
-import { SYNC_IDENTITY_CONFLICT_CODE, SYNC_IDENTITY_CONFLICT_USER_MESSAGE, SyncIdentityConflictError, ensureSyncKey, fetchOwnRowBySyncKey, isSyncKey, isSyncKeyConflict, syncRowDifferences } from './sync-key.js'
+import { sanitizeQueuedLocationProvenance } from './location-provenance.js'
+import { SYNC_IDENTITY_CONFLICT_CODE, SYNC_IDENTITY_CONFLICT_USER_MESSAGE, SyncIdentityConflictError, ensureSyncKey, isSyncKey, isSyncKeyConflict, syncRowDifferences } from './sync-key.js'
+import { identityForSave, newMutationId, saveObservation, settleSaveAttempt } from './save-observation.js'
+import { buildCreateMarker, classifyFoundRow, isDefiniteInsertFailure, phase1Image, phase2UnitsState, reclassifyPhase2, rowHoldsRefusedIdentity, sameColumns } from './queue-create.js'
 
 const DB_NAME = 'sporely_sync'
 const STORE_NAME = 'offline_queue'
@@ -192,6 +192,29 @@ export function classifyQueueSyncError(error) {
     }
   }
 
+  if (String(error?.code || '') === CREATE_UNCERTAIN_CODE) {
+    // Never re-INSERTed automatically: the user chooses (D0 §10 point 3).
+    return {
+      syncErrorCode: CREATE_UNCERTAIN_CODE,
+      blockedReason: CREATE_UNCERTAIN_USER_MESSAGE,
+      syncErrorMessage: CREATE_UNCERTAIN_USER_MESSAGE,
+      isBlocked: true,
+      isRetryable: false,
+    }
+  }
+
+  if (error?.saveObservationBlocked === true) {
+    // A save_observation answer that waiting would only repeat.
+    const message = `The name could not be saved: ${String(error.message || error.hint || 'refused')}`
+    return {
+      syncErrorCode: 'save_refused',
+      blockedReason: message,
+      syncErrorMessage: message,
+      isBlocked: true,
+      isRetryable: false,
+    }
+  }
+
   if (isUndecodableImageError(error)) {
     return {
       syncErrorCode: 'image_undecodable',
@@ -294,14 +317,46 @@ async function _blobToStoredBytes(blob) {
 // Every caller closes the connection it opened once its transaction settles
 // (close() lets in-flight transactions finish). Leaving connections open leaks
 // one per queue operation and blocks any later version change of the database.
+//
+// Version 2 (D2) fences older app versions out of the queue: an item may now
+// carry a create marker whose INSERT left the name to phase 2, and an older
+// consumer would finalize it without its name. An older build opens version 1
+// and fails with a VersionError instead of consuming those items.
+const DB_VERSION = 2
+
+// A blocked open (an older tab still holds version 1 during the upgrade) is
+// a failure, retried later like any other: waiting for it would stall the
+// queue. A connection that opens after that is closed at once.
 function openDB() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1)
+    let settled = false
+    const req = indexedDB.open(DB_NAME, DB_VERSION)
     req.onupgradeneeded = e => {
-      e.target.result.createObjectStore(STORE_NAME, { keyPath: 'id', autoIncrement: true })
+      const db = e.target.result
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME, { keyPath: 'id', autoIncrement: true })
+      }
     }
-    req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error)
+    req.onsuccess = () => {
+      if (settled) {
+        req.result?.close?.()
+        return
+      }
+      settled = true
+      // Never hold up a later version change.
+      req.result.onversionchange = () => req.result.close()
+      resolve(req.result)
+    }
+    req.onerror = () => {
+      if (settled) return
+      settled = true
+      reject(req.error)
+    }
+    req.onblocked = () => {
+      if (settled) return
+      settled = true
+      reject(Object.assign(new Error('The upload queue is open in an older Sporely tab. Close or reload other Sporely tabs.'), { name: 'BlockedError' }))
+    }
   })
 }
 
@@ -313,8 +368,29 @@ function readAll(store) {
   })
 }
 
-function notifyQueueChanged() {
+// Queue changes are announced to the other tabs too: only one tab consumes
+// the queue, and the others show its items.
+let _queueChannel = null
+function _queueBroadcastChannel() {
+  if (_queueChannel || typeof globalThis.BroadcastChannel !== 'function') return _queueChannel
+  _queueChannel = new globalThis.BroadcastChannel('sporely-sync-queue')
+  _queueChannel.onmessage = () => _notifyQueueChangedHere()
+  // Never what keeps a process alive (Node's channel can be unref'd).
+  _queueChannel.unref?.()
+  return _queueChannel
+}
+
+function _notifyQueueChangedHere() {
   window.dispatchEvent(new CustomEvent(QUEUE_EVENT))
+}
+
+function notifyQueueChanged() {
+  _notifyQueueChangedHere()
+  try {
+    _queueBroadcastChannel()?.postMessage('changed')
+  } catch {
+    // Another tab simply refreshes on its next own event.
+  }
 }
 
 function notifySyncSuccess(detail) {
@@ -382,7 +458,9 @@ async function _updateQueueItem(itemId, updater) {
 
 function _updateQueueItemInDb(db, itemId, updater) {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite')
+    // Strict: an update that precedes a network call (an attempt or dispatch
+    // marker) is on disk before the request leaves.
+    const tx = db.transaction(STORE_NAME, 'readwrite', { durability: 'strict' })
     const store = tx.objectStore(STORE_NAME)
     let nextValue = null
     const req = store.get(itemId)
@@ -581,7 +659,8 @@ async function _enqueueObservation(obsPayload, imageEntries) {
     req.onerror = () => reject(req.error || tx.error)
     tx.oncomplete = () => {
       notifyQueueChanged()
-      triggerSync()
+      // A pass already running read the queue before this item existed.
+      triggerSync({ rerunIfActive: true })
       resolve()
     }
     tx.onerror = () => reject(tx.error)
@@ -592,19 +671,6 @@ async function _enqueueObservation(obsPayload, imageEntries) {
   } finally {
     db.close()
   }
-}
-
-// A target that predates the provenance migration rejects the two columns:
-// store the same observation with a NULL pair rather than block the queue.
-// Any other error (including a CHECK refusal) is returned unchanged.
-async function _retryObservationInsertWithoutProvenance(error, data, payload) {
-  if (!error || !isMissingLocationProvenanceError(error)) return { data, error, payload }
-  console.warn('[sync-queue] location provenance columns missing; inserting without provenance', {
-    message: error?.message || '',
-  })
-  const fallbackPayload = withoutLocationProvenance(payload)
-  const retry = await supabase.from('observations').insert(fallbackPayload).select('id').single()
-  return { data: retry.data, error: retry.error, payload: fallbackPayload }
 }
 
 export async function getQueuedObservations(userId) {
@@ -682,6 +748,9 @@ export async function deleteQueuedObservationsForUser(userId) {
 }
 
 export { QUEUE_EVENT, SYNC_SUCCESS_EVENT }
+
+// Listen from the start, so this tab sees the consuming tab's changes.
+if (typeof window !== 'undefined') _queueBroadcastChannel()
 
 let isSyncing = false
 
@@ -805,86 +874,6 @@ async function _ensureQueuedSyncKeys(items) {
 }
 
 
-/**
- * Persist a queued taxonomy selection, preserving an unresolved external one.
- *
- * Taxonomy-v2 closeout Stage 2 Part B. This used to call
- * `persistObservationTaxonomySelection` directly, which returns `false` for an
- * unresolved external selection WITHOUT persisting anything — and the queue
- * ignored the result. So a capture identified from an Artsorakel candidate
- * reached the cloud with its `(source_system, namespace, external_id)` tuple
- * silently dropped, exactly as the detail screen used to do.
- *
- * The identifier is now offered to `resolve_taxon_external_id_v2` first, then
- * identity and provenance are written together through the atomic writer.
- * `writeName` is false: the queued observation INSERT already wrote
- * genus/species/common_name, and a row carrying a name with no bound identity
- * is a coherent state — so no name/identity split is possible here.
- */
-export async function _persistQueuedTaxonomyIdentity(observationId, selection, deps = {}) {
-  const resolveExternal = deps.resolveExternal || resolveExternalTaxonomySelection
-  const persistAtomic = deps.persistAtomic || persistObservationIdentification
-  const persistNarrow = deps.persistNarrow || persistObservationTaxonomySelection
-
-  let resolved = selection
-  if (!isProvenSporelySelection(selection)) {
-    try {
-      resolved = await resolveExternal(selection)
-    } catch (error) {
-      // A failed resolution ATTEMPT is a state, not grounds to discard the
-      // provider's identifier.
-      console.warn('[sync-queue] external taxonomy resolution threw; keeping unresolved', error)
-      resolved = selection
-    }
-  }
-
-  const atomic = await persistAtomic(observationId, {
-    selection: resolved,
-    writeName: false,
-  })
-  if (atomic.applied) return
-
-  // The atomic writer is not deployed on this backend.
-  //
-  // A selection carrying external provenance MUST NOT be finalized here. Two
-  // earlier drafts got this wrong:
-  //
-  //   * warning and returning normally let `_runSyncQueue` continue to
-  //     `_finalizeSyncedQueueItem`, which confirms only the observation and
-  //     media before deleting the queue item and reporting success — so the
-  //     preserved tuple was lost from durable queued state without ever
-  //     reaching the observation;
-  //   * routing "proven" selections to the narrow guarded RPC also caught
-  //     successfully RESOLVED external selections, persisting their Sporely ID
-  //     while silently dropping the `(source_system, namespace, external_id)`
-  //     tuple they are required to retain.
-  //
-  // Throwing puts the item into the queue's ordinary retryable-failure path:
-  // `classifyQueueSyncError` defaults to `isRetryable: true`, the item is kept
-  // with its already-persisted `remoteObservationId`, and a retry reuses that
-  // observation rather than creating a duplicate. The tuple stays in durable
-  // queued state until the atomic write actually succeeds.
-  if (_selectionHasExternalProvenance(resolved)) {
-    const error = new Error(
-      'Cannot persist the preserved external taxonomy identity: the atomic '
-      + 'identification writer is unavailable on this backend.',
-    )
-    error.identificationUnavailable = true
-    throw error
-  }
-
-  // Native-only: no tuple to lose, and the guarded RPC writes a single column,
-  // so this cannot split or drop anything.
-  await persistNarrow(observationId, resolved)
-}
-
-/** Whether a selection carries a `(source, namespace, external_id)` tuple. */
-function _selectionHasExternalProvenance(selection) {
-  return Boolean(
-    selection?.sourceSystem && selection?.namespace && selection?.externalId,
-  )
-}
-
 async function _fetchRemoteObservationState(observationId, queuedImages, { writeProtected = false } = {}) {
   if (!observationId) {
     return {
@@ -963,6 +952,9 @@ async function _finalizeSyncedQueueItem(item, obsId, queuedImages, reason = 'loc
     observationId: obsId,
     imageCount: expectedImageCount,
     reason,
+    // Phase 2 was refused: the find was uploaded with its name only, or
+    // with no name when it had none to keep.
+    ...(options.identityRefused ? { identityRefused: true, nameKept: options.identityRefused.nameKept === true } : {}),
   })
 }
 
@@ -1054,35 +1046,9 @@ async function _findRemoteObservationForQueueItem(item, claimedRemoteIds = new S
   return pickRecoveredRemoteObservationId([rows[0].id], claimedRemoteIds)
 }
 
-// The identity columns this item's taxonomy step writes, or null without a
-// selection (then the row's identity must stay as the INSERT left it: empty).
-export function _identityColumnsForSelection(selection) {
-  const patch = taxonIdentityPatchForSelection(selection)
-  if (!patch) return null
-  return {
-    selected_sporely_taxon_id: isProvenSporelySelection(selection) ? selection.sporelyTaxonId : null,
-    ...patch,
-  }
-}
-
-// Compares a row's taxonomy identity with this item's: 'empty' (as its INSERT
-// left it), 'equal' (already this item's), or 'differs' (written elsewhere).
-// `selections` may list several of this item's own candidates: the queued
-// selection and the resolved target saved before an earlier write.
-export function _identityStateForSelection(row, selections) {
-  const identity = _fieldsWrittenAfterInsert(row).filter(field => field !== 'image_key' && field !== 'thumb_key')
-  if (!identity.length) return 'empty'
-  const candidates = (Array.isArray(selections) ? selections : [selections]).filter(Boolean)
-  const equal = candidates.some(selection => {
-    const target = _identityColumnsForSelection(selection)
-    return target && !syncRowDifferences(target, row, { table: 'observations' }).length
-  })
-  return equal ? 'equal' : 'differs'
-}
-
 // The exact selection this item will write: a proven selection as is, an
 // external one offered to the resolver first (a failed resolution keeps the
-// identifier, as _persistQueuedTaxonomyIdentity does).
+// identifier).
 async function _resolveTaxonomyWriteTarget(selection) {
   if (isProvenSporelySelection(selection)) return selection
   try {
@@ -1091,27 +1057,6 @@ async function _resolveTaxonomyWriteTarget(selection) {
     console.warn('[sync-queue] external taxonomy resolution threw; keeping unresolved', error)
     return selection
   }
-}
-
-// The earlier POST with this key landed (23505 on the named index). The
-// fetched row is the recovery base: its INSERT fields must equal this item's,
-// and every field the item writes later (taxonomy identity, cover) must be
-// either empty, as the INSERT left it, or already equal to this item's own
-// value. Equal populated fields are steps already done; any other value was
-// written elsewhere and fails visibly. Never PATCH on adoption.
-async function _adoptObservationBySyncKey(insertPayload, claimedRemoteIds, { selection = null, firstImageSyncKey = null } = {}) {
-  const row = await fetchOwnRowBySyncKey(supabase, 'observations', {
-    userId: insertPayload.user_id,
-    syncKey: insertPayload.sync_key,
-  })
-  if (claimedRemoteIds.has(row.id)) throw new SyncIdentityConflictError('observations', 'claimed')
-  const fields = syncRowDifferences(insertPayload, row, { table: 'observations' })
-  const identityState = _identityStateForSelection(row, selection)
-  if (identityState === 'differs') fields.push('taxon_identity')
-  const coverSet = _fieldsWrittenAfterInsert(row).some(field => field === 'image_key' || field === 'thumb_key')
-  if (coverSet && !await _coverIsOwnFirstImage(row, insertPayload.user_id, firstImageSyncKey)) fields.push('cover')
-  if (fields.length) throw new SyncIdentityConflictError('observations', 'content', { fields })
-  return { id: row.id, taxonomyDone: Boolean(selection) && identityState === 'equal' }
 }
 
 // Whether a populated cover is exactly what this item's first image sets: the
@@ -1132,21 +1077,476 @@ async function _coverIsOwnFirstImage(row, userId, firstImageSyncKey) {
   return row.image_key === imageKey && row.thumb_key === getVariantPath(imageKey, 'thumb')
 }
 
-// Before a pending taxonomy write, re-read the row: write only while its
-// identity is still empty; if it is already this item's, the step is done;
-// anything else was written elsewhere and fails visibly.
-async function _reconcileObservationIdentity(observationId, selection) {
+// ── Sync-integrity D2 stage 2: creation in two phases (D0 §10) ──────────────
+
+export const CREATE_UNCERTAIN_CODE = 'create_uncertain'
+export const CREATE_UNCERTAIN_USER_MESSAGE = 'This find may not have reached the cloud, and it is not there now. Upload it again or delete it.'
+
+// The upload of a capture whose INSERT had an unknown outcome found no row
+// with its sync_key. It is never re-INSERTed automatically (D0 §10 point 3):
+// the user chooses, with recreateQueuedObservation().
+export class CreateUncertainError extends Error {
+  constructor() {
+    super(CREATE_UNCERTAIN_USER_MESSAGE)
+    this.name = 'CreateUncertainError'
+    this.code = CREATE_UNCERTAIN_CODE
+  }
+}
+
+// A save_observation answer the queue cannot fix by waiting: a client defect
+// or a refusal that a retry would only repeat. The item is blocked visibly.
+const SAVE_BLOCKING_HINTS = new Set(['invalid_input', 'invalid_identity', 'not_owner', 'sporely_requires_read_committed'])
+
+function _saveOutcomeError(outcome) {
+  const error = new Error(String(outcome?.message || 'The name could not be saved'))
+  error.code = outcome?.code || null
+  error.hint = outcome?.hint || null
+  error.saveObservationBlocked = SAVE_BLOCKING_HINTS.has(outcome?.hint)
+  return error
+}
+
+// The owner-wide `save_budget` pause outlives the page (D0 §3.4): it is kept
+// in localStorage (and in memory, should storage fail) and nothing is sent to
+// save_observation or settle for that owner before it ends. A `taxon_rate`
+// pause is kept on the item's marker.
+const SAVE_BUDGET_PAUSE_PREFIX = 'sporely-save-budget-pause:'
+const _memorySaveBudgetPause = new Map()
+// D0 §6: an attempt older than this is never delivered again; it is settled.
+const SAVE_ATTEMPT_DEADLINE_MS = 25 * 24 * 3600 * 1000
+
+function _saveBudgetPauseUntil(userId) {
+  let stored = 0
+  try {
+    const until = Number(globalThis.localStorage?.getItem(`${SAVE_BUDGET_PAUSE_PREFIX}${userId}`))
+    if (Number.isFinite(until)) stored = until
+  } catch {
+    stored = 0
+  }
+  return Math.max(stored, _memorySaveBudgetPause.get(userId) || 0)
+}
+
+function _recordSaveBudgetPause(userId, retryAfterSeconds) {
+  const until = Date.now() + Math.max(1, Number(retryAfterSeconds) || 1) * 1000
+  _memorySaveBudgetPause.set(userId, Math.max(until, _memorySaveBudgetPause.get(userId) || 0))
+  try {
+    globalThis.localStorage?.setItem(`${SAVE_BUDGET_PAUSE_PREFIX}${userId}`, String(until))
+  } catch (error) {
+    console.warn('[sync-queue] could not persist the save pause', error?.message || error)
+  }
+  return until
+}
+
+function _savePauseMessage(until) {
+  const minutes = Math.max(1, Math.ceil((until - Date.now()) / 60_000))
+  return `Waiting: the save limit was reached. Upload resumes in about ${minutes} min.`
+}
+
+// Whether phase 2 must wait; the message to show, or null.
+function _activePhase2Pause(userId, phase2) {
+  const now = Date.now()
+  const ownerUntil = _saveBudgetPauseUntil(userId)
+  if (ownerUntil > now) return _savePauseMessage(ownerUntil)
+  const itemUntil = Number(phase2?.notBefore) || 0
+  if (itemUntil > now) return _savePauseMessage(itemUntil)
+  return null
+}
+
+// Every 429 an outcome carries: its own, the one a settle met, and the one
+// that preceded a settle (saveObservation's `rateLimited`). Each counts.
+function _limitedOutcomes(outcome) {
+  return [outcome, outcome?.blockedBy, outcome?.rateLimited].filter(candidate => candidate?.kind === 'rate_limited')
+}
+
+function _limitedOutcome(outcome) {
+  return _limitedOutcomes(outcome)[0] || null
+}
+
+// Persist every wait by its scope, keeping the later deadline of each.
+async function _recordPhase2Limit(itemId, userId, outcome) {
+  let marker = null
+  for (const limited of _limitedOutcomes(outcome)) {
+    const until = Date.now() + Math.max(1, Number(limited.retryAfterSeconds) || 1) * 1000
+    if (limited.reason === 'taxon_rate') {
+      marker = await _updateQueueItem(itemId, current => (current?.createMarker?.phase2 ? {
+        ...current,
+        createMarker: { ...current.createMarker, phase2: { ...current.createMarker.phase2, notBefore: Math.max(until, Number(current.createMarker.phase2.notBefore) || 0) } },
+      } : current)).then(updated => updated?.createMarker || null)
+    } else {
+      _recordSaveBudgetPause(userId, limited.retryAfterSeconds)
+    }
+  }
+  return marker
+}
+
+// A settle or save that could not run because the observation is gone or not
+// this owner's (D0 §3.6 rule 1): the item is blocked for review, and the rest
+// of the queue goes on.
+function _missingRemote(outcome) {
+  return outcome?.hint === 'not_owner' || outcome?.blockedBy?.hint === 'not_owner'
+}
+
+function _missingRemoteError() {
+  return _saveOutcomeError({ hint: 'not_owner', code: '42501', message: 'This find is no longer in the cloud' })
+}
+
+async function _updateCreatePhase2(itemId, patch, { when = null } = {}) {
+  let applied = false
+  const updated = await _updateQueueItem(itemId, current => {
+    const phase2 = current?.createMarker?.phase2
+    if (!phase2 || (when && !when(phase2))) return current
+    applied = true
+    return { ...current, createMarker: { ...current.createMarker, phase2: { ...phase2, ...patch } } }
+  })
+  if (when && !applied) return null
+  return updated?.createMarker || null
+}
+
+// A fresh attempt: a new id, nothing dispatched, its own deadline.
+function _freshPhase2Attempt(extra = {}) {
+  return { mutationId: newMutationId(), dispatchedAt: null, firstDispatchedAt: null, reused: false, ...extra }
+}
+
+/**
+ * Freeze this item's create marker (D0 §10 point 1) and persist it before
+ * anything is sent. The identity is resolved first: phase 2 sends exactly
+ * the frozen target. Returns null when the item is gone or has no committed
+ * sync key yet (the marker is never frozen without one).
+ */
+async function _freezeCreateMarker(item, insertPayload, selection) {
+  if (!isSyncKey(insertPayload?.sync_key)) return null
+  let identity = null
+  if (selection) {
+    const target = await _resolveTaxonomyWriteTarget(selection)
+    const columns = taxonIdentityPatchForSelection(target)
+    if (columns) {
+      identity = identityForSave({
+        columns,
+        sporelyTaxonId: isProvenSporelySelection(target) ? target.sporelyTaxonId : null,
+        names: { genus: insertPayload.genus, species: insertPayload.species, common_name: insertPayload.common_name },
+      })
+    }
+  }
+  // An item from an older version may have INSERTed its full payload (name
+  // included) already; its phase 1 is that payload, and an identity it
+  // recorded as written is done.
+  const legacyInsert = Boolean(item.remoteObservationId)
+    || (Number(item.syncInsertAttemptedAt) > 0 && item.legacyRecoveryPending !== true)
+  const marker = buildCreateMarker(insertPayload, {
+    identity,
+    mutationId: identity ? newMutationId() : undefined,
+    legacyInsert,
+  })
+  if (marker.phase2 && legacyInsert && item.taxonomyIdentityDone === true) marker.phase2.done = true
+  const updated = await _updateQueueItem(item.id, current => current ? { ...current, createMarker: current.createMarker || marker } : current)
+  return updated?.createMarker || null
+}
+
+/**
+ * The INSERT's outcome is unknown, or its key already exists: look the row up
+ * by owner and sync_key and compare it with the frozen marker (D0 §10 point
+ * 3). Returns { id, phase2Done }; throws CreateUncertainError when the lookup
+ * found nothing, SyncIdentityConflictError for review, and a plain
+ * (retryable) error when the lookup or a settle could not be completed.
+ */
+async function _adoptCreatedObservation(item, marker, userId, claimedRemoteIds, firstImageSyncKey) {
+  const syncKey = marker.phase1.sync_key
   const { data, error } = await supabase
     .from('observations')
-    .select('id, selected_sporely_taxon_id, taxon_identity_state, taxon_identity_source_system, taxon_identity_namespace, taxon_identity_external_id, taxon_identity_raw_external_id')
-    .eq('id', observationId)
-    .limit(1)
+    .select('*')
+    .eq('user_id', userId)
+    .eq('sync_key', syncKey)
+    .limit(2)
   if (error) throw error
-  const row = Array.isArray(data) ? data[0] : null
-  if (!row) throw new Error(`Observation ${observationId} could not be read before its identity write; it will be retried`)
-  const state = _identityStateForSelection(row, selection)
-  if (state === 'differs') throw new SyncIdentityConflictError('observations', 'content', { fields: ['taxon_identity'] })
-  return state
+  const rows = (Array.isArray(data) ? data : [])
+    .filter(row => String(row?.user_id || '') === String(userId) && row?.sync_key === syncKey)
+  if (!rows.length) throw new CreateUncertainError()
+  if (rows.length > 1) throw new Error('Could not read back the existing observation for this upload; it will be retried')
+  const row = rows[0]
+  if (claimedRemoteIds.has(row.id)) throw new SyncIdentityConflictError('observations', 'claimed')
+
+  const decision = classifyFoundRow(marker, row)
+  const fields = decision.action === 'review' ? [...decision.fields] : []
+  const coverSet = _fieldsWrittenAfterInsert(row).some(field => field === 'image_key' || field === 'thumb_key')
+  if (coverSet && !await _coverIsOwnFirstImage(row, userId, firstImageSyncKey)) fields.push('cover')
+  if (fields.length) {
+    // A second consumer (no Web Locks) may have adopted this row and moved
+    // phase 2 on since this snapshot: its writes are this item's own. Resume
+    // from the current item instead of calling them a conflict.
+    const current = await _readQueueItem(item.id)
+    if (current && (current.remoteObservationId
+      || current.createMarker?.phase2?.mutationId !== marker.phase2?.mutationId)) {
+      throw new Error('This upload was taken further by another tab; it will resume from there')
+    }
+    throw new SyncIdentityConflictError('observations', 'content', { fields })
+  }
+
+  if (decision.action === 'adopt') return { id: row.id, phase2Done: true }
+  if (decision.action === 'adopt_phase2') return { id: row.id, phase2Done: false }
+
+  // settle_phase2: the row holds what phase 2 writes. Phase 2 may have run
+  // (its delivery is the only one that can carry this id): settle the id
+  // and branch on the original before adopting.
+  const pause = _activePhase2Pause(userId, marker.phase2)
+  if (pause) throw new Error(pause)
+  const settled = await settleSaveAttempt(supabase, row.id, marker.phase2.mutationId)
+  await _recordPhase2Limit(item.id, userId, settled)
+  if (_missingRemote(settled)) throw _missingRemoteError()
+  // A reused id is never settled again: the row already holds phase 2's
+  // values, which is all this item asked for (D0 §3.6 rule 3).
+  if (settled.reused || settled.blockedBy?.reused) return { id: row.id, phase2Done: true }
+  if (settled.kind === 'unknown') throw new Error('The name of this find could not be checked yet; it will be retried')
+  if (phase2UnitsState(marker, settled.row) !== 'phase2') {
+    throw new SyncIdentityConflictError('observations', 'content', { fields: ['taxon_identity'] })
+  }
+  return { id: row.id, phase2Done: true }
+}
+
+async function _readOwnObservation(observationId) {
+  const { data, error } = await supabase.from('observations').select('*').eq('id', observationId).limit(1)
+  if (error) throw error
+  return Array.isArray(data) ? data[0] || null : null
+}
+
+// Whether the row is exactly what an older version of this item left: its
+// INSERT's name, assessment and species_guess, with the identity columns its
+// former identification RPC wrote (that RPC never wrote the name).
+function _rowHoldsLegacyTarget(row, marker, targets) {
+  return (Array.isArray(targets) ? targets : []).some(target => {
+    const patch = taxonIdentityPatchForSelection(target)
+    if (!patch) return false
+    return sameColumns({
+      ...phase1Image(marker),
+      ...patch,
+      selected_sporely_taxon_id: isProvenSporelySelection(target) ? target.sporelyTaxonId : null,
+    }, row)
+  })
+}
+
+/**
+ * An item an older version INSERTed (with its name) before D1 numbered rows:
+ * its row may have been edited since and still read version 1. Phase 2 is
+ * sent only once the current row proves the identity units are as that
+ * INSERT left them, and then against the row's current version.
+ */
+async function _verifyLegacyPhase2(itemId, observationId, marker, item) {
+  const row = await _readOwnObservation(observationId)
+  if (!row) throw _missingRemoteError()
+  const sentId = marker.phase2.mutationId
+  const state = phase2UnitsState(marker, row)
+  if (state === 'phase2' || _rowHoldsLegacyTarget(row, marker, item?.taxonomyWriteTargets)) {
+    return _updateCreatePhase2(itemId, { done: true, identityOutcome: 'none' }, { when: current => current.mutationId === sentId })
+  }
+  // Phase 2 runs automatically only at version 1, and only over the units as
+  // the INSERT left them (D0 §10 point 4). Anything else, including those
+  // values restored at a later version, is for review.
+  if (state !== 'phase1' || Number(row.row_version) !== 1) {
+    throw new SyncIdentityConflictError('observations', 'content', { fields: ['taxon_identity'] })
+  }
+  return _updateCreatePhase2(itemId, { verifiedAt: Date.now() }, { when: current => current.mutationId === sentId })
+}
+
+/**
+ * Phase 2 (D0 §10 point 4): the frozen identity request against version 1,
+ * with its persisted mutation id. A request dispatched by an earlier pass
+ * (or older than the attempt deadline) has an unknown outcome and is
+ * settled, never sent again (D0 §3.6 rule 2, §6).
+ *
+ * Returns { marker } when phase 2 is finished, { waiting: message } when it
+ * must wait for a 429 pause, { gone: true } when the item was removed.
+ * Throws SyncIdentityConflictError for review and a plain error to retry.
+ */
+async function _runCreatePhase2(itemId, observationId, marker, userId, item = null) {
+  for (let round = 0; round < 3; round += 1) {
+    let phase2 = marker?.phase2
+    if (!phase2) return { gone: true }
+    if (phase2.done) return { marker }
+    const pause = _activePhase2Pause(userId, phase2)
+    if (pause) return { waiting: pause }
+
+    if (phase2.reused) {
+      // A reused id is never settled: settle would return another payload's
+      // receipt (D0 §3.4). Decide from the current row.
+      const row = await _readOwnObservation(observationId)
+      if (row && phase2UnitsState(marker, row) === 'phase2') {
+        marker = await _updateCreatePhase2(itemId, { done: true, identityOutcome: 'none' })
+        return marker ? { marker } : { gone: true }
+      }
+      throw new SyncIdentityConflictError('observations', 'content', { fields: ['taxon_identity'] })
+    }
+
+    if (marker.legacyInsert && !phase2.verifiedAt && !phase2.dispatchedAt) {
+      marker = (await _verifyLegacyPhase2(itemId, observationId, marker, item))
+        || (await _readQueueItem(itemId))?.createMarker || null
+      if (!marker) return { gone: true }
+      continue
+    }
+
+    const now = Date.now()
+    const first = Number(phase2.firstDispatchedAt) || 0
+    const outOfDate = first > 0 && (now - first > SAVE_ATTEMPT_DEADLINE_MS || first > now + 60_000)
+    let outcome
+    if (phase2.dispatchedAt || outOfDate) {
+      outcome = await settleSaveAttempt(supabase, observationId, phase2.mutationId)
+    } else {
+      // Claimed in the same transaction that reads it: another tab or pass
+      // that dispatched this attempt first makes this one settle instead.
+      const claimed = await _updateCreatePhase2(itemId, { dispatchedAt: now, firstDispatchedAt: first || now }, {
+        when: current => !current.dispatchedAt && current.mutationId === phase2.mutationId && !current.done,
+      })
+      if (!claimed) {
+        marker = (await _readQueueItem(itemId))?.createMarker || null
+        continue
+      }
+      marker = claimed
+      outcome = await saveObservation(supabase, {
+        observationId,
+        expectedRowVersion: phase2.expectedRowVersion,
+        changes: phase2.changes,
+        identity: phase2.identity,
+      }, { mutationId: phase2.mutationId })
+    }
+
+    // Every answer updates the marker only while it still holds the attempt
+    // it answers: a stale answer, for example from a second consumer
+    // without Web Locks, reloads the marker instead of replacing a newer
+    // attempt.
+    const sentId = phase2.mutationId
+    const answer = async patch => {
+      const updated = await _updateCreatePhase2(itemId, patch, { when: current => current.mutationId === sentId })
+      if (updated) return { marker: updated }
+      const reloaded = (await _readQueueItem(itemId))?.createMarker || null
+      return reloaded ? { marker: reloaded, stale: true } : { gone: true }
+    }
+
+    const limited = _limitedOutcome(outcome)
+    marker = (await _recordPhase2Limit(itemId, userId, outcome)) || marker
+    if (_missingRemote(outcome)) throw _missingRemoteError()
+
+    let next
+    switch (outcome.kind) {
+      case 'saved':
+        next = await answer({ done: true, identityOutcome: outcome.identityOutcome || 'none', releaseId: outcome.releaseId ?? null })
+        if (next.gone) return next
+        marker = next.marker
+        if (next.stale) continue
+        return { marker }
+      case 'refused': {
+        // The concept is not in the active release and there is no provider
+        // tuple to fall back on: nothing was written. The chosen name is
+        // kept (owner, 2026-12-16): one follow-up save writes it as a plain
+        // name, with no concept, so the find arrives named and the taxon can
+        // be chosen again on its page. The user is told.
+        const refusedIdentity = phase2.identity
+        const plain = { action: 'clear', genus: refusedIdentity?.genus ?? null, species: refusedIdentity?.species ?? null, common_name: refusedIdentity?.common_name ?? null }
+        const hasName = Boolean(plain.genus || plain.species || plain.common_name)
+        if (refusedIdentity?.action !== 'clear' && hasName) {
+          // The refused taxon's assessment is withheld (D0 §4.4); the
+          // replacement still carries the pair, both NULL.
+          next = await answer({
+            ..._freshPhase2Attempt(),
+            identity: plain,
+            changes: { red_list_category: null, red_list_categories_json: null },
+            refused: true,
+            nameKept: true,
+            refusedIdentity,
+            releaseId: outcome.releaseId ?? null,
+          })
+          if (next.gone) return next
+          marker = next.marker
+          continue
+        }
+        next = await answer({ done: true, refused: true, nameKept: false, releaseId: outcome.releaseId ?? null })
+        if (next.gone) return next
+        marker = next.marker
+        if (next.stale) continue
+        return { marker }
+      }
+      case 'conflict':
+      case 'abandoned': {
+        const verdict = reclassifyPhase2(marker, outcome.row)
+        if (verdict === 'done') {
+          // Another client wrote the identity that was refused here: the
+          // find has it, so nothing was refused for the user.
+          next = await answer({ done: true, identityOutcome: 'none', ...(rowHoldsRefusedIdentity(marker, outcome.row) ? { refused: false } : {}) })
+        } else if (verdict === 'resend' && phase2.expectedRowVersion === 1) {
+          // Still version 1, as phase 1 left it: the same request as a new
+          // attempt with a fresh id (D0 §3.4), after any 429 that preceded it.
+          next = await answer(_freshPhase2Attempt())
+          if (next.gone) return next
+          marker = next.marker
+          continue
+        } else {
+          throw new SyncIdentityConflictError('observations', 'content', { fields: ['taxon_identity'] })
+        }
+        if (next.gone) return next
+        marker = next.marker
+        if (next.stale) continue
+        return { marker }
+      }
+      case 'rate_limited':
+        // Definite: nothing was recorded and no delivery is open. The same
+        // request is sent again with the same id once the pause is over.
+        next = await answer({ dispatchedAt: null })
+        if (next.gone) return next
+        marker = next.marker
+        continue
+      case 'unknown': {
+        if (outcome.reused || outcome.blockedBy?.reused) {
+          // Persisted before anything else, so a later pass never settles it.
+          next = await answer({ reused: true })
+          if (next.gone) return next
+          marker = next.marker
+          continue
+        }
+        // The attempt stays dispatched: the next pass settles it before
+        // anything else is sent for this observation.
+        if (limited) return { waiting: _activePhase2Pause(userId, marker?.phase2) || _savePauseMessage(Date.now() + 1000) }
+        throw new Error('The name of this find was sent but its outcome is not known yet; it will be checked')
+      }
+      case 'error':
+      default:
+        // Definite: nothing was recorded. A later attempt gets a fresh id.
+        await answer(_freshPhase2Attempt())
+        throw _saveOutcomeError(outcome)
+    }
+  }
+  throw new Error('The name of this find kept conflicting; it will be retried')
+}
+
+async function _readQueueItem(itemId) {
+  const items = await _readQueueItems()
+  return (items || []).find(item => item?.id === itemId) || null
+}
+
+/**
+ * The user's answer to a create-uncertain item: upload it again. The same
+ * sync_key is sent, so a row that appears meanwhile is found, never
+ * duplicated. An INSERT an older version sent with the name is sent again in
+ * the two-phase form; the old payload is kept to recognise a late delivery.
+ */
+export async function recreateQueuedObservation(queueId) {
+  const numId = parseInt(String(queueId).replace('queued-', ''), 10)
+  if (!numId) return
+  await _updateQueueItem(numId, current => {
+    if (!current || current.syncErrorCode !== CREATE_UNCERTAIN_CODE) return current
+    let createMarker = current.createMarker
+    if (createMarker?.legacyInsert && createMarker.phase2 && !createMarker.phase2.done) {
+      const fresh = buildCreateMarker(createMarker.phase1, {
+        identity: createMarker.phase2.identity,
+        mutationId: createMarker.phase2.mutationId,
+      })
+      createMarker = {
+        ...createMarker,
+        legacyInsert: false,
+        phase1: fresh.phase1,
+        priorPhase1: [...(createMarker.priorPhase1 || []), createMarker.phase1],
+      }
+    }
+    return { ...buildQueueStatusUpdate(current, null), createMarker, syncInsertAttemptedAt: null, legacyRecoveryPending: false }
+  })
+  notifyQueueChanged()
+  // The click may land during a pass that already skipped this item.
+  triggerSync({ rerunIfActive: true })
 }
 
 async function _persistQueuedObservationIdentifications({
@@ -1338,10 +1738,9 @@ async function _runSyncQueue() {
       // A row linked by the one-time legacy recovery is never written to:
       // no cover keys and no taxonomy identity; only children are uploaded.
       let observationWriteProtected = item.remoteObservationRecovery === 'legacy'
-      let taxonomyIdentityDone = item.taxonomyIdentityDone === true
 
-      // Built before recovery: the legacy lookup and key adoption both
-      // compare the cloud row against exactly what this item would insert.
+      // Built before recovery: the legacy lookup compares the cloud row
+      // against exactly what this item would insert.
       let repairedPayload = {
         ...queuedDatabasePayload,
         user_id: authUserId,
@@ -1405,68 +1804,11 @@ async function _runSyncQueue() {
         }
       }
 
-      // 1. Upload parent observation once, then persist the remote ID for retries.
-      if (!obsId) {
-        // No POST without a committed key.
-        if (!isSyncKey(repairedPayload.sync_key)) throw new Error('Queued observation has no sync key yet; it will be retried')
-        await _setQueueSyncStatus(item.id, 'saving-observation', {
-          syncImageCount: queuedImages.length,
-        })
-        // Persist the attempt marker BEFORE the network request: if the
-        // response is lost (transport drop after server accept), the next
-        // pass repeats this POST with the same key and adopts on the 23505.
-        // The one-time legacy lookup is spent from here on.
-        await _updateQueueItem(item.id, current => current ? {
-          ...current,
-          syncInsertAttemptedAt: Date.now(),
-          legacyRecoveryPending: false,
-        } : current)
-        updateUploadForegroundService('Saving observation…')
-
-        _debugQueue('observation insert payload', {
-          itemId: item.id,
-          authUserId,
-          queueUserId,
-          observationOwnerFieldName: 'user_id',
-          observationOwnerValue: authUserId,
-          payloadKeys: Object.keys(repairedPayload).sort(),
-        })
-
-        let { data: obsData, error } = await supabase.from('observations').insert(repairedPayload).select('id').single()
-        ;({ data: obsData, error, payload: repairedPayload } = await _retryObservationInsertWithoutProvenance(error, obsData, repairedPayload))
-        if (error?.message?.includes('captured_at')) {
-          const { captured_at: _capturedAt, ...payloadWithout } = repairedPayload
-          ;({ data: obsData, error } = await supabase.from('observations').insert(payloadWithout).select('id').single())
-        }
-        if (error?.message?.includes('is_draft') || error?.message?.includes('location_precision')) {
-          const { is_draft: _isDraft, location_precision: _locationPrecision, ...payloadWithoutPhase7 } = repairedPayload
-          ;({ data: obsData, error } = await supabase.from('observations').insert(payloadWithoutPhase7).select('id').single())
-        }
-        if (error && isSyncKeyConflict(error, 'observations')) {
-          const adopted = await _adoptObservationBySyncKey(repairedPayload, claimedRemoteIds, {
-            selection: queuedTaxonomySelection,
-            firstImageSyncKey: queuedImages[0]?.syncKey || null,
-          })
-          obsData = { id: adopted.id }
-          taxonomyIdentityDone = adopted.taxonomyDone
-          error = null
-        }
-        if (error) throw error
-
-        obsId = obsData.id
-        claimedRemoteIds.add(obsId)
-        const updatedItem = await _updateQueueItem(item.id, current => ({
-          ...current,
-          remoteObservationId: obsId,
-          // Completed steps are persisted with the link and never repeated.
-          ...(taxonomyIdentityDone ? { taxonomyIdentityDone: true } : {}),
-          obsPayload: {
-            ...(repairedPayload || current.obsPayload || {}),
-            aiIdentificationRuns: queuedAiIdentificationRuns,
-            ...(queuedTaxonomySelection ? { taxonomySelection: queuedTaxonomySelection } : {}),
-          },
-        }))
-        if (!updatedItem) continue
+      // A pre-key item whose keyless INSERT has an unknown outcome and could
+      // not be linked: that INSERT may have landed under no key, so a keyed
+      // INSERT could duplicate it. Only the user decides (Upload again).
+      if (!obsId && item.legacyRecoveryPending === true && Number(item.syncInsertAttemptedAt) > 0) {
+        throw new CreateUncertainError()
       }
 
       // Legacy recovery never links an item with observation-level data to
@@ -1474,38 +1816,110 @@ async function _runSyncQueue() {
       if (observationWriteProtected && queuedAiIdentificationRuns.length) {
         throw new SyncIdentityConflictError('observations', 'legacy-identification')
       }
-      if (queuedTaxonomySelection) {
-        if (observationWriteProtected) throw new SyncIdentityConflictError('observations', 'legacy-identity')
-        // Written at most once: a completed write is recorded and never
-        // repeated, so a later edit elsewhere is never overwritten. A pending
-        // write first re-reads the row and proceeds only while it is empty.
-        if (!taxonomyIdentityDone) {
-          await _setQueueSyncStatus(item.id, 'saving-taxonomy-identity', {
-            syncImageCount: queuedImages.length,
-          })
-          // Order matters. 1) Resolve the exact target (asynchronous, may
-          // take a while). 2) Persist it BEFORE any RPC, added to every target
-          // saved by earlier attempts: after a lost response or crash the row
-          // may hold any of them, and each counts as this item's own. 3) Only
-          // then re-read the row, so the decision to write uses the latest
-          // state: empty -> write; already ours -> done; anything else (for
-          // example an edit made while resolution was pending) -> fail
-          // visibly without an RPC. 4) The writer sends the target unchanged.
-          const target = await _resolveTaxonomyWriteTarget(queuedTaxonomySelection)
-          const savedTargets = [...(Array.isArray(item.taxonomyWriteTargets) ? item.taxonomyWriteTargets : []), target]
-          const savedItem = await _updateQueueItem(item.id, current => current ? {
-            ...current,
-            taxonomyWriteTargets: [...(Array.isArray(current.taxonomyWriteTargets) ? current.taxonomyWriteTargets : []), target],
-          } : current)
-          if (!savedItem) continue
-          if (await _reconcileObservationIdentity(obsId, [queuedTaxonomySelection, ...savedTargets]) === 'empty') {
-            await _persistQueuedTaxonomyIdentity(obsId, target, { resolveExternal: async selection => selection })
-          }
-          taxonomyIdentityDone = true
-          const updatedItem = await _updateQueueItem(item.id, current => current ? { ...current, taxonomyIdentityDone: true } : current)
-          if (!updatedItem) continue
-        }
+      if (observationWriteProtected && queuedTaxonomySelection) {
+        throw new SyncIdentityConflictError('observations', 'legacy-identity')
       }
+
+      // D0 §10: the create marker freezes both phases before anything is
+      // sent; every later pass sends and compares exactly that.
+      let marker = item.createMarker || null
+      if (!marker && !observationWriteProtected) {
+        // No marker without a committed key: a failed key backfill is
+        // retried, not mistaken for a removed item.
+        if (!isSyncKey(repairedPayload.sync_key)) throw new Error('Queued observation has no sync key yet; it will be retried')
+        marker = await _freezeCreateMarker(item, repairedPayload, queuedTaxonomySelection)
+        if (!marker) continue
+      }
+
+      // 1. Create the observation once (phase 1). The INSERT is never
+      // repeated automatically: after an ambiguous failure the row is looked
+      // up by its sync_key and compared with the marker.
+      if (!obsId) {
+        // No POST without a committed key.
+        if (!isSyncKey(marker.phase1?.sync_key)) throw new Error('Queued observation has no sync key yet; it will be retried')
+        await _setQueueSyncStatus(item.id, 'saving-observation', {
+          syncImageCount: queuedImages.length,
+        })
+        let adopted = null
+        // A legacy (pre-key) item whose keyless lookup just found nothing
+        // never sent this key: its INSERT is still to come.
+        const insertOutcomeUnknown = Number(item.syncInsertAttemptedAt) > 0 && item.legacyRecoveryPending !== true
+        if (insertOutcomeUnknown) {
+          adopted = await _adoptCreatedObservation(item, marker, authUserId, claimedRemoteIds, queuedImages[0]?.syncKey || null)
+        } else {
+          // Persist the attempt marker BEFORE the network request: once it
+          // is set, the outcome of this INSERT is unknown until an answer
+          // proves it, and no later pass repeats it.
+          // Claimed in the transaction that reads it: a second tab or pass
+          // that saw the same unattempted item sends nothing.
+          let claimedInsert = false
+          await _updateQueueItem(item.id, current => {
+            // A pre-key item's earlier attempt was keyless and was looked up
+            // above: its first keyed INSERT is still to come.
+            const attempted = Number(current?.syncInsertAttemptedAt) > 0 && current?.legacyRecoveryPending !== true
+            if (!current || current.remoteObservationId || attempted || current.syncStage === BLOCKED_QUEUE_STAGE) return current
+            claimedInsert = true
+            return { ...current, syncInsertAttemptedAt: Date.now(), legacyRecoveryPending: false }
+          })
+          if (!claimedInsert) continue
+          updateUploadForegroundService('Saving observation…')
+
+          _debugQueue('observation insert payload', {
+            itemId: item.id,
+            authUserId,
+            queueUserId,
+            observationOwnerFieldName: 'user_id',
+            observationOwnerValue: authUserId,
+            payloadKeys: Object.keys(marker.phase1).sort(),
+          })
+
+          const { data: obsData, error, status } = await supabase.from('observations').insert(marker.phase1).select('id, row_version').single()
+          if (error && isSyncKeyConflict(error, 'observations')) {
+            // The row with this key exists: an earlier delivery landed.
+            adopted = await _adoptCreatedObservation(item, marker, authUserId, claimedRemoteIds, queuedImages[0]?.syncKey || null)
+          } else if (error) {
+            if (isDefiniteInsertFailure(error, status)) {
+              // Nothing was written and no delivery is open: the next pass
+              // may send the INSERT again.
+              await _updateQueueItem(item.id, current => current ? { ...current, syncInsertAttemptedAt: null } : current)
+            }
+            throw error
+          } else {
+            adopted = { id: obsData.id, phase2Done: false }
+          }
+        }
+
+        obsId = adopted.id
+        claimedRemoteIds.add(obsId)
+        const updatedItem = await _updateQueueItem(item.id, current => current ? {
+          ...current,
+          remoteObservationId: obsId,
+          ...(adopted.phase2Done && current.createMarker?.phase2
+            ? { createMarker: { ...current.createMarker, phase2: { ...current.createMarker.phase2, done: true } } }
+            : {}),
+        } : current)
+        if (!updatedItem) continue
+        marker = updatedItem.createMarker || marker
+      }
+
+      // Phase 2: the identity, through save_observation at version 1.
+      if (marker?.phase2 && !marker.phase2.done) {
+        await _setQueueSyncStatus(item.id, 'saving-taxonomy-identity', {
+          syncImageCount: queuedImages.length,
+        })
+        const phase2 = await _runCreatePhase2(item.id, obsId, marker, authUserId, item)
+        if (phase2.gone) continue
+        if (phase2.waiting) {
+          await _setQueueSyncStatus(item.id, 'retrying', { syncErrorMessage: phase2.waiting })
+          _scheduleSyncRetry()
+          continue
+        }
+        marker = phase2.marker || marker
+      }
+      const identityRefused = marker?.phase2?.refused === true
+        ? { nameKept: marker.phase2.nameKept === true }
+        : null
+
 
       // 2. Reconcile against remote state so a stale local queue can heal itself.
       // Old clients persisted reservation-only indexes. Rebuild from verified
@@ -1527,7 +1941,7 @@ async function _runSyncQueue() {
             stage: 'remote-reconcile',
           },
         })
-        await _finalizeSyncedQueueItem(item, obsId, queuedImages, 'remote-reconcile', writeOptions)
+        await _finalizeSyncedQueueItem(item, obsId, queuedImages, 'remote-reconcile', { ...writeOptions, identityRefused })
         continue
       }
       if (remoteState.completedIndexes.length) {
@@ -1680,7 +2094,7 @@ async function _runSyncQueue() {
       })
 
       // 3. Confirm remote DB/image state, then purge from the offline queue.
-      await _finalizeSyncedQueueItem(item, obsId, queuedImages, 'local-sync', writeOptions)
+      await _finalizeSyncedQueueItem(item, obsId, queuedImages, 'local-sync', { ...writeOptions, identityRefused })
     } catch (err) {
       const message = String(err?.message || err || 'Upload failed')
       const unrecoverable = /authenticated user id|missing authenticated user|different signed-in user|missing an auth user id|owner does not match|violates row-level security/i.test(message)
@@ -1719,8 +2133,29 @@ async function _runSyncQueue() {
   }
 }
 
-export async function triggerSync() {
-  if (isSyncing) return _currentSyncPromise
+let _syncRerunRequested = false
+
+// One queue consumer at a time across tabs and WebViews, where the Web Locks
+// API exists: a pass that finds another tab consuming the queue does nothing.
+// The claims in IndexedDB cover engines without it.
+function _runSyncQueueExclusive() {
+  const locks = globalThis.navigator?.locks
+  if (typeof locks?.request !== 'function') return _runSyncQueue()
+  return locks.request('sporely-sync-queue', { ifAvailable: true }, lock => {
+    if (lock) return _runSyncQueue()
+    // Another tab is consuming a snapshot that may predate this tab's work:
+    // come back rather than lose this wake-up.
+    _scheduleSyncRetry()
+    return null
+  })
+}
+
+export async function triggerSync({ rerunIfActive = false } = {}) {
+  if (isSyncing) {
+    // A rearmed item (Upload again) must not wait for an unrelated trigger.
+    if (rerunIfActive) _syncRerunRequested = true
+    return _currentSyncPromise
+  }
 
   // Stage B2b: refuse to consume queued work when the capability model
   // says a live authenticated session isn't available. This preserves
@@ -1736,11 +2171,15 @@ export async function triggerSync() {
 
   debugImagePipeline('trigger sync requested')
   isSyncing = true
-  _currentSyncPromise = _trackQueueOperation(_runSyncQueue())
+  _currentSyncPromise = _trackQueueOperation(_runSyncQueueExclusive())
     .finally(() => {
       isSyncing = false
       _currentSyncPromise = null
       _settleUploadKeepalive()
+      if (_syncRerunRequested) {
+        _syncRerunRequested = false
+        globalThis.setTimeout?.(() => { void triggerSync() }, 0)
+      }
     })
   return _currentSyncPromise
 }

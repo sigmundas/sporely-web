@@ -337,7 +337,8 @@ BEGIN
   END IF;
 
   -- Exactly the planned rows changed, and only in the two identity columns
-  -- plus the trigger-owned updated_at.
+  -- plus the trigger-owned updated_at and row_version (20261214120000: a
+  -- content change bumps row_version by exactly one).
   SELECT jsonb_object_agg(o.id, to_jsonb(o)) INTO v_after
     FROM public.observations o WHERE o.id BETWEEN 951000001 AND 951000013;
   SELECT array_agg(k::bigint ORDER BY k::bigint) INTO v_changed
@@ -347,8 +348,11 @@ BEGIN
     RAISE EXCEPTION 'changed rows % differ from planned %', v_changed, v_planned;
   END IF;
   FOR v_row IN SELECT unnest(v_planned)::text AS k LOOP
-    IF (v_after->v_row.k) - 'selected_sporely_taxon_id' - 'taxon_identity_state' - 'updated_at'
-       IS DISTINCT FROM (v_before->v_row.k) - 'selected_sporely_taxon_id' - 'taxon_identity_state' - 'updated_at' THEN
+    IF (v_after->v_row.k->>'row_version')::bigint IS DISTINCT FROM (v_before->v_row.k->>'row_version')::bigint + 1 THEN
+      RAISE EXCEPTION 'promotion did not bump row_version once on %', v_row.k;
+    END IF;
+    IF (v_after->v_row.k) - 'selected_sporely_taxon_id' - 'taxon_identity_state' - 'updated_at' - 'row_version'
+       IS DISTINCT FROM (v_before->v_row.k) - 'selected_sporely_taxon_id' - 'taxon_identity_state' - 'updated_at' - 'row_version' THEN
       RAISE EXCEPTION 'promotion touched other columns on %: % -> %', v_row.k, v_before->v_row.k, v_after->v_row.k;
     END IF;
     IF (v_after->v_row.k->>'selected_sporely_taxon_id')::bigint <> 620390

@@ -130,6 +130,17 @@ BEGIN
     RAISE EXCEPTION 'image B point prep mismatch: %', point_by_image_bf;
   END IF;
 
+  -- Sanity: id / lengthUm / widthUm / imageId / observationId must
+  -- still be present on every point (the stripping is per-field, not
+  -- wholesale). Checked before image C, whose check is a known failure
+  -- (scripts/test-db-local.sh KNOWN_FAILURES), so this one still runs.
+  IF point_by_image_unset->>'lengthUm' IS NULL
+     OR point_by_image_unset->>'widthUm' IS NULL
+     OR point_by_image_unset->>'imageId' IS NULL
+     OR point_by_image_unset->>'observationId' IS NULL THEN
+    RAISE EXCEPTION 'core spore point fields must remain: %', point_by_image_unset;
+  END IF;
+
   -- Image C: every prep field is Not_set — all five keys must be
   -- stripped. Absence, not "Not_set" strings.
   IF point_by_image_unset ? 'contrastMethod'
@@ -139,16 +150,6 @@ BEGIN
      OR point_by_image_unset ? 'sampleSource' THEN
     RAISE EXCEPTION 'image C point should have all prep keys stripped, got %',
       point_by_image_unset;
-  END IF;
-
-  -- Sanity: id / lengthUm / widthUm / imageId / observationId must
-  -- still be present on every point (the stripping is per-field, not
-  -- wholesale).
-  IF point_by_image_unset->>'lengthUm' IS NULL
-     OR point_by_image_unset->>'widthUm' IS NULL
-     OR point_by_image_unset->>'imageId' IS NULL
-     OR point_by_image_unset->>'observationId' IS NULL THEN
-    RAISE EXCEPTION 'core spore point fields must remain: %', point_by_image_unset;
   END IF;
 
   DELETE FROM public.observations WHERE id = obs_id;

@@ -49,7 +49,6 @@ const NO_COORDINATE_STATUSES = new Set([...SESSION_OUTCOMES, LOCATION_STATUS.SKI
 const LOCATION_SOURCE_VALUES = new Set(Object.values(LOCATION_SOURCE))
 const LOCATION_STATUS_VALUES = new Set(Object.values(LOCATION_STATUS))
 
-export const SET_OBSERVATION_LOCATION_RPC = 'set_observation_location'
 
 /** @returns {LocationSource|null} */
 export function normalizeLocationSource(value) {
@@ -178,92 +177,6 @@ export function sanitizeQueuedLocationProvenance(payload) {
     source: payload.location_source,
     status: payload.location_status,
   })
-}
-
-/** Strip the pair for targets whose schema predates the provenance migration. */
-export function withoutLocationProvenance(payload) {
-  const { location_source: _source, location_status: _status, ...rest } = payload || {}
-  return rest
-}
-
-/**
- * Whether a PostgREST/Postgres error says the provenance columns or the aware
- * RPC do not exist on the target yet.
- */
-export function isMissingLocationProvenanceError(error) {
-  const code = String(error?.code || '')
-  const text = `${error?.message || ''} ${error?.details || ''} ${error?.hint || ''}`.toLowerCase()
-  if (code === 'PGRST202' || code === '42883') {
-    return text.includes(SET_OBSERVATION_LOCATION_RPC)
-  }
-  if (code === 'PGRST204' || code === '42703') {
-    return text.includes('location_source') || text.includes('location_status')
-  }
-  return false
-}
-
-/**
- * Build the complete seven-argument `set_observation_location` request, or
- * null when the bundle/pair is invalid. Clearing coordinates is none/skipped.
- */
-export function buildSetObservationLocationArgs({
-  observationId,
-  lat = null,
-  lon = null,
-  altitude = null,
-  accuracy = null,
-  source,
-  status,
-} = {}) {
-  if (observationId == null || observationId === '') return null
-  const bundle = {
-    gps_latitude: lat == null ? null : Number(lat),
-    gps_longitude: lon == null ? null : Number(lon),
-    gps_altitude: altitude == null || !Number.isFinite(Number(altitude)) ? null : Number(altitude),
-    gps_accuracy: accuracy == null || !Number.isFinite(Number(accuracy)) ? null : Number(accuracy),
-  }
-  const normalizedSource = normalizeLocationSource(source)
-  const normalizedStatus = normalizeLocationStatus(status)
-  if (!normalizedSource || !normalizedStatus) return null
-  if (!isCompatibleLocationProvenance(bundle, normalizedSource, normalizedStatus)) return null
-  return {
-    p_observation_id: observationId,
-    p_gps_latitude: bundle.gps_latitude,
-    p_gps_longitude: bundle.gps_longitude,
-    p_gps_altitude: bundle.gps_altitude,
-    p_gps_accuracy: bundle.gps_accuracy,
-    p_location_source: normalizedSource,
-    p_location_status: normalizedStatus,
-  }
-}
-
-/**
- * Aware coordinate change through the owner/RLS-enforced server operation.
- * Only when the target predates the migration (RPC missing) does it fall back
- * to a plain coordinate update, which stores no provenance. Any other error is
- * returned unchanged — never retried as a legacy write.
- *
- * @returns {Promise<{ error: unknown, legacyFallback: boolean }>}
- */
-export async function setObservationLocation(client, request) {
-  const args = buildSetObservationLocationArgs(request)
-  if (!args) return { error: new Error('Invalid location/provenance combination'), legacyFallback: false }
-  const { error } = await client.rpc(SET_OBSERVATION_LOCATION_RPC, args)
-  if (!error) return { error: null, legacyFallback: false }
-  if (!isMissingLocationProvenanceError(error) || request?.userId == null) {
-    return { error, legacyFallback: false }
-  }
-  const { error: legacyError } = await client
-    .from('observations')
-    .update({
-      gps_latitude: args.p_gps_latitude,
-      gps_longitude: args.p_gps_longitude,
-      gps_altitude: args.p_gps_altitude,
-      gps_accuracy: args.p_gps_accuracy,
-    })
-    .eq('id', args.p_observation_id)
-    .eq('user_id', request.userId)
-  return { error: legacyError || null, legacyFallback: true }
 }
 
 /**

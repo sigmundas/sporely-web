@@ -11,8 +11,12 @@ confirmed the guard on all 20 tables and the comments read policy). Package A
 is done: PR #72, merged as
 `26c3779`, migration `20261125230000` applied to production on 2026-11-25
 through the deploy tree (post-verify passed; a read-only catalog check
-confirmed the policies, grants, view options and trigger functions). Nothing
-else is implemented. Update this line when a work package
+confirmed the policies, grants, view options and trigger functions). Item J.1
+(found by the dashboard advisor on 2026-12-02, not by the scan) is done:
+PR #85, merged as `24bfe4f`, migration `20261202110000` applied to production
+on 2026-12-02 through the deploy tree (post-verify passed; a read-only catalog
+check and signed-out API requests confirmed PostGIS and its table are gone).
+Nothing else is implemented. Update this line when a work package
 lands; move the file to `completed/` when the list is empty.
 
 Written for an agent that has not seen the session that produced it.
@@ -33,6 +37,7 @@ Shipped from that scan:
 | #72 | `26c3779` | Migration `20261125230000`: package A (block, comment and friendship access; media parent errors; view security_barrier) |
 | #74 | `7811c8d` | Migration `20261125233000`: package B (banned users cannot write content) |
 | #76 | `01a28bc` | Package C (upload worker hardening, account-deletion media sweep, 2 GiB free quota, worker rate limits); worker and `delete-account` deployed, no migration |
+| #85 | `24bfe4f` | Migration `20261202110000`: drop the unused PostGIS extension (item J.1, from the dashboard advisor) |
 
 `20261125210000` is applied to production (remote head on 2026-11-25).
 
@@ -397,6 +402,49 @@ Fix: claim the row atomically before touching R2.
 - Pending friend requests fall back to the raw user id as the name
   (`src/screens/profile.js` `_loadPending`, `src/screens/home.js` about line
   744); the friends and blocked lists use "Unknown · <id start>".
+
+### J. Supabase dashboard advisor (checked 2026-12-02)
+
+The dashboard's security advisor was checked against production, read-only.
+One finding was real; the rest is recorded here so it is not redone.
+
+1. **`public.spatial_ref_sys` was writable by signed-out callers.** PostGIS
+   was enabled from the dashboard into `public`. Its table is owned by
+   `supabase_admin`, has RLS off, and `anon` and `authenticated` hold INSERT,
+   UPDATE and DELETE, so `/rest/v1/spatial_ref_sys` accepted writes (a
+   signed-out read returned 200; the write was reproduced on a local database
+   with PostGIS installed the same way, not in production). `postgres` cannot
+   revoke the grants or enable RLS. Nothing uses PostGIS, so migration
+   `20261202110000` drops the extension. That also clears
+   `extension_in_public` and the `st_estimatedextent` warnings. The table held
+   the stock 8,500 rows on 2026-12-02 (same content hash as a fresh PostGIS
+   3.3.7 install). Done: PR #85, applied to production on 2026-12-02. After
+   the push a signed-out request to `/rest/v1/spatial_ref_sys` returns 404,
+   no table in `public` has RLS off, and the advisor no longer lists
+   `rls_disabled_in_public`, `extension_in_public` or `st_estimatedextent`.
+   If PostGIS is needed later, install it with
+   `CREATE EXTENSION postgis WITH SCHEMA extensions`, never into `public`.
+2. **Leaked password protection is off** (owner action: Auth settings in the
+   dashboard; needs the Pro plan). The app has email and password sign-up.
+
+By design, leave as is:
+
+- **Security definer view** (six `*_community_view`, `*_follow_view`,
+  `*_friend_view`): the base tables are owner-only, so these views are the
+  read path for other people's public and friends content, and they mask
+  coordinates and storage keys. `security_invoker` would empty the feeds.
+- **SECURITY DEFINER function executable by `anon` or `authenticated`**: the
+  public explorer, sync and sharing RPCs. All have a pinned `search_path`.
+  The RLS helpers in this list are the open item under A ("block status is
+  still testable"); a signed-out caller can test ban status the same way
+  through `can_read_observation`. The four trigger functions in the list
+  cannot be called outside a trigger; revoking EXECUTE would only silence the
+  warnings.
+- **Function search path mutable**: the seven functions are not SECURITY
+  DEFINER and read no tables. `pg_temp_*.count_estimate` is a temporary
+  function from a dashboard session.
+- **RLS enabled, no policy** (46 tables): intended deny-all. `anon` and
+  `authenticated` hold no grants on any of them.
 
 ## Checked and found sound (do not redo)
 
