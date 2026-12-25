@@ -223,6 +223,18 @@ test('a file that cannot be deleted is retried, reported, and finished by a seco
   assert.deepEqual(seen[3], seen[0])
 })
 
+test('a picture uploaded after an unfinished deletion gets a release of its own', async () => {
+  const image = photo()
+  const client = database({ images: [image], measurements: [measurement(image)] })
+  await assert.rejects(releaseWith(client, image, await plan(client, image), async () => { throw new Error('offline') }))
+  image.storage_path = 'owner-1/42/uploaded-again.webp'
+  const deleted = []
+  await releaseWith(client, image, await plan(client, image), async (_rows, options) => { deleted.push(...options.standalonePaths) })
+  assert.equal(image.storage_path, null)
+  assert.ok(deleted.includes('owner-1/42/uploaded-again.webp'))
+  assert.notEqual(client.rpcs.at(-1).p_release_id, client.rpcs[0].p_release_id)
+})
+
 test('every refusal has its message, deletes no file, and the next try uses a new id', async () => {
   const cases = [
     ['row_changed', 'changed', t('detail.deleteImageChanged')],

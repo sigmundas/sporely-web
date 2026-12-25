@@ -2743,7 +2743,10 @@ export async function releaseDetailImagePicture({
   wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
 }) {
   const pendingKey = String(imageId)
-  const pending = pendingPictureReleases.get(pendingKey)
+  const earlier = pendingPictureReleases.get(pendingKey)
+  // A picture uploaded since the earlier attempt needs a release of its own:
+  // the server would only repeat its answer about the old one.
+  const pending = !plan.storagePath || plan.storagePath === earlier?.storagePath ? earlier : undefined
   // An earlier release that landed has already emptied the row's keys.
   const expected = !plan.storagePath && pending ? pending : plan
   const release = {
