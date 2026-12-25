@@ -180,8 +180,12 @@ test('guard: identifies shipped desktops by the python-requests User-Agent, case
   const at = headers => new Request(UPLOAD_URL, { method: 'PUT', headers })
   assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': PYTHON_UA })), true)
   assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': 'Python-Requests/2.28.1' })), true)
-  assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': PYTHON_UA, 'X-Sporely-Sync-Identity': '1' })), true)
-  assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': PYTHON_UA, 'X-Sporely-Sync-Identity': '2' })), false)
+  for (const identity of ['', '0', '1', '4', '22', '23', '2, 3', 'x']) {
+    assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': PYTHON_UA, 'X-Sporely-Sync-Identity': identity })), true, identity)
+  }
+  for (const identity of ['2', '3']) {
+    assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': PYTHON_UA, 'X-Sporely-Sync-Identity': identity })), false, identity)
+  }
   assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': BROWSER_UA })), false)
   assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': WEBVIEW_UA })), false)
   assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': 'Sporely/AI' })), false)
@@ -300,24 +304,30 @@ test('worker: the same upload succeeds from a browser and from Android WebView',
   }
 })
 
-test('worker: the same upload succeeds with x-sporely-sync-identity: 2', async () => {
-  const bucket = trackedBucket()
-  const supabase = installSupabaseMock()
-  try {
-    const response = await worker.fetch(
-      desktopUpload(PYTHON_UA, { 'X-Sporely-Sync-Identity': '2' }),
-      workerEnv(bucket),
-      {},
-    )
-    assert.equal(response.status, 201)
-    assert.ok(bucket.events.some(event => event.op === 'put'), 'object written')
-  } finally {
-    supabase.restore()
-  }
-})
+for (const identity of ['2', '3']) {
+  test(`worker: the same upload succeeds with x-sporely-sync-identity: ${identity}`, async () => {
+    const bucket = trackedBucket()
+    const supabase = installSupabaseMock()
+    try {
+      const response = await worker.fetch(
+        desktopUpload(PYTHON_UA, { 'X-Sporely-Sync-Identity': identity }),
+        workerEnv(bucket),
+        {},
+      )
+      assert.equal(response.status, 201)
+      assert.ok(bucket.events.some(event => event.op === 'put'), 'object written')
+    } finally {
+      supabase.restore()
+    }
+  })
+}
 
-test('worker: the same delete succeeds from a browser and with x-sporely-sync-identity: 2', async () => {
-  for (const [userAgent, extra] of [[BROWSER_UA, {}], [PYTHON_UA, { 'X-Sporely-Sync-Identity': '2' }]]) {
+test('worker: the same delete succeeds from a browser and with x-sporely-sync-identity: 2 or 3', async () => {
+  for (const [userAgent, extra] of [
+    [BROWSER_UA, {}],
+    [PYTHON_UA, { 'X-Sporely-Sync-Identity': '2' }],
+    [PYTHON_UA, { 'X-Sporely-Sync-Identity': '3' }],
+  ]) {
     const bucket = trackedBucket({ 'user-123/obs-123/0_000000.webp': { size: 1000 } })
     const supabase = installSupabaseMock()
     try {

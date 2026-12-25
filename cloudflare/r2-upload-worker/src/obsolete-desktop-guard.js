@@ -9,8 +9,9 @@
 //
 // Same identification rule as private.sync_brake_guard(): the lower-cased
 // User-Agent starts with `python-requests/` (the default every shipped
-// desktop sends) and there is no `x-sporely-sync-identity: 2` header. The
-// /upload/ routes accept only end-user JWTs (audience `authenticated`), so the
+// desktop sends) and there is no `x-sporely-sync-identity: 2` or `3` header
+// (3 is accepted since 20261126120000_media_key_retirement.sql). The /upload/
+// routes accept only end-user JWTs (audience `authenticated`), so the
 // database's role condition holds here by construction. Web and Android send
 // browser User-Agents and are not affected.
 //
@@ -24,7 +25,7 @@ export const UPGRADE_REQUIRED_MESSAGE =
   'Install the latest version from sporely.no. Nothing was changed in the cloud.'
 
 const SYNC_IDENTITY_HEADER = 'x-sporely-sync-identity'
-const SYNC_KEY_PROTOCOL = '2'
+const SYNC_KEY_PROTOCOLS = new Set(['2', '3'])
 const OBSOLETE_DESKTOP_USER_AGENT_PREFIX = 'python-requests/'
 // Every route under /upload/ that is not a read creates, replaces, binds or
 // deletes a media object (today PUT and DELETE). Refusing any other method
@@ -34,7 +35,7 @@ const MEDIA_READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 export function isObsoleteDesktopRequest(request) {
   const headers = request?.headers
   if (!headers) return false
-  if (String(headers.get(SYNC_IDENTITY_HEADER) ?? '') === SYNC_KEY_PROTOCOL) return false
+  if (SYNC_KEY_PROTOCOLS.has(String(headers.get(SYNC_IDENTITY_HEADER) ?? ''))) return false
   const userAgent = String(headers.get('User-Agent') || '').toLowerCase()
   return userAgent.startsWith(OBSOLETE_DESKTOP_USER_AGENT_PREFIX)
 }
