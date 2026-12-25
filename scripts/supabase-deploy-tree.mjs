@@ -303,6 +303,14 @@ function loadTree(tree) {
   }
 }
 
+// A live command's output counts only when the command itself succeeded:
+// text that looks right from a process that then failed is not evidence.
+function liveOutput(run, tree, args, failed) {
+  const { status, output } = run(tree, args)
+  if (status !== 0) failed.push(`supabase ${args.join(' ')} exited with status ${status}; its output is not trusted`)
+  return output
+}
+
 export function checkDeployTree({ tree, listText, dryRunText, run = runSupabase }) {
   const { registry, plan } = loadTree(tree)
   const projectRef = readProjectRef(tree)
@@ -310,8 +318,10 @@ export function checkDeployTree({ tree, listText, dryRunText, run = runSupabase 
     // Refuse before contacting anything through a wrong link.
     return [`deploy tree is linked to "${projectRef || '(nothing)'}", not the production project ${registry.productionProjectRef}`]
   }
-  if (listText === undefined) listText = run(tree, ['migration', 'list', '--linked']).output
-  if (dryRunText === undefined) dryRunText = run(tree, ['db', 'push', '--linked', '--dry-run']).output
+  const failed = []
+  if (listText === undefined) listText = liveOutput(run, tree, ['migration', 'list', '--linked'], failed)
+  if (dryRunText === undefined) dryRunText = liveOutput(run, tree, ['db', 'push', '--linked', '--dry-run'], failed)
+  if (failed.length) return failed
   fs.writeFileSync(path.join(tree, LINK_DIR, 'sporely-migration-list.txt'), listText)
   fs.writeFileSync(path.join(tree, LINK_DIR, 'sporely-dry-run.txt'), dryRunText)
   return evaluateDeployTree({
@@ -331,7 +341,11 @@ export function postVerifyDeployTree({ tree, listText, run = runSupabase }) {
   if (readProjectRef(tree) !== registry.productionProjectRef) {
     return ['deploy tree is not linked to the production project']
   }
-  if (listText === undefined) listText = run(tree, ['migration', 'list', '--linked']).output
+  if (listText === undefined) {
+    const failed = []
+    listText = liveOutput(run, tree, ['migration', 'list', '--linked'], failed)
+    if (failed.length) return failed
+  }
   return evaluatePostDeploy({ registry, plan, listText })
 }
 
