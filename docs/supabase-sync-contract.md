@@ -2302,6 +2302,13 @@ which stay in the statistics and the spore mosaic.
   is finished first, and that picture gets a release of its own. Deleting the
   observation also deletes the objects of its unfinished releases. An
   original's key contains a random part, as a retired key cannot be used again.
+  A photo still here whose only measurements are in the cloud is released too.
+  Known limits: restoring a backup made around an unfinished release forgets
+  its id or repeats its decision; a picture deleted on the web within the few
+  seconds after it was uploaded over an unfinished release is uploaded again;
+  a web deletion of the observation leaves the objects of an unfinished
+  release; a phone photo kept here only as a cached copy is not uploaded
+  again when it is ticked again.
 - **Removed elsewhere** (`adopt_released_pictures`, at the start of every
   child pass, push and pull): a ticked microscope photo whose live cloud row
   names no picture, and which this desktop never recorded as metadata-only,
