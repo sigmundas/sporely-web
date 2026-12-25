@@ -2288,15 +2288,20 @@ which stay in the statistics and the spore mosaic.
   removal sender for a photo whose measurements need its row): the photo's
   outstanding write is settled first and a review of it holds the release.
   What is asked for is stored in
-  `settings["sporely_cloud_image_release_<obs>_<img>"]` before the request
-  and cleared when the objects are deleted; until then the removal stays
-  queued, so a lost answer or a failed object deletion is finished by the
-  next sync under the same id. `row_changed` starts over with a new read. A
+  `settings["sporely_cloud_image_release_<obs>_<img>"]` before the request, in
+  the transaction that finds the removal still queued, and cleared when the
+  objects are deleted; until then the removal stays queued, so a lost answer
+  or a failed object deletion is finished by the next sync under the same id.
+  Meanwhile the photo's measurements stay in the summaries and the mosaic. `row_changed` starts over with a new read. A
   photo the server will not release (`media_key_shared` and the like) keeps
   its picture, is ticked again, and is reported once. A photo ticked again
   while its release is unfinished: if the row still names the old keys the
-  release is dropped; if not it is finished, and the picture is uploaded to a
-  new key.
+  release is dropped once its request can no longer arrive (15 minutes after
+  it was sent); if not it is finished, and the picture is uploaded to a new
+  key. An unfinished release never answers for a newer picture of the row: it
+  is finished first, and that picture gets a release of its own. Deleting the
+  observation also deletes the objects of its unfinished releases. An
+  original's key contains a random part, as a retired key cannot be used again.
 - **Removed elsewhere** (`adopt_released_pictures`, at the start of every
   child pass, push and pull): a ticked microscope photo whose live cloud row
   names no picture, and which this desktop never recorded as metadata-only,
