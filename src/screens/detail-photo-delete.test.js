@@ -235,6 +235,17 @@ test('a picture uploaded after an unfinished deletion gets a release of its own'
   assert.notEqual(client.rpcs.at(-1).p_release_id, client.rpcs[0].p_release_id)
 })
 
+test('an original added after an unanswered attempt gets a release of its own', async () => {
+  const image = photo({ original_storage_path: null })
+  const client = database({ images: [image], measurements: [measurement(image)], rpcScript: ['down', 'down', 'down'] })
+  await assert.rejects(releaseWith(client, image, await plan(client, image)), { kind: 'unconfirmed' })
+  image.original_storage_path = 'owner-1/42/originals/7/added.jpg'
+  await releaseWith(client, image, await plan(client, image))
+  assert.equal(client.rpcs.at(-1).p_expected_original, 'owner-1/42/originals/7/added.jpg')
+  assert.notEqual(client.rpcs.at(-1).p_release_id, client.rpcs[0].p_release_id)
+  assert.equal(image.original_storage_path, null)
+})
+
 test('every refusal has its message, deletes no file, and the next try uses a new id', async () => {
   const cases = [
     ['row_changed', 'changed', t('detail.deleteImageChanged')],

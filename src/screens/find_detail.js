@@ -2744,9 +2744,10 @@ export async function releaseDetailImagePicture({
 }) {
   const pendingKey = String(imageId)
   const earlier = pendingPictureReleases.get(pendingKey)
-  // A picture uploaded since the earlier attempt needs a release of its own:
+  // A picture (or original) uploaded since the earlier attempt needs a release of its own:
   // the server would only repeat its answer about the old one.
-  const pending = !plan.storagePath || plan.storagePath === earlier?.storagePath ? earlier : undefined
+  const sameKeys = plan.storagePath === earlier?.storagePath && plan.originalPath === earlier?.originalPath
+  const pending = !plan.storagePath || sameKeys ? earlier : undefined
   // An earlier release that landed has already emptied the row's keys.
   const expected = !plan.storagePath && pending ? pending : plan
   const release = {
