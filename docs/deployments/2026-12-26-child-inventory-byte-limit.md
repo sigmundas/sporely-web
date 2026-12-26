@@ -1,7 +1,11 @@
 # Byte limit on the photo inventory: rollout note
 
-**Status: prepared, not deployed.** The production push needs the owner's
-approval.
+**Status: applied to production on 2026-12-26** from `07d55c7`, with the
+owner's approval; the owner answered `y` to `supabase db push --linked` after
+a passed `check`. `post-verify` passed. Body, owner, settings and grants are as
+expected below. Read as the owner (read-only), the five observations with the
+most measurements are all `complete: true`; the largest answer is 0.23 MB. The
+owner's next desktop sync is still to come.
 
 **What.** `20261226150000_child_inventory_byte_budget.sql` replaces
 `get_observation_child_inventory` with the same function plus one condition:
