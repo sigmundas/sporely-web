@@ -4,7 +4,30 @@ Repos:
 - sporely-web: Stage 0a (database), 0b (Worker), 0c (header enforcement, later), and the admin-ops purge.
 - sporely-py: Stages 1-3.
 
-Planning only. Nothing implemented, committed or run against production.
+The revisions below were written as planning only; the current status comes first.
+
+## Status (2026-12-25)
+
+Owner decision 2026-12-24: deleting a measured microscope photo on the web, like unticking it on
+the desktop, removes only its picture. Its measurements and mosaic spores stay.
+
+- **Stage 0a (database):** live since 2026-11-30.
+- **Stage 0b (Worker):** live since 2026-12-02, deployed from the branch of sigmundas/sporely-web#89.
+  Until that PR is merged, do not deploy the Worker from `main`: it would remove the check. A second,
+  smaller version (sigmundas/sporely-web#105) was written by mistake and closed.
+- **Stage 1 (sporely-py):** sigmundas/sporely#136, rebuilt on the 1.1.0 sync. One stored attempt per
+  photo (release id and expected keys) instead of the marker lifecycle of S1.2; removals made
+  elsewhere are adopted at the start of each child pass (S1.5). No SQLite schema change. The owner's
+  canary on the real account passed 2026-12-25. Not released.
+- **Web delete:** sigmundas/sporely-web#106. The photo page releases the picture of a measured
+  microscope photo (`planDetailImageDeletion`, `releaseDetailImagePicture`).
+
+**Go-live order (each step needs its own approval): the desktop release, then the web merge.**
+Desktop 1.1.0 does not know that a missing picture was removed on purpose and would upload it again.
+
+The contract is `docs/supabase-sync-contract.md`, "Release of a measured photo's picture". Old data:
+nine measured photos were unticked before this change and still have their picture in the cloud;
+with the new desktop, ticking and unticking each one and syncing removes it.
 
 ## Changes since the Codex review (revision 2)
 - Ordering corrected:

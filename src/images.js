@@ -1941,7 +1941,12 @@ export async function fetchObservationImageRows(obsIds, options = {}) {
     const existing = merged.get(key)
     merged.set(key, existing ? { ...existing, ...row } : row)
   }
-  for (const row of (rawRes?.data || [])) addRow(row)
+  for (const row of (rawRes?.data || [])) {
+    // A live owner row whose picture was removed keeps its measurements but is
+    // not a photo. The community view already leaves such rows out.
+    if ('storage_path' in row && !normalizeMediaKey(row.storage_path)) continue
+    addRow(row)
+  }
   for (const row of (communityRes?.data || [])) addRow(row)
 
   return Array.from(merged.values()).sort((a, b) => {
