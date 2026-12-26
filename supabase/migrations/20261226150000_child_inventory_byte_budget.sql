@@ -15,8 +15,8 @@
 -- The size is measured on the rendered rows, one row at a time, because
 -- stored sizes are compressed (a long repeated note is stored in a fraction
 -- of its size). It is measured in the same statement, so in the same
--- snapshot, after the row limits and before any array is built. The cost is
--- rendering the rows twice.
+-- snapshot, after the row limits and before any array is built, and stops at
+-- the row that passes the limit. The cost is rendering the rows twice.
 --
 -- Nothing else changes: same signature, owner, settings, rows and grants.
 -- CREATE OR REPLACE takes no table lock and rewrites no data.
@@ -67,12 +67,19 @@ AS $$
              WHEN (SELECT pg_catalog.count(*) FROM kids) > 2000
                OR (SELECT pg_catalog.count(*) FROM meas) > 20000
              THEN 'too_large'
-             WHEN (SELECT pg_catalog.octet_length(pg_catalog.to_jsonb(parent)::pg_catalog.text) FROM parent)
-                + COALESCE((SELECT pg_catalog.sum(pg_catalog.octet_length(pg_catalog.to_jsonb(i)::pg_catalog.text))
-                              FROM public.observation_images AS i JOIN kids ON kids.id = i.id), 0)
-                + COALESCE((SELECT pg_catalog.sum(pg_catalog.octet_length(pg_catalog.to_jsonb(m)::pg_catalog.text))
-                              FROM public.spore_measurements AS m JOIN meas ON meas.id = m.id), 0)
-                > 16777216
+             -- A running total, so the read stops at the row that passes the limit.
+             WHEN EXISTS (
+               SELECT 1
+                 FROM (SELECT pg_catalog.sum(r.bytes) OVER (ROWS UNBOUNDED PRECEDING) AS total
+                         FROM (SELECT pg_catalog.octet_length(pg_catalog.to_jsonb(parent)::pg_catalog.text) AS bytes
+                                 FROM parent
+                               UNION ALL
+                               SELECT pg_catalog.octet_length(pg_catalog.to_jsonb(i)::pg_catalog.text)
+                                 FROM public.observation_images AS i JOIN kids ON kids.id = i.id
+                               UNION ALL
+                               SELECT pg_catalog.octet_length(pg_catalog.to_jsonb(m)::pg_catalog.text)
+                                 FROM public.spore_measurements AS m JOIN meas ON meas.id = m.id) AS r) AS s
+                WHERE s.total > 16777216)
              THEN 'too_large'
            END AS reason
   )

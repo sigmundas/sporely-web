@@ -18,12 +18,13 @@ photos and measurements unsynced and says so. Web and Android do not call it.
 test's transaction): `child_row_version_test.sql` 90/90, and its four refusal
 checks fail without the migration; `save_observation_test.sql` 429/429. Owner,
 grants, settings and volatility unchanged. Time: 2 000 photos and 20 000
-measurements (11.7 MB) 0.45 s before, 0.53 s after; a set the size of the
-largest real one 6 ms before, 9 to 13 ms after.
+measurements (11.7 MB) about 0.4 s before and after; a set the size of the
+largest real one about 5 ms before and after; 600 MB of rows is refused in
+0.05 s.
 
-**What it does not limit.** The work of measuring: very large rows are still
-read one at a time until the role's statement timeout (8 s), as a direct read
-of the same rows is. The observation's own row is returned in a refusal.
+**What it does not limit.** The observation's own row is returned in a
+refusal, whatever its size: the contract promises it, and it is one row the
+owner can read directly anyway.
 
 ## Deploy
 
@@ -33,7 +34,11 @@ taken. Before the push, read-only: the newest production migration is
 
     node scripts/supabase-deploy-tree.mjs prepare --allow 20261226150000 --ref <reviewed commit>
     node <tree>/scripts/supabase-deploy-tree.mjs check --tree <tree>
-    cd <tree> && supabase db push --linked
+
+**Stop unless `check` passes** and its dry run lists exactly
+`20261226150000`. Then:
+
+    cd <tree> && node scripts/supabase-deploy-tree.mjs check --tree <tree> && supabase db push --linked
     node <tree>/scripts/supabase-deploy-tree.mjs post-verify --tree <tree>
 
 ## Check afterwards (read-only)
@@ -41,9 +46,12 @@ taken. Before the push, read-only: the newest production migration is
     SELECT md5(p.prosrc) AS body, p.proowner::regrole AS owner, p.prosecdef, p.provolatile, p.proconfig, p.proacl
       FROM pg_proc p WHERE p.oid = 'public.get_observation_child_inventory(bigint)'::regprocedure;
 
-Expected: body `79db967e3de8d92f18bad9cb3daf42b4`; owner `postgres`; `t`; `s`;
+Expected: body `fe9b1c3f96651a71c9adc4f10ce9bb19`; owner `postgres`; `t`; `s`;
 `{"search_path=\"\"",extra_float_digits=1}`; EXECUTE for `postgres` and
-`authenticated` only. Then one ordinary desktop sync without errors.
+`authenticated` only.
+
+The owner's next ordinary desktop sync should then finish without errors. It
+is not a read-only check (it sends whatever is waiting), so the owner runs it.
 
 ## If something goes wrong
 
