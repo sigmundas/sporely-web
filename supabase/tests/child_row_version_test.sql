@@ -1,6 +1,6 @@
 -- pgTAP coverage for 20261218120000_child_row_version.sql (D6, version half):
 -- the content version of observation_images and spore_measurements, and the
--- one-snapshot child inventory.
+-- one-snapshot child inventory (its byte limit: 20261226150000).
 --
 -- Runs inside one transaction and rolls back; now() is constant throughout.
 -- Fake people, example.test addresses.
@@ -311,6 +311,41 @@ SELECT ok(NOT (public.get_observation_child_inventory(99160005) ? 'images')
 SELECT is(public.get_observation_child_inventory(99160006) ->> 'reason', 'too_large',
           'more than 2 000 photos: incomplete, too_large, no rows');
 SELECT ok(NOT (public.get_observation_child_inventory(99160006) ? 'images'), 'no rows for an oversized inventory');
+-- The byte limit (20261226150000): 16 MiB of rows as JSON text. The notes are
+-- repeated text, so their stored (compressed) size is far below the limit.
+RESET ROLE;
+INSERT INTO public.observations (id, user_id, date, visibility, is_draft, notes) OVERRIDING SYSTEM VALUE VALUES
+  (99160010, '00000000-0000-4000-8000-0000000d6a01', '2026-12-01', 'private', false, 'parent with long notes');
+INSERT INTO public.observation_images (id, observation_id, user_id, storage_path, image_type, notes)
+  OVERRIDING SYSTEM VALUE VALUES
+  (99161010, 99160010, '00000000-0000-4000-8000-0000000d6a01', NULL, 'microscope', repeat('x', 6000000)),
+  (99161011, 99160010, '00000000-0000-4000-8000-0000000d6a01', NULL, 'microscope', repeat('x', 6000000));
+INSERT INTO public.spore_measurements (image_id, user_id, length_um, notes) VALUES
+  (99161010, '00000000-0000-4000-8000-0000000d6a01', 10, repeat('x', 4000000));
+SELECT ok((SELECT sum(pg_column_size(notes)) FROM public.observation_images WHERE observation_id = 99160010) < 1000000,
+          'the stored notes are compressed: their stored size says nothing');
+SET LOCAL ROLE authenticated;
+SELECT is((public.get_observation_child_inventory(99160010) ->> 'complete')::boolean, true,
+          'about 16 000 000 bytes of rows, under the limit: complete');
+RESET ROLE;
+UPDATE public.spore_measurements SET notes = repeat('x', 5000000) WHERE image_id = 99161010;
+SET LOCAL ROLE authenticated;
+SELECT is(public.get_observation_child_inventory(99160010) ->> 'reason', 'too_large',
+          'a longer measurement note passes the limit: too_large');
+SELECT ok(NOT (public.get_observation_child_inventory(99160010) ? 'images')
+          AND NOT (public.get_observation_child_inventory(99160010) ? 'measurements')
+          AND public.get_observation_child_inventory(99160010) -> 'observation' ->> 'notes' = 'parent with long notes',
+          'the refusal carries the observation and no child rows');
+RESET ROLE;
+DELETE FROM public.spore_measurements WHERE image_id = 99161010;
+UPDATE public.observation_images SET notes = repeat('x', 11000000) WHERE id = 99161011;
+SET LOCAL ROLE authenticated;
+SELECT is(public.get_observation_child_inventory(99160010) ->> 'reason', 'too_large', 'photo rows count too');
+RESET ROLE;
+UPDATE public.observation_images SET notes = 'short' WHERE id = 99161011;
+UPDATE public.observations SET notes = repeat('x', 11000000) WHERE id = 99160010;
+SET LOCAL ROLE authenticated;
+SELECT is(public.get_observation_child_inventory(99160010) ->> 'reason', 'too_large', 'and so does the observation row');
 -- Exact floats whatever the caller's setting.
 RESET ROLE;
 UPDATE public.observation_images SET scale_microns_per_pixel = 0.30000000000000004 WHERE id = 99161001;
