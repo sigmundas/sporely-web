@@ -5892,7 +5892,8 @@ export async function cleanUpFailedPhotoUpload({
 }
 
 export function photoUploadErrorText(error) {
-  if (isImageTooLargeForPlanError(error)) return IMAGE_TOO_LARGE_FOR_PLAN_USER_MESSAGE
+  // `payload_too_large` is the limit for every plan: upgrading does not help.
+  if (error?.code !== 'payload_too_large' && isImageTooLargeForPlanError(error)) return IMAGE_TOO_LARGE_FOR_PLAN_USER_MESSAGE
   return String(error?.reason || error?.message || error || 'Unknown error')
 }
 

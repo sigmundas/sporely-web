@@ -51,19 +51,21 @@ test('a failed clean-up is not thrown, and the picture stays when its row could 
   assert.deepEqual(await cleanUp(refusal(413), { thumb: true, mediaError: new Error('down') }), ['row 90', `media ${PATH}`])
 })
 
-test('the row is marked deleted, and an answered error is thrown', async () => {
+test('the row is marked deleted; an error, or an update that matched no row, is thrown', async () => {
   const calls = []
-  const client = error => ({ from: table => ({ update: patch => ({ eq: (key, id) => {
+  const client = (error, data = [{ id: 90 }]) => ({ from: table => ({ update: patch => ({ eq: (key, id) => {
     calls.push([table, Object.keys(patch), key, id])
-    return { then: resolve => resolve({ error }) } // like the real client: no .catch
+    return { select: () => ({ then: resolve => resolve({ data, error }) }) } // like the real client: no .catch
   } }) }) })
   await removeImageRowWithoutPicture(90, { client: client(null) })
   assert.deepEqual(calls, [['observation_images', ['deleted_at'], 'id', 90]])
   await assert.rejects(removeImageRowWithoutPicture(90, { client: client(new Error('refused')) }), /refused/)
+  await assert.rejects(removeImageRowWithoutPicture(90, { client: client(null, []) }), /not found/)
 })
 
 test('the user sees the reason, not the technical message', () => {
-  assert.equal(photoUploadErrorText(refusal(413, 'payload_too_large', 'Upload exceeds 10 bytes')), IMAGE_TOO_LARGE_FOR_PLAN_USER_MESSAGE)
+  assert.equal(photoUploadErrorText(refusal(413, 'image_too_large_for_plan', 'Image too large for plan')), IMAGE_TOO_LARGE_FOR_PLAN_USER_MESSAGE)
+  assert.equal(photoUploadErrorText(refusal(413, 'payload_too_large', 'Upload exceeds 10 bytes')), 'Upload exceeds 10 bytes')
   assert.equal(photoUploadErrorText(refusal(413, 'storage_quota_exceeded', 'This account has reached its storage limit')), 'This account has reached its storage limit')
   assert.equal(photoUploadErrorText(buildWorkerUploadError(502, '', 'Bad Gateway')), 'Bad Gateway')
   assert.equal(photoUploadErrorText(new TypeError('Failed to fetch')), 'Failed to fetch')

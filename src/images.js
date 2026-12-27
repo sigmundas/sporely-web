@@ -1230,13 +1230,16 @@ export async function verifyWorkerObjectExists(storagePath) {
 }
 
 // Marks a row whose picture never reached storage as deleted, the way the app
-// deletes any photo, so the desktop sees it go. Throws when it is not written.
+// deletes any photo, so the desktop sees it go. Throws unless a row was marked:
+// an update that matches nothing is not an error in the answer.
 export async function removeImageRowWithoutPicture(imageId, { client = supabase } = {}) {
-  const { error } = await client
+  const { data, error } = await client
     .from('observation_images')
     .update({ deleted_at: new Date().toISOString() })
     .eq('id', imageId)
+    .select('id')
   if (error) throw error
+  if (!data?.length) throw new Error('The photo row was not found')
 }
 
 export async function deleteObservationMedia(imageRows, options = {}) {

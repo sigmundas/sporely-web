@@ -20,6 +20,9 @@ Android). No schema, Worker or contract change.
   the reason.
 - Known limit: a refusal that is not about size (a full storage quota, for
   example) is still retried by the queue, now with its reason on the card.
+- Known limit: a queued photo blocked as too large for the plan has no "try
+  again" after an upgrade to Pro. This already applied when the app itself
+  found it too large.
 
 ## The problem
 

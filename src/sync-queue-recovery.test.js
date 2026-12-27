@@ -311,12 +311,14 @@ for (const code of ['payload_too_large', 'image_too_large_for_plan']) {
 async function discard(item, { row = { id: 90, storage_path: 'user/123/0.webp' }, exists = false, allowed = true } = {}) {
   const log = []
   const pending = []
-  const query = { select() { return this }, eq() { return this }, is() { return this }, limit: async () => ({ data: row ? [row] : [], error: null }) }
+  const removedFor = []
+  // Answers only a query for this row under the item's own find.
+  const filters = {}
+  const query = { select() { return this }, eq(key, value) { filters[key] = value; return this }, is() { return this }, limit: async () => ({ data: row && row.id === filters.id && (row.observation_id ?? 123) === filters.observation_id ? [row] : [], error: null }) }
   const context = vm.createContext({
     console: { warn() {} },
     BLOCKED_QUEUE_STAGE: 'blocked',
-    _readQueueItems: async () => [structuredClone(item)],
-    _deleteQueueItem: async id => { log.push(['item', id]) },
+    _deleteQueueItem: async id => { log.push(['item', id]); return structuredClone(item) },
     notifyQueueChanged() {},
     _trackQueueOperation: promise => { pending.push(promise); return promise },
     canPerformCloudMutation: () => ({ allowed }),
@@ -325,17 +327,21 @@ async function discard(item, { row = { id: 90, storage_path: 'user/123/0.webp' }
     removeImageRowWithoutPicture: async id => { log.push(['row', id]) },
   })
   vm.runInContext(['_isBlockedQueueItem', 'deleteQueuedObservation', '_removeDiscardedReservations'].map(functionSource).join('\n'), context)
-  await context.deleteQueuedObservation(`queued-${item.id}`)
+  await context.deleteQueuedObservation(`queued-${item.id}`, { onPhotoRowsRemoved: id => removedFor.push(id) })
   await Promise.all(pending)
+  assert.deepEqual(removedFor, log.some(([kind]) => kind === 'row') ? [123] : [])
   return log
 }
-const blockedItem = { id: 7, syncStage: 'blocked', imageEntries: [{ reservedImageId: 90 }, { reservedImageId: null }] }
+const blockedItem = { id: 7, remoteObservationId: 123, syncStage: 'blocked', imageEntries: [{ reservedImageId: 90 }, { reservedImageId: null }] }
 
 test('removing a blocked item removes its reserved row only when the file is confirmed missing', async () => {
   assert.deepEqual(await discard(blockedItem), [['item', 7], ['row', 90]])
   assert.deepEqual(await discard(blockedItem, { exists: true }), [['item', 7]])
   assert.deepEqual(await discard(blockedItem, { exists: new Error('Worker HEAD failed: 401') }), [['item', 7]])
   assert.deepEqual(await discard(blockedItem, { row: null }), [['item', 7]])
+  // A row of another find is never touched.
+  assert.deepEqual(await discard(blockedItem, { row: { id: 90, observation_id: 124, storage_path: 'x' } }), [['item', 7]])
+  assert.deepEqual(await discard({ ...blockedItem, remoteObservationId: null }), [['item', 7]])
   assert.deepEqual(await discard(blockedItem, { allowed: false }), [['item', 7]])
   assert.deepEqual(await discard({ ...blockedItem, syncStage: 'uploading-image' }), [['item', 7]])
 })

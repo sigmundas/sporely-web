@@ -482,12 +482,17 @@ function _updateQueueItemInDb(db, itemId, updater) {
   })
 }
 
+// Returns the item as it was when it was deleted.
 async function _deleteQueueItem(itemId) {
   const db = await openDB()
+  let item = null
   try {
     await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite')
-      tx.objectStore(STORE_NAME).delete(itemId)
+      const store = tx.objectStore(STORE_NAME)
+      const read = store.get(itemId)
+      read.onsuccess = () => { item = read.result || null }
+      store.delete(itemId)
       tx.oncomplete = resolve
       tx.onerror = () => reject(tx.error)
       // A commit failure fires only abort, so without this the delete never settles.
@@ -497,6 +502,7 @@ async function _deleteQueueItem(itemId) {
     db.close()
   }
   _revokeQueuedPreviewUrl(itemId)
+  return item
 }
 
 async function _setQueueSyncStatus(itemId, stage, extras = {}) {
@@ -723,22 +729,23 @@ export async function getQueuedObservations(userId) {
     }))
 }
 
-export async function deleteQueuedObservation(queueId) {
+// `onPhotoRowsRemoved` gets the find's cloud id when its card is out of date.
+export async function deleteQueuedObservation(queueId, { onPhotoRowsRemoved = () => {} } = {}) {
   const numId = parseInt(String(queueId).replace('queued-', ''), 10)
   if (!numId) return
 
-  const item = (await _readQueueItems()).find(entry => entry.id === numId)
-  await _deleteQueueItem(numId)
+  const item = await _deleteQueueItem(numId)
   notifyQueueChanged()
   if (_isBlockedQueueItem(item)) {
-    void _trackQueueOperation(_removeDiscardedReservations(item))
+    void _trackQueueOperation(_removeDiscardedReservations(item, onPhotoRowsRemoved))
   }
 }
 
 // A blocked item can leave reserved rows in the cloud that no picture will
-// ever fill. Only a row whose file is confirmed missing is removed.
-async function _removeDiscardedReservations(item) {
-  if (!canPerformCloudMutation().allowed) return
+// ever fill. Only a row of this find whose file is confirmed missing is removed.
+async function _removeDiscardedReservations(item, onPhotoRowsRemoved) {
+  if (!item.remoteObservationId || !canPerformCloudMutation().allowed) return
+  let removed = false
   for (const entry of item.imageEntries || item.imageBlobs || []) {
     if (!entry?.reservedImageId) continue
     try {
@@ -746,16 +753,19 @@ async function _removeDiscardedReservations(item) {
         .from('observation_images')
         .select('id, storage_path')
         .eq('id', entry.reservedImageId)
+        .eq('observation_id', item.remoteObservationId)
         .is('deleted_at', null)
         .limit(1)
       if (error) throw error
       const row = data?.[0]
       if (!row?.storage_path || await verifyWorkerObjectExists(row.storage_path)) continue
       await removeImageRowWithoutPicture(row.id)
+      removed = true
     } catch (error) {
       console.warn('Could not remove the empty photo row of a discarded upload', entry.reservedImageId, error)
     }
   }
+  if (removed) onPhotoRowsRemoved(item.remoteObservationId)
 }
 
 export async function deleteQueuedObservationsForUser(userId) {
