@@ -24,7 +24,8 @@ import {
   normalizeIdentifyService,
 } from '../ai-identification.js'
 import { fetchCommentAuthorMap, getCommentAuthor } from '../comments.js'
-import { deleteObservationMedia, verifyWorkerObjectExists, downloadObservationImageBlob, resolveMediaSources, updateObservationImageCrop, prepareImageVariants, uploadPreparedObservationImageVariants, reserveObservationImage, syncObservationMediaKeys, imageExtensionForBlob, buildObservationImageStoragePath, fetchObservationImageRows, getVariantPath } from '../images.js'
+import { deleteObservationMedia, removeImageRowWithoutPicture, verifyWorkerObjectExists, downloadObservationImageBlob, resolveMediaSources, updateObservationImageCrop, prepareImageVariants, uploadPreparedObservationImageVariants, reserveObservationImage, syncObservationMediaKeys, imageExtensionForBlob, buildObservationImageStoragePath, fetchObservationImageRows, getVariantPath } from '../images.js'
+import { IMAGE_TOO_LARGE_FOR_PLAN_USER_MESSAGE, isImageTooLargeForPlanError } from '../sync-queue.js'
 import { bindProtectedMedia, releaseProtectedMediaWithin } from '../protected-media.js'
 import { getMediaUploadBaseUrl } from '../images.js'
 import { classifyDraftAge, invalidateFindsCardImages, loadFinds, openFinds, restoreFindsAfterDetailReturn } from './finds.js'
@@ -5081,6 +5082,10 @@ export function __getDetailImageRowsForTests() {
   return detailImageRows
 }
 
+export function __addPhotosForTests(files) {
+  return _addPhotosToObservation(files)
+}
+
 export function __saveDetailForTests() {
   return _save()
 }
@@ -5857,6 +5862,41 @@ export function addedPhotoPlacement(existingImages) {
   }
 }
 
+// Refusals that no later try of the same file can pass.
+const FINAL_UPLOAD_REFUSALS = new Set([400, 413, 415])
+
+// This page has no upload queue, so nothing will fill the reserved row later.
+// The row goes when the refusal is final or a file is confirmed missing. After
+// anything unclear it stays. Never throws: the upload error is what the user sees.
+export async function cleanUpFailedPhotoUpload({
+  imageId,
+  storagePath,
+  error,
+  removeRow = removeImageRowWithoutPicture,
+  deleteMedia = deleteObservationMedia,
+  verifyExists = verifyWorkerObjectExists,
+}) {
+  // 'thumb': the full picture was accepted before the thumbnail failed.
+  const fullUploaded = error?.variant === 'thumb'
+  try {
+    if (!FINAL_UPLOAD_REFUSALS.has(error?.status)) {
+      const failedPath = fullUploaded ? error.thumbPath || getVariantPath(storagePath, 'thumb') : storagePath
+      if (await verifyExists(failedPath)) return
+    }
+    // The row first: a live row must never lose its picture to this clean-up.
+    await removeRow(imageId)
+    if (fullUploaded) await deleteMedia([storagePath])
+  } catch (cleanUpError) {
+    console.warn('Could not clean up after a failed photo upload', imageId, cleanUpError)
+  }
+}
+
+export function photoUploadErrorText(error) {
+  // `payload_too_large` is the limit for every plan: upgrading does not help.
+  if (error?.code !== 'payload_too_large' && isImageTooLargeForPlanError(error)) return IMAGE_TOO_LARGE_FOR_PLAN_USER_MESSAGE
+  return String(error?.reason || error?.message || error || 'Unknown error')
+}
+
 // `ingestMethod` is one method for the whole selection, or an array aligned
 // with `files` when the photos came from different entry points.
 async function _addPhotosToObservation(files, ingestMethod = INGEST_METHOD.UNKNOWN) {
@@ -5921,74 +5961,7 @@ async function _addPhotosToObservation(files, ingestMethod = INGEST_METHOD.UNKNO
           imageId: reservedRow.id,
         })
       } catch (err) {
-        if (String(err?.message || '').includes('Worker upload failed (4')) {
-          // Definite server rejection (4xx) — clean up any bytes already written
-          // (full was written before thumb failed, or neither was written — both
-          // cases are safe because deleteObservationMedia is 404-tolerant) then
-          // remove the reserved row so the next add-photo attempt starts fresh.
-          await deleteObservationMedia([storagePath]).catch(() => {})
-          await supabase.from('observation_images').delete().eq('id', reservedRow.id).catch(() => {})
-        } else {
-          // Ambiguous failure (network error, 5xx): the worker may or may not have
-          // accepted the bytes. Verify via HEAD request so we can make a real decision.
-          //
-          // err.variant tells us which upload was in-flight:
-          //   'full'  — full was ambiguous; thumb never started.
-          //   'thumb' — full confirmed (err.completedVariants includes 'full'); thumb ambiguous.
-          //
-          // To declare "landed" ALL expected objects must be explicitly present (true).
-          // If any probe returns explicitly false (media_not_found) AND all others are
-          // confirmed present → treat as partial upload: clean up bytes + row.
-          // If any probe throws (unknown) → retain row conservatively.
-          const failedVariant = err.variant || 'full'
-          const thumbPath = err.thumbPath || getVariantPath(storagePath, 'thumb')
-
-          // Determine which paths need probing.
-          // completedVariants contains variants whose PUT got a 2xx before this error.
-          const completedVariants = Array.isArray(err.completedVariants) ? err.completedVariants : []
-          const pathsToProbe = []
-          // The ambiguous (failed) variant always needs probing.
-          const ambiguousPath = failedVariant === 'thumb' ? thumbPath : storagePath
-          pathsToProbe.push({ path: ambiguousPath, variant: failedVariant })
-          // For full ambiguous failure, thumb never started — only probe full.
-          // For thumb ambiguous failure, full completed (2xx) but we still re-verify it
-          // to make the "all present" determination conservative.
-          if (failedVariant === 'thumb' && completedVariants.includes('full')) {
-            pathsToProbe.push({ path: storagePath, variant: 'full' })
-          }
-
-          const probeResults = {}
-          let probeThrew = false
-          for (const { path, variant: probeVariant } of pathsToProbe) {
-            try {
-              probeResults[probeVariant] = await verifyWorkerObjectExists(path)
-            } catch (_verifyErr) {
-              probeThrew = true
-              probeResults[probeVariant] = null
-            }
-          }
-
-          // "All landed" = every probed path returned true.
-          const allLanded = !probeThrew && pathsToProbe.every(({ variant: v }) => probeResults[v] === true)
-          // "Definitively absent" = at least one probe returned false AND none threw.
-          const anyDefinitelyAbsent = !probeThrew && pathsToProbe.some(({ variant: v }) => probeResults[v] === false)
-
-          if (allLanded) {
-            // Upload succeeded despite the network error — retain the row.
-            // Fall through and re-throw so the caller still sees the error.
-          } else if (anyDefinitelyAbsent) {
-            // At least one object is definitively absent. Clean up any present bytes
-            // and remove the reserved row.
-            const pathsToDelete = pathsToProbe
-              .filter(({ variant: v }) => probeResults[v] === true)
-              .map(({ path }) => path)
-            if (pathsToDelete.length > 0) {
-              await deleteObservationMedia(pathsToDelete).catch(() => {})
-            }
-            await supabase.from('observation_images').delete().eq('id', reservedRow.id).catch(() => {})
-          }
-          // probeThrew or all probes null → retain row conservatively.
-        }
+        await cleanUpFailedPhotoUpload({ imageId: reservedRow.id, storagePath, error: err })
         throw err
       }
 
@@ -6008,7 +5981,7 @@ async function _addPhotosToObservation(files, ingestMethod = INGEST_METHOD.UNKNO
     _markDetailAiStale()
   } catch (err) {
     console.error('Failed to add photos to observation:', err)
-    showToast(t('profile.uploadFailed', { message: String(err?.message || err || 'Unknown error') }))
+    showToast(t('profile.uploadFailed', { message: photoUploadErrorText(err) }))
   } finally {
     _hideProgress()
     if (saveBtn) saveBtn.disabled = false

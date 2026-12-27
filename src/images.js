@@ -386,9 +386,24 @@ async function _uploadViaWorker(path, blob, options = {}) {
       storagePath: normalizedPath,
     }
     console.error('[media-upload] worker upload failed', uploadDetails)
-    const detail = uploadDetails.bodyText || uploadDetails.statusText || 'Upload failed'
-    throw new Error(`Worker upload failed (${uploadDetails.status}): ${detail}`)
+    throw buildWorkerUploadError(uploadDetails.status, responseBodyText, uploadDetails.statusText)
   }
+}
+
+// The Worker answers `{ error: <code>, message }`. `reason` is the text for the
+// user; `message` keeps status and code, which the sync queue classifies by.
+export function buildWorkerUploadError(status, bodyText = '', statusText = '') {
+  let body = null
+  try {
+    body = JSON.parse(bodyText)
+  } catch (_) {}
+  const code = String(body?.error || '').trim()
+  const reason = String(body?.message || bodyText || statusText || 'Upload failed').trim().slice(0, 1000)
+  const error = new Error(`Worker upload failed (${[status, code].filter(Boolean).join(' ')}): ${reason}`)
+  error.status = status
+  error.code = code || null
+  error.reason = reason
+  return error
 }
 
 async function _headViaWorker(path) {
@@ -1212,6 +1227,19 @@ export async function verifyWorkerObjectExists(storagePath) {
   const normalizedPath = normalizeMediaKey(storagePath)
   if (!normalizedPath) return false
   return _headViaWorker(normalizedPath)
+}
+
+// Marks a row whose picture never reached storage as deleted, the way the app
+// deletes any photo, so the desktop sees it go. Throws unless a row was marked:
+// an update that matches nothing is not an error in the answer.
+export async function removeImageRowWithoutPicture(imageId, { client = supabase } = {}) {
+  const { data, error } = await client
+    .from('observation_images')
+    .update({ deleted_at: new Date().toISOString() })
+    .eq('id', imageId)
+    .select('id')
+  if (error) throw error
+  if (!data?.length) throw new Error('The photo row was not found')
 }
 
 export async function deleteObservationMedia(imageRows, options = {}) {

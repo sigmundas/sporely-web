@@ -2855,7 +2855,12 @@ function _wireDeleteButtons(root) {
     btn.addEventListener('click', async e => {
       e.stopPropagation()
       _pendingScrollRestore = document.getElementById('screen-finds')?.scrollTop ?? null
-      await deleteQueuedObservation(btn.dataset.deleteId)
+      await deleteQueuedObservation(btn.dataset.deleteId, {
+        onPhotoRowsRemoved: obsId => {
+          invalidateFindsCardImages(obsId)
+          if (state.currentScreen === 'finds') requestFindsRefresh()
+        },
+      })
       loadFinds()
     })
   })
