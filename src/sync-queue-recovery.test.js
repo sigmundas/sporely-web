@@ -2,8 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import vm from 'node:vm'
-import { getVariantPath, imageExtensionForMimeType, buildObservationImageStoragePath, buildObservationImageRowPayload } from './images.js'
-import { classifyQueueSyncError } from './sync-queue.js'
+import { getVariantPath, imageExtensionForMimeType, buildObservationImageStoragePath, buildObservationImageRowPayload, buildWorkerUploadError } from './images.js'
+import { classifyQueueSyncError, IMAGE_TOO_LARGE_FOR_PLAN_USER_MESSAGE } from './sync-queue.js'
 import { buildCreateMarker } from './queue-create.js'
 import { normalizeIngestMethod } from './observation-shapes.js'
 import * as syncKeyModule from './sync-key.js'
@@ -51,7 +51,7 @@ function fixture({ count = 1, thumb = true, savedId = true, unprepared = false, 
     })),
   }
   const objects = new Set()
-  const uploads = [], keyWrites = [], successes = [], checks = [], reservations = [], rowDeletes = []
+  const uploads = [], keyWrites = [], successes = [], checks = [], reservations = [], removals = []
   let failUpload = false, failHead = false, omitThumb = false
   let reserve = async () => { assert.fail('existing reservation must be reused') }
   const noop = () => {}
@@ -80,7 +80,8 @@ function fixture({ count = 1, thumb = true, savedId = true, unprepared = false, 
         }
         queue = null
       },
-      _setQueueSyncStatus: async (id, stage) => { queue.syncStage = stage },
+      _setQueueSyncStatus: async (id, stage, extras = {}) => { Object.assign(queue, { syncStage: stage, syncErrorMessage: extras.syncErrorMessage ?? null }) },
+      _markQueueItemBlocked: async (id, reason, extras = {}) => { Object.assign(queue, extras, { syncStage: 'blocked' }) },
       _isBlockedQueueItem: () => false,
       _queueKeyForUser: () => 'queue:user',
       _debugQueue: noop, startUploadForegroundService: noop, updateUploadForegroundService: noop,
@@ -89,12 +90,12 @@ function fixture({ count = 1, thumb = true, savedId = true, unprepared = false, 
       fetchCloudPlanProfile: async () => ({ uploadMode: 'reduced', qualityProfile: 'standard' }),
       prepareImageVariants: async blob => ({ uploadBlob: blob, variants: thumb ? { thumb: new Blob(['thumb']) } : {}, uploadMeta: {} }),
       reserveObservationImage: payload => reserve(payload),
-      deleteObservationMedia: async () => {},
+      deleteObservationMedia: async paths => { removals.push(['media', paths]) },
       uploadPreparedObservationImageVariants: async (image, path, options) => {
         assert.ok(queue.imageEntries.every(entry => entry.uploadBytes || entry.blobBytes))
         uploads.push({ path, id: options.imageId })
         assert.equal(await image.uploadBlob.arrayBuffer().then(bytes => bytes.byteLength), 3)
-        if (failUpload === '4xx') throw new Error('Worker upload failed (403): rejected')
+        if (failUpload?.status) throw buildWorkerUploadError(failUpload.status, JSON.stringify({ error: failUpload.code, message: failUpload.message }))
         if (failUpload) throw new TypeError('Failed to fetch')
         objects.add(path)
         if (image.variants?.thumb && !omitThumb) objects.add(getVariantPath(path, 'thumb'))
@@ -110,11 +111,9 @@ function fixture({ count = 1, thumb = true, savedId = true, unprepared = false, 
         select() { return this }, eq() { return this }, is() { return this },
         limit: async () => ({ data: [{ id: 123 }], error: null }),
         order: async () => { assert.equal(table, 'observation_images'); return { data: structuredClone(remote), error: null } },
-        delete: () => ({ eq: async (column, id) => {
-          rowDeletes.push(id)
-          remote.splice(remote.findIndex(row => row.id === id) >>> 0, 1)
-          return { error: null }
-        } }),
+        // Like the real client: awaitable, but without a .catch method.
+        delete: () => ({ eq: (column, id) => ({ then: resolve => { removals.push(['row', id]); resolve({ error: null }) } }) }),
+        update: patch => ({ eq: (column, id) => ({ then: resolve => { removals.push(['patch', id, patch]); resolve({ error: null }) } }) }),
       }) },
       notifyQueueChanged: noop, notifySyncSuccess: result => successes.push(result),
       _scheduleSyncRetry: noop,
@@ -123,7 +122,7 @@ function fixture({ count = 1, thumb = true, savedId = true, unprepared = false, 
     await context._runSyncQueue()
   }
   return {
-    rows, remote, objects, uploads, keyWrites, successes, checks, reservations, rowDeletes, pass,
+    rows, remote, objects, uploads, keyWrites, successes, checks, reservations, removals, pass,
     // Records each reservation payload and creates the remote row it inserts.
     acceptReservations() {
       let nextId = 90
@@ -260,18 +259,85 @@ test('ingest method survives prepared-byte replacement, upload retry and restart
   ])
 })
 
-test('definite 4xx re-reservation keeps the same ingest method', async () => {
-  const f = fixture({ unprepared: true, savedId: false, remoteRows: false, methods: ['system_camera'] })
-  f.acceptReservations()
-  f.failUploads('4xx')
-  await f.pass()
-  assert.deepEqual(f.rowDeletes, [90])
-  assert.equal(f.queue.imageEntries[0].reservedImageId, null)
-  assert.equal(f.queue.imageEntries[0].ingestMethod, 'system_camera')
-  f.failUploads(false)
-  await f.pass()
-  assert.equal(f.queue, null)
-  assert.deepEqual(f.reservations.map(r => r.ingestMethod), ['system_camera', 'system_camera'])
+const REFUSALS = [
+  { status: 401, code: 'token_expired', message: 'JWT has expired' },
+  { status: 403, code: 'profile_missing', message: 'This account has no profile; uploads are refused' },
+  { status: 408, code: 'request_timeout', message: 'Request timed out' },
+  { status: 413, code: 'storage_quota_exceeded', message: 'This account has reached its storage limit' },
+  { status: 415, code: 'unsupported_media_type', message: 'Only raster image uploads are supported' },
+  { status: 429, code: 'rate_limited', message: 'Too many requests; try again in a minute' },
+]
+for (const refusal of REFUSALS) {
+  test(`a ${refusal.status} ${refusal.code} refusal deletes nothing and the next try uses the same row and key`, async () => {
+    const f = fixture({ unprepared: true, savedId: false, remoteRows: false, methods: ['system_camera'] })
+    f.acceptReservations()
+    f.failUploads(refusal)
+    await f.pass()
+    assert.deepEqual(f.removals, [])
+    assert.equal(f.remote.length, 1)
+    assert.equal(f.queue.imageEntries[0].reservedImageId, 90)
+    assert.deepEqual([...new Uint8Array(f.queue.imageEntries[0].uploadBytes)], [1, 2, 3])
+    assert.equal(f.queue.syncStage, 'retrying')
+    assert.equal(f.queue.syncErrorMessage, `Worker upload failed (${refusal.status} ${refusal.code}): ${refusal.message}`)
+
+    f.failUploads(false)
+    await f.pass()
+    assert.equal(f.queue, null)
+    assert.equal(f.reservations.length, 1)
+    assert.equal(f.reservations[0].ingestMethod, 'system_camera')
+    assert.equal(f.remote.length, 1)
+    assert.equal(f.uploads.length, 2)
+    assert.deepEqual(f.uploads[0], f.uploads[1])
+    assert.deepEqual(f.removals, [])
+  })
+}
+
+for (const code of ['payload_too_large', 'image_too_large_for_plan']) {
+  test(`a 413 ${code} refusal blocks the item with the explanation and deletes nothing`, async () => {
+    const f = fixture({ unprepared: true, savedId: false, remoteRows: false })
+    f.acceptReservations()
+    f.failUploads({ status: 413, code, message: 'Upload exceeds 10 bytes' })
+    await f.pass()
+    assert.equal(f.queue.syncStage, 'blocked')
+    assert.equal(f.queue.blockedReason, IMAGE_TOO_LARGE_FOR_PLAN_USER_MESSAGE)
+    assert.equal(f.queue.syncErrorCode, 'image_too_large_for_plan')
+    assert.equal(f.queue.imageEntries[0].reservedImageId, 90)
+    assert.ok(f.queue.imageEntries[0].uploadBytes)
+    assert.deepEqual(f.removals, [])
+  })
+}
+
+// Removing an item from the queue, as the bin button on its card does.
+async function discard(item, { row = { id: 90, storage_path: 'user/123/0.webp' }, exists = false, allowed = true } = {}) {
+  const log = []
+  const pending = []
+  const query = { select() { return this }, eq() { return this }, is() { return this }, limit: async () => ({ data: row ? [row] : [], error: null }) }
+  const context = vm.createContext({
+    console: { warn() {} },
+    BLOCKED_QUEUE_STAGE: 'blocked',
+    _readQueueItems: async () => [structuredClone(item)],
+    _deleteQueueItem: async id => { log.push(['item', id]) },
+    notifyQueueChanged() {},
+    _trackQueueOperation: promise => { pending.push(promise); return promise },
+    canPerformCloudMutation: () => ({ allowed }),
+    supabase: { from: () => query },
+    verifyWorkerObjectExists: async () => { if (exists instanceof Error) throw exists; return exists },
+    removeImageRowWithoutPicture: async id => { log.push(['row', id]) },
+  })
+  vm.runInContext(['_isBlockedQueueItem', 'deleteQueuedObservation', '_removeDiscardedReservations'].map(functionSource).join('\n'), context)
+  await context.deleteQueuedObservation(`queued-${item.id}`)
+  await Promise.all(pending)
+  return log
+}
+const blockedItem = { id: 7, syncStage: 'blocked', imageEntries: [{ reservedImageId: 90 }, { reservedImageId: null }] }
+
+test('removing a blocked item removes its reserved row only when the file is confirmed missing', async () => {
+  assert.deepEqual(await discard(blockedItem), [['item', 7], ['row', 90]])
+  assert.deepEqual(await discard(blockedItem, { exists: true }), [['item', 7]])
+  assert.deepEqual(await discard(blockedItem, { exists: new Error('Worker HEAD failed: 401') }), [['item', 7]])
+  assert.deepEqual(await discard(blockedItem, { row: null }), [['item', 7]])
+  assert.deepEqual(await discard(blockedItem, { allowed: false }), [['item', 7]])
+  assert.deepEqual(await discard({ ...blockedItem, syncStage: 'uploading-image' }), [['item', 7]])
 })
 
 test('lost reservation response is recovered without a second insert or metadata PATCH', async () => {

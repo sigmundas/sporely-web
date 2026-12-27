@@ -1,7 +1,7 @@
 import { supabase } from './supabase.js'
 import { getSharedAuthSession } from './auth-session.js'
 import { isExplicitAuthRejection, isTransportSessionError } from './auth-classification.js'
-import { verifyWorkerObjectExists, getVariantPath, normalizeMediaKey, reserveObservationImage, buildObservationImageRowPayload, syncObservationMediaKeys, prepareImageVariants, uploadPreparedObservationImageVariants, deleteObservationMedia, imageExtensionForMimeType, buildObservationImageStoragePath, UNDECODABLE_IMAGE_USER_MESSAGE } from './images.js'
+import { verifyWorkerObjectExists, getVariantPath, normalizeMediaKey, reserveObservationImage, buildObservationImageRowPayload, syncObservationMediaKeys, prepareImageVariants, uploadPreparedObservationImageVariants, removeImageRowWithoutPicture, imageExtensionForMimeType, buildObservationImageStoragePath, UNDECODABLE_IMAGE_USER_MESSAGE } from './images.js'
 import { saveIdentificationRun } from './ai-identification.js'
 import { CLOUD_UPLOAD_POLICY_CHANGED_EVENT, fetchCloudPlanProfile } from './cloud-plan.js'
 import { canSyncOnCurrentConnection, onConnectionTypeChange } from './settings.js'
@@ -727,8 +727,35 @@ export async function deleteQueuedObservation(queueId) {
   const numId = parseInt(String(queueId).replace('queued-', ''), 10)
   if (!numId) return
 
+  const item = (await _readQueueItems()).find(entry => entry.id === numId)
   await _deleteQueueItem(numId)
   notifyQueueChanged()
+  if (_isBlockedQueueItem(item)) {
+    void _trackQueueOperation(_removeDiscardedReservations(item))
+  }
+}
+
+// A blocked item can leave reserved rows in the cloud that no picture will
+// ever fill. Only a row whose file is confirmed missing is removed.
+async function _removeDiscardedReservations(item) {
+  if (!canPerformCloudMutation().allowed) return
+  for (const entry of item.imageEntries || item.imageBlobs || []) {
+    if (!entry?.reservedImageId) continue
+    try {
+      const { data, error } = await supabase
+        .from('observation_images')
+        .select('id, storage_path')
+        .eq('id', entry.reservedImageId)
+        .is('deleted_at', null)
+        .limit(1)
+      if (error) throw error
+      const row = data?.[0]
+      if (!row?.storage_path || await verifyWorkerObjectExists(row.storage_path)) continue
+      await removeImageRowWithoutPicture(row.id)
+    } catch (error) {
+      console.warn('Could not remove the empty photo row of a discarded upload', entry.reservedImageId, error)
+    }
+  }
 }
 
 export async function deleteQueuedObservationsForUser(userId) {
@@ -2040,32 +2067,15 @@ async function _runSyncQueue() {
         }
         // Final confirmation finds this image's row by its cloud id.
         queuedImages[i] = { ...preparedImage, reservedImageId }
-        try {
-          await uploadPreparedObservationImageVariants(preparedImage, path, {
-            uploadPolicy,
-            uploadOrigin: 'web',
-            userId: authUserId,
-            observationId: obsId,
-            imageId: reservedImageId,
-          })
-        } catch (uploadErr) {
-          if (String(uploadErr?.message || '').includes('Worker upload failed (4')) {
-            // Definite server rejection (4xx) — clean up any partial bytes
-            // (deleteObservationMedia is 404-tolerant so safe when nothing was written)
-            // then remove the reserved row so the next retry gets a fresh reservation.
-            await deleteObservationMedia([path]).catch(() => {})
-            await supabase.from('observation_images').delete().eq('id', reservedImageId).catch(() => {})
-            const serializedForClear = await _serializeQueuedImageForStorage(preparedImage).catch(() => null)
-            await _updateQueueItem(item.id, current => {
-              if (!current) return current
-              const entries = [...(current.imageEntries || current.imageBlobs || [])]
-              const base = isBlob(entries[i]) ? (serializedForClear || {}) : (entries[i] || {})
-              entries[i] = { ...base, reservedImageId: null }
-              return { ...current, imageEntries: entries }
-            }).catch(() => {})
-          }
-          throw uploadErr
-        }
+        // A refused or failed upload keeps the bytes and the reserved row: the
+        // next try uploads to the same row and key.
+        await uploadPreparedObservationImageVariants(preparedImage, path, {
+          uploadPolicy,
+          uploadOrigin: 'web',
+          userId: authUserId,
+          observationId: obsId,
+          imageId: reservedImageId,
+        })
         // The cover is only filled while empty, never replaced: the condition
         // is part of each UPDATE, so a cover set elsewhere at any time
         // (including during this upload) is left as it is. A cover already
