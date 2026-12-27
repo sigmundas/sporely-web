@@ -1,7 +1,25 @@
 # Refused photo uploads: report the real reason, delete nothing by accident (2026-12-26)
 
-**Status: planned, nothing implemented.** Bug fix in the web app (and so in
-Android). No schema, Worker or contract change expected.
+**Status: implemented 2026-12-27; live on the web once its pull request is
+merged, in Android with its next release.** Bug fix in the web app (and so in
+Android). No schema, Worker or contract change.
+
+## What was built, where it differs from the stages below
+
+- Stage 2 marks the row deleted (`deleted_at`), as the app does for any photo,
+  instead of a hard `DELETE`: the desktop then sees the row go. Storage keys
+  are random, so the removed row cannot block a later upload.
+- The row is removed before its picture, so a live row never loses its picture
+  to a failed clean-up. This also settles the question about retired keys.
+- An "adopted row" cannot occur on the find page: each added photo gets a new
+  key in the same call.
+- Stage 1's check: removing a blocked item from the queue left its reserved row
+  behind. It is now marked deleted when the file is confirmed missing. Offline
+  or signed out, the empty row stays (known limit).
+- The upload error carries `status`, `code` and `reason`; the find page shows
+  the reason.
+- Known limit: a refusal that is not about size (a full storage quota, for
+  example) is still retried by the queue, now with its reason on the card.
 
 ## The problem
 
