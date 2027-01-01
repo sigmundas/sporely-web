@@ -43,8 +43,14 @@ function makeWin(search = '') {
 }
 
 function makeSupabase({ session = null, sessionError = null, authDetails = null, detailsError = null, approveResult = null, approveError = null, denyResult = null, denyError = null } = {}) {
+  const signOutCalls = []
   return {
+    signOutCalls,
     auth: {
+      async signOut(opts) {
+        signOutCalls.push(opts)
+        return { error: null }
+      },
       async getSession() {
         return { data: { session }, error: sessionError }
       },
@@ -685,4 +691,235 @@ test('authorization errors do not log raw sensitive details', async () => {
     console.error = originalError
     console.warn = originalWarn
   }
+})
+
+// ── Dead stored session (ended or expired on the server) ─────────────────────
+
+function withSessionStorage(fn) {
+  const prev = globalThis.sessionStorage
+  const store = {}
+  globalThis.sessionStorage = {
+    getItem: k => store[k] ?? null,
+    setItem: (k, v) => { store[k] = v },
+    removeItem: k => { delete store[k] },
+  }
+  return Promise.resolve()
+    .then(() => fn(store))
+    .finally(() => { globalThis.sessionStorage = prev })
+}
+
+// Shape of the error auth-js 2.116 returns when the server answers
+// `session_not_found` (it maps that code to AuthSessionMissingError).
+function sessionMissingError() {
+  return { name: 'AuthSessionMissingError', message: 'Auth session missing!', status: 400, code: undefined }
+}
+
+const DEAD_SESSION_ERRORS = [
+  ['AuthSessionMissingError (mapped session_not_found)', sessionMissingError()],
+  ['raw session_not_found code', { name: 'AuthApiError', status: 403, code: 'session_not_found', message: 'Session from session_id claim in JWT does not exist' }],
+  ['bad_jwt', { name: 'AuthApiError', status: 403, code: 'bad_jwt', message: 'invalid JWT' }],
+  ['session_expired', { name: 'AuthApiError', status: 403, code: 'session_expired', message: 'expired' }],
+  ['401 unauthorized', { name: 'AuthApiError', status: 401, message: 'unauthorized' }],
+]
+
+for (const [label, detailsError] of DEAD_SESSION_ERRORS) {
+  test(`dead session (${label}): signs out locally and redirects to login with pending consent`, async () => {
+    await withSessionStorage(async store => {
+      const { doc, els } = makeDom()
+      const win = makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`)
+      const sb = makeSupabase({ session: makeSession(), detailsError })
+
+      const result = await initOAuthConsent({ supabase: sb, document: doc, window: win, loginReturnTarget: 'https://app.sporely.no/' })
+
+      assert.equal(result.status, 'redirect_to_login')
+      assert.equal(result.reason, 'dead_session')
+      assert.deepEqual(sb.signOutCalls, [{ scope: 'local' }])
+      assert.equal(win._navHref.href, 'https://app.sporely.no/')
+      assert.equal(JSON.parse(store['sporely-oauth-consent-pending']).id, VALID_AUTHORIZATION_ID)
+      assert.notEqual(els['consent-error'].style.display, 'block')
+
+      // Returning after sign-in hands back the consent path for this request.
+      assert.equal(
+        consumePendingOAuthConsentReturn(),
+        `/oauth/consent?authorization_id=${encodeURIComponent(VALID_AUTHORIZATION_ID)}`,
+      )
+    })
+  })
+}
+
+test('dead session twice for the same authorization: shows restart message instead of looping', async () => {
+  await withSessionStorage(async store => {
+    const sb = makeSupabase({ session: makeSession(), detailsError: sessionMissingError() })
+
+    const first = await initOAuthConsent({ supabase: sb, document: makeDom().doc, window: makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`) })
+    assert.equal(first.status, 'redirect_to_login')
+    consumePendingOAuthConsentReturn()  // what main.js does after the user signs in
+
+    const { doc, els } = makeDom()
+    const win = makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`)
+    const second = await initOAuthConsent({ supabase: sb, document: doc, window: win })
+
+    assert.equal(second.status, 'reauth_exhausted')
+    assert.equal(win._navHref.href, '')
+    assert.equal(store['sporely-oauth-consent-pending'], undefined)
+    assert.equal(els['consent-error'].style.display, 'block')
+    assert.ok(els['consent-error'].textContent.includes('Sporely Desktop'))
+    assert.ok(!els['consent-error'].textContent.includes('Please try again'))
+    assert.deepEqual(sb.signOutCalls, [{ scope: 'local' }, { scope: 'local' }])
+  })
+})
+
+test('dead session for a new authorization id after a used one: redirects again', async () => {
+  await withSessionStorage(async () => {
+    const sb = makeSupabase({ session: makeSession(), detailsError: sessionMissingError() })
+    await initOAuthConsent({ supabase: sb, document: makeDom().doc, window: makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`) })
+
+    const otherId = 'Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4'
+    const win = makeWin(`?authorization_id=${otherId}`)
+    const result = await initOAuthConsent({ supabase: sb, document: makeDom().doc, window: win })
+
+    assert.equal(result.status, 'redirect_to_login')
+    assert.equal(win._navHref.href, 'https://app.sporely.no/')
+  })
+})
+
+test('dead session without sessionStorage: shows restart message, does not redirect', async () => {
+  const prev = globalThis.sessionStorage
+  globalThis.sessionStorage = undefined
+  try {
+    const { doc, els } = makeDom()
+    const win = makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`)
+    const sb = makeSupabase({ session: makeSession(), detailsError: sessionMissingError() })
+
+    const result = await initOAuthConsent({ supabase: sb, document: doc, window: win })
+
+    assert.equal(result.status, 'reauth_exhausted')
+    assert.equal(win._navHref.href, '')
+    assert.ok(els['consent-error'].textContent.includes('Sporely Desktop'))
+  } finally {
+    globalThis.sessionStorage = prev
+  }
+})
+
+test('dead session: a failing local sign-out still redirects to login', async () => {
+  await withSessionStorage(async () => {
+    const win = makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`)
+    const sb = makeSupabase({ session: makeSession(), detailsError: sessionMissingError() })
+    sb.auth.signOut = async () => { throw new Error('storage unavailable') }
+
+    const result = await initOAuthConsent({ supabase: sb, document: makeDom().doc, window: win })
+
+    assert.equal(result.status, 'redirect_to_login')
+    assert.equal(win._navHref.href, 'https://app.sporely.no/')
+  })
+})
+
+for (const [label, detailsError] of [
+  ['500 server error', { name: 'AuthRetryableFetchError', status: 500, message: 'boom' }],
+  ['403 without a session code', { name: 'AuthApiError', status: 403, code: 'not_admin', message: 'forbidden' }],
+  ['400 validation_failed', { name: 'AuthApiError', status: 400, code: 'validation_failed', message: 'bad' }],
+]) {
+  test(`other details errors (${label}) keep the generic message and do not sign out`, async () => {
+    await withSessionStorage(async store => {
+      const { doc, els } = makeDom()
+      const win = makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`)
+      const sb = makeSupabase({ session: makeSession(), detailsError })
+
+      const result = await initOAuthConsent({ supabase: sb, document: doc, window: win })
+
+      assert.equal(result.status, 'details_error')
+      assert.ok(els['consent-error'].textContent.includes('Could not load'))
+      assert.deepEqual(sb.signOutCalls, [])
+      assert.equal(win._navHref.href, '')
+      assert.equal(store['sporely-oauth-consent-pending'], undefined)
+    })
+  })
+}
+
+test('404 details error keeps the expired message and does not sign out', async () => {
+  await withSessionStorage(async () => {
+    const { doc, els } = makeDom()
+    const sb = makeSupabase({ session: makeSession(), detailsError: { status: 404, message: 'Not found' } })
+
+    const result = await initOAuthConsent({ supabase: sb, document: doc, window: makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`) })
+
+    assert.equal(result.status, 'details_error')
+    assert.ok(els['consent-error'].textContent.includes('expired or is invalid'))
+    assert.deepEqual(sb.signOutCalls, [])
+  })
+})
+
+test('dead session but another tab signed in meanwhile: retries with the new session, never signs it out', async () => {
+  await withSessionStorage(async store => {
+    const { doc, els } = makeDom()
+    const win = makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`)
+    const sb = makeSupabase({ session: makeSession({ access_token: 'old-token' }) })
+    const sessions = [makeSession({ access_token: 'old-token' }), makeSession({ access_token: 'new-token' })]
+    sb.auth.getSession = async () => ({ data: { session: sessions.shift() ?? null }, error: null })
+    const detailResults = [
+      { data: null, error: sessionMissingError() },
+      { data: makeAuthDetails(), error: null },
+    ]
+    sb.auth.oauth.getAuthorizationDetails = async () => detailResults.shift()
+
+    const result = await initOAuthConsent({ supabase: sb, document: doc, window: win })
+
+    assert.equal(result.status, 'ready')
+    assert.deepEqual(sb.signOutCalls, [])
+    assert.equal(win._navHref.href, '')
+    assert.equal(store['sporely-oauth-consent-reauth'], undefined)
+    assert.equal(els['consent-ui'].style.display, 'block')
+  })
+})
+
+test('dead session, unchanged session on re-read: no retry, signs out and redirects', async () => {
+  await withSessionStorage(async () => {
+    const win = makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`)
+    const sb = makeSupabase({ session: makeSession({ access_token: 'same-token' }), detailsError: sessionMissingError() })
+    let detailCalls = 0
+    const original = sb.auth.oauth.getAuthorizationDetails
+    sb.auth.oauth.getAuthorizationDetails = async id => { detailCalls++; return original(id) }
+
+    const result = await initOAuthConsent({ supabase: sb, document: makeDom().doc, window: win })
+
+    assert.equal(result.status, 'redirect_to_login')
+    assert.equal(detailCalls, 1)
+    assert.deepEqual(sb.signOutCalls, [{ scope: 'local' }])
+  })
+})
+
+test('dead session when the pending-consent write fails: restart message, no redirect, no spent marker', async () => {
+  await withSessionStorage(async store => {
+    globalThis.sessionStorage.setItem = (k, v) => {
+      if (k === 'sporely-oauth-consent-pending') throw new Error('QuotaExceededError')
+      store[k] = v
+    }
+    const { doc, els } = makeDom()
+    const win = makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`)
+    const sb = makeSupabase({ session: makeSession(), detailsError: sessionMissingError() })
+
+    const result = await initOAuthConsent({ supabase: sb, document: doc, window: win })
+
+    assert.equal(result.status, 'reauth_exhausted')
+    assert.equal(win._navHref.href, '')
+    assert.equal(store['sporely-oauth-consent-reauth'], undefined)
+    assert.ok(els['consent-error'].textContent.includes('Sporely Desktop'))
+  })
+})
+
+test('dead session when the marker write fails: drops the pending consent, restart message, no redirect', async () => {
+  await withSessionStorage(async store => {
+    globalThis.sessionStorage.setItem = (k, v) => {
+      if (k === 'sporely-oauth-consent-reauth') throw new Error('QuotaExceededError')
+      store[k] = v
+    }
+    const win = makeWin(`?authorization_id=${VALID_AUTHORIZATION_ID}`)
+    const sb = makeSupabase({ session: makeSession(), detailsError: sessionMissingError() })
+
+    const result = await initOAuthConsent({ supabase: sb, document: makeDom().doc, window: win })
+
+    assert.equal(result.status, 'reauth_exhausted')
+    assert.equal(win._navHref.href, '')
+    assert.equal(store['sporely-oauth-consent-pending'], undefined)
+  })
 })

@@ -11,7 +11,9 @@ export function isValidOAuthAuthorizationId(value) {
 export function storePendingOAuthConsent(authorizationId) {
   if (!isValidOAuthAuthorizationId(authorizationId)) return false
   try {
-    globalThis.sessionStorage?.setItem(
+    const storage = globalThis.sessionStorage
+    if (!storage) return false
+    storage.setItem(
       CONSENT_PENDING_KEY,
       JSON.stringify({ id: authorizationId, ts: Date.now() })
     )
@@ -35,5 +37,39 @@ export function consumePendingOAuthConsentReturn() {
     return `/oauth/consent?authorization_id=${encodeURIComponent(id)}`
   } catch (_) {
     return null
+  }
+}
+
+// One-shot guard for the dead-session recovery path on the consent screen.
+// Holds only the opaque authorization_id and a timestamp (no tokens).
+export const CONSENT_REAUTH_KEY = 'sporely-oauth-consent-reauth'
+
+/** Records that this authorization already sent the user to sign in once. */
+export function markOAuthConsentReauth(authorizationId) {
+  if (!isValidOAuthAuthorizationId(authorizationId)) return false
+  try {
+    const storage = globalThis.sessionStorage
+    if (!storage) return false
+    storage.setItem(
+      CONSENT_REAUTH_KEY,
+      JSON.stringify({ id: authorizationId, ts: Date.now() })
+    )
+    return true
+  } catch (_) {
+    return false
+  }
+}
+
+/** True when this authorization id already went through the re-sign-in path. */
+export function hasOAuthConsentReauth(authorizationId) {
+  try {
+    const raw = globalThis.sessionStorage?.getItem(CONSENT_REAUTH_KEY)
+    if (!raw) return false
+    const parsed = JSON.parse(raw)
+    const ts = Number(parsed?.ts || 0)
+    if (!ts || (Date.now() - ts) > CONSENT_PENDING_TTL_MS) return false
+    return parsed?.id === authorizationId
+  } catch (_) {
+    return false
   }
 }
