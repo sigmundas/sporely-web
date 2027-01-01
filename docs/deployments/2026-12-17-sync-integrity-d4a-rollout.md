@@ -52,7 +52,7 @@ must print `ancestor-ok` and then nothing. Any other output is a STOP: that
 change needs the §1 evidence again. Record the head each step uses (the
 tested base stays `08e1f7b`):
 
-    PR #100 head at 3.2: `782af95`  at 3.3 (merged): ________ Between the code SHA and `08e1f7b` the only non-docs change is the
+    PR #100 head at 3.2: `782af95`  at 3.3 (merged): `f69b1a4` (merge `9fac586`, tree identical) Between the code SHA and `08e1f7b` the only non-docs change is the
 version bump (`package.json`, `package-lock.json`,
 `android/app/build.gradle`, version lines only):
 
@@ -615,6 +615,40 @@ refusal, and one missing avatar.
 **Web stop conditions:** any smoke failure; `save_observation` errors above
 background; unexpected 429s. Then stop, and decide with the owner between a
 fix forward and the web rollback in §4 (which has a cost).
+
+### 3.3a Execution record (authorization 3, 2026-12-20)
+
+- Pre-merge: sporely-web `main` was still `810ed07`; PR #100 head `f69b1a4`
+  passed the §0 check (no non-docs change after `08e1f7b`) and CI. Rollback
+  target: production served `main-DB6wQhsh.js` built from `810ed07`.
+- Privacy text: sporely-landing PR #15 merged by the owner; sporely.no/privacy
+  shows the "Save receipts" paragraph with the backup sentence.
+- Web: the owner merged PR #100 (merge `9fac586`, tree identical to
+  `f69b1a4`). Cloudflare Pages built it; app.sporely.no serves
+  `main-DqEAfLlM.js`, which contains `save_observation` and 0.8.0.
+- Contract: sporely-py PR #127 (brought up to date with `main`, CI green)
+  merged by the owner; both `main` copies of `docs/supabase-sync-contract.md`
+  are byte-identical. Closed as superseded: sporely-web #93, #98, #99 and
+  sporely-py #121.
+- Smoke tests on the owner's second account, all reported passing by the
+  owner and checked in the logs: three `save_observation` calls (two
+  `updated` with receipts, one stale-tab conflict without a receipt); an
+  offline capture from an Android browser made one INSERT (observation
+  1533), its image, and one phase-2 PATCH, no duplicate; the desktop test
+  profile (main build `c46cee9`) pulled the web edits without writing in
+  that sync, then pushed the owner's desktop edit (observation PATCH,
+  `set_observation_identification_v2`, one photo-metadata PATCH), which the
+  web showed after a reload. The owner confirmed the identification change
+  (to the genus *Amanita*) was the desktop edit, so no web value was
+  overwritten. The desktop's pull marked that observation
+  dirty for a local-only `species_guess` difference; nothing was sent for
+  it in that sync and the cloud `species_guess` stayed empty.
+- Logs from the deploy on: every `save_observation` answered 200; no 5xx,
+  no 429, no `40P01`, no Postgres errors other than one malformed read-only
+  query of the operator. PostgREST "Thread killed by timeout manager"
+  messages follow the background rate seen before the deploy. The other
+  4xx are a `python-requests` client's failing OAuth refreshes and
+  image-list 401s, also seen before the deploy, and one missing avatar.
 
 ### 3.4 Android (authorization 4)
 
