@@ -236,46 +236,6 @@ test('find_detail direct upload reserves row before upload', () => {
 
 // --- Behavioral tests for upload failure compensation ---
 
-test('find_detail: definite 4xx deletes R2 bytes via deleteObservationMedia before removing row', () => {
-  const source = fs.readFileSync(new URL('./screens/find_detail.js', import.meta.url), 'utf8')
-  // On definite 4xx, bytes must be cleaned before the DB row is deleted
-  const deleteMediaIndex = indexOfAnchor(
-    source,
-    'await deleteObservationMedia([storagePath])',
-    './screens/find_detail.js',
-  )
-  const deleteRowIndex = indexOfAnchor(
-    source,
-    "supabase.from('observation_images').delete().eq('id', reservedRow.id)",
-    './screens/find_detail.js',
-  )
-  assert.ok(deleteRowIndex > deleteMediaIndex, 'DB row delete must come after byte cleanup')
-})
-
-test('find_detail: definite 4xx cleanup is inside the 4xx branch', () => {
-  const source = fs.readFileSync(new URL('./screens/find_detail.js', import.meta.url), 'utf8')
-  // Both cleanup calls must appear inside the 'Worker upload failed (4' branch
-  const fourxxBranchStart = indexOfAnchor(source, "includes('Worker upload failed (4')", './screens/find_detail.js')
-  const deleteMediaIndex = indexOfAnchor(
-    source,
-    'await deleteObservationMedia([storagePath])',
-    './screens/find_detail.js',
-    fourxxBranchStart,
-  )
-  assert.ok(deleteMediaIndex > fourxxBranchStart, 'byte cleanup must be in the definite-4xx branch')
-})
-
-test('find_detail: ambiguous failure invokes verifyWorkerObjectExists, not blind delete', () => {
-  const source = fs.readFileSync(new URL('./screens/find_detail.js', import.meta.url), 'utf8')
-  // Per-variant: code probes each affected path in a loop using verifyWorkerObjectExists(path).
-  assert.ok(source.includes('verifyWorkerObjectExists(path)'),
-    'find_detail must call verifyWorkerObjectExists on ambiguous failure')
-  // Verify the ambiguous path does NOT unconditionally delete the row
-  const elseIndex = indexOfAnchor(source, '} else {\n          // Ambiguous failure', './screens/find_detail.js')
-  const verifyIndex = indexOfAnchor(source, 'verifyWorkerObjectExists(path)', './screens/find_detail.js', elseIndex)
-  assert.ok(verifyIndex > elseIndex, 'verifyWorkerObjectExists must be in the ambiguous-failure else branch')
-})
-
 test('find_detail: full and thumb share the same storagePath (same image id via reservedRow)', () => {
   const source = fs.readFileSync(new URL('./screens/find_detail.js', import.meta.url), 'utf8')
   // The reservedRow.id is passed as imageId to uploadPreparedObservationImageVariants which
@@ -291,15 +251,6 @@ test('find_detail: full and thumb share the same storagePath (same image id via 
   assert.ok(reserveCallIndex < uploadCallIndex, 'reservation precedes upload')
 })
 
-test('sync queue: definite 4xx cleans bytes via deleteObservationMedia then nulls reservedImageId', () => {
-  const source = fs.readFileSync(new URL('./sync-queue.js', import.meta.url), 'utf8')
-  const fourxxBranchIndex = indexOfAnchor(source, "includes('Worker upload failed (4')", './sync-queue.js')
-  const deleteMediaIndex = indexOfAnchor(source, 'await deleteObservationMedia([path])', './sync-queue.js', fourxxBranchIndex)
-  assert.ok(deleteMediaIndex > fourxxBranchIndex, 'deleteObservationMedia([path]) must be called on definite 4xx in sync-queue')
-  const nullReserveIndex = indexOfAnchor(source, 'reservedImageId: null', './sync-queue.js', fourxxBranchIndex)
-  assert.ok(nullReserveIndex > fourxxBranchIndex, 'reservedImageId must be nulled on definite 4xx so retry gets a fresh reservation')
-})
-
 test('sync queue: retry reuses persisted reservedImageId (no second reservation)', () => {
   const source = fs.readFileSync(new URL('./sync-queue.js', import.meta.url), 'utf8')
   // Guard: the code checks reservedImageId before calling reserveObservationImage
@@ -311,7 +262,7 @@ test('sync queue: retry reuses persisted reservedImageId (no second reservation)
 
 test('sync queue: reservation merge is Blob-safe for legacy imageBlobs entries', () => {
   const source = fs.readFileSync(new URL('./sync-queue.js', import.meta.url), 'utf8')
-  // Both reservation merges (persist id after reserve; null id on 4xx) must
+  // The reservation merge (persist id after reserve) must
   // guard against spreading a raw Blob (which yields {} and silently loses
   // the bytes for legacy queue entries).
   const persistWindow = sliceAfterAnchor(
@@ -322,23 +273,6 @@ test('sync queue: reservation merge is Blob-safe for legacy imageBlobs entries',
   )
   assert.match(persistWindow, /isBlob\(entries\[i\]\)/, 'persist merge must isBlob-guard the existing slot')
   assert.match(persistWindow, /_serializeQueuedImageForStorage\(preparedImage\)/, 'persist merge must fall back to serialized preparedImage when slot is a Blob')
-
-  const fourxxWindow = sliceAfterAnchor(source, "includes('Worker upload failed (4')", 1200, './sync-queue.js')
-  assert.match(fourxxWindow, /isBlob\(entries\[i\]\)/, '4xx merge must isBlob-guard the existing slot')
-})
-
-test('sync queue: ambiguous (non-4xx) failure does not call deleteObservationMedia', () => {
-  const source = fs.readFileSync(new URL('./sync-queue.js', import.meta.url), 'utf8')
-  // deleteObservationMedia must only appear inside the definite-4xx branch
-  const fourxxStart = indexOfAnchor(source, "includes('Worker upload failed (4')", './sync-queue.js')
-  const catchBlock = source.slice(fourxxStart)
-  // The deleteObservationMedia call should be INSIDE the 4xx if block, before the closing brace
-  // Verify it's not in an else/catch branch for ambiguous errors
-  const catchLabel = './sync-queue.js (from the definite-4xx branch onwards)'
-  const fourxxClose = indexOfAnchor(catchBlock, '\n          }\n          throw uploadErr', catchLabel)
-  const deleteInBranch = indexOfAnchor(catchBlock, 'await deleteObservationMedia([path])', catchLabel)
-  assert.ok(deleteInBranch < fourxxClose,
-    'deleteObservationMedia must only be in the definite-4xx branch, not the ambiguous path')
 })
 
 test('classifySessionRefreshFailure labels a server-confirmed rejection as rejected, not transport', () => {

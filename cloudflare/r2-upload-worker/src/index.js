@@ -12,7 +12,11 @@ import {
   buildCloudUploadPolicy,
   normalizeCloudPlanProfile,
 } from '../../../src/cloud-media-policy.js'
-import { isObsoleteDesktopBrakeActive, obsoleteDesktopRefusal } from './obsolete-desktop-guard.js'
+import {
+  isObsoleteDesktopBrakeActive,
+  isSyncIdentity3Accepted,
+  obsoleteDesktopRefusal,
+} from './obsolete-desktop-guard.js'
 
 const DEFAULT_MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 // Upper bound for a derived thumbnail (400 px edge, typically 20-80 KB).
@@ -51,7 +55,10 @@ const DEFAULT_ALLOWED_HEADER_NAMES = DEFAULT_ALLOWED_HEADERS
 const JWKS_CACHE_TTL_MS = 10 * 60 * 1000
 const ARTS_MAX_DIST = 0.006
 const NOMINATIM_INTERVAL_MS = 1000
-const WORKER_VERSION_MARKER = 'sporely-r2-upload-worker@obsolete-desktop-brake-1'
+const WORKER_VERSION_MARKER = 'sporely-r2-upload-worker@media-key-retirement-1'
+// Deadline for each upload-gate RPC (media_key_is_retired, owner status). A
+// stalled call fails closed instead of using up the request.
+const UPLOAD_GATE_TIMEOUT_MS = 5000
 const ARTSORAKEL_UPSTREAM_URL = 'https://ai.artsdatabanken.no/identify'
 
 function resolveArtsorakelToken(env) {
@@ -152,6 +159,11 @@ async function handleRequest(request, env, ctx) {
         // Must stay true after every worker deploy until the sync-key
         // cutover (docs/deployments/2026-10-13-obsolete-desktop-sync-brake-runbook.md).
         obsoleteDesktopBrake: isObsoleteDesktopBrakeActive(),
+        // Stage 0b of plan 2026-10-20 (media-key retirement): both must be
+        // true in every Worker deployed after it. Rolling back to a build
+        // without them is not allowed once the desktop sends identity 3.
+        syncIdentity3Accepted: isSyncIdentity3Accepted(),
+        mediaKeyRetirementCheck: true,
         mediaStorageMode: storageMode,
         mediaStorageModeError: storageModeError,
         writeBindingReady: storageMode === 'private'
@@ -430,12 +442,19 @@ async function handleUpload(request, env, ctx, url) {
   const token = parseBearerToken(authHeader)
   const claims = await verifySupabaseJwt(token, env, ctx)
 
-  const key = normalizeObjectKey(url.pathname.slice('/upload/'.length))
+  const rawKeyPath = url.pathname.slice('/upload/'.length)
+  const key = normalizeObjectKey(rawKeyPath)
   if (!key) {
     throw httpError(400, 'invalid_key', 'Missing upload key')
   }
   if (!claims?.sub || !key.startsWith(`${claims.sub}/`)) {
     throw httpError(403, 'key_not_allowed', 'Upload key must start with the authenticated user id')
+  }
+  // New keys follow the database's private.media_key_is_valid (judged on
+  // the decoded key before normalisation, as the SQL judges the raw value).
+  // Reads and deletes keep accepting historical keys.
+  if (!mediaKeyIsValid(decodeURIComponent(rawKeyPath))) {
+    throw httpError(400, MEDIA_KEY_INVALID_CODE, 'Upload key is not a valid media key')
   }
   await enforceRateLimit(env.UPLOAD_RATE_LIMITER, `upload:${claims.sub}`)
 
@@ -535,6 +554,11 @@ async function handleUpload(request, env, ctx, url) {
   }
   const profile = normalizeCloudPlanProfile(rawProfile)
   assertStorageQuotaAllowsUpload(profile, storageDelta, env)
+  // Upload gate, check 1 of 2: before any R2 write, for every upload type
+  // and with or without an image/mosaic id. A released or purge-claimed key
+  // root (and every variant of it) is never written again, and an account
+  // whose deletion has started gets no new media.
+  await assertUploadGateOpen(env, claims.sub, key)
 
   const uploadModeHeader = String(request.headers.get('X-Sporely-Upload-Mode') || '').trim().toLowerCase()
   const uploadMode = uploadModeHeader === 'full' ? 'full' : 'reduced'
@@ -745,6 +769,24 @@ async function handleUpload(request, env, ctx, url) {
       && (accountingStorageDelta || imageDelta)) {
     await rollbackWrittenBytesOnly()
     throw httpError(403, 'profile_missing', 'This account has no profile; uploads are refused')
+  }
+
+  // Upload gate, check 2 of 2: the key may have been retired, or the
+  // account deletion started, after check 1. Undo the write and the tally
+  // exactly as a failed commit does. There is no lease: a retirement after
+  // this check leaves an orphan for the retired-key sweep, and a deletion
+  // after it is covered by the post-write profile fence below.
+  try {
+    await assertUploadGateOpen(env, claims.sub, key)
+  } catch (error) {
+    await rollbackWrittenBytesOnly()
+    try {
+      await applyStorageDelta(env, claims.sub, -accountingStorageDelta, -imageDelta)
+    } catch (rollbackError) {
+      console.error('Failed to roll back quota after the upload gate refused',
+        safeOperationError(rollbackError))
+    }
+    throw error
   }
 
   if (canonicalBucket === 'private'
@@ -1243,6 +1285,102 @@ async function applyStorageDelta(env, userId, storageDelta, imageDelta) {
     storage_used_bytes: Number(profile.storage_used_bytes || 0),
     image_count: Number(profile.image_count || 0),
   } : null
+}
+
+// Upload gate (plan 2026-10-20 Stage 0b). Both RPCs are service_role only and
+// run in parallel:
+// - public.media_key_is_retired (20261126120000) matches the key's root, so
+//   every variant of a retired key is retired too;
+// - public.media_prefix_owner_status (20261126130000) reports the
+//   account-deletion marker.
+// Anything but the expected shape fails closed (503). A confirmed
+// retirement (409) takes precedence over an unusable owner-status answer.
+export const MEDIA_KEY_RELEASED_CODE = 'media_key_released'
+export const MEDIA_KEY_INVALID_CODE = 'media_key_invalid'
+export const ACCOUNT_DELETION_CODE = 'account_deletion_in_progress'
+
+async function uploadGateRpc(env, fn, body) {
+  let response
+  try {
+    response = await supabaseRestFetch(env, `/rest/v1/rpc/${fn}`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(UPLOAD_GATE_TIMEOUT_MS),
+    })
+  } catch (error) {
+    console.error(`${fn} request failed`, safeOperationError(error))
+    return { ok: false }
+  }
+  try {
+    if (!response.ok) throw new Error(`status ${response.status}`)
+    return { ok: true, value: await response.json() }
+  } catch (error) {
+    console.error(`${fn} returned an unusable response`, safeOperationError(error))
+    return { ok: false }
+  }
+}
+
+async function assertUploadGateOpen(env, userId, key) {
+  const [retired, owner] = await Promise.all([
+    uploadGateRpc(env, 'media_key_is_retired', { p_user: userId, p_key: key }),
+    uploadGateRpc(env, 'media_prefix_owner_status', { p_user_ids: [userId] }),
+  ])
+  const unavailable = () => httpError(503, 'upload_gate_unavailable',
+    'Could not check whether this upload is allowed')
+  if (!retired.ok || typeof retired.value !== 'boolean') throw unavailable()
+  if (retired.value) {
+    throw httpError(409, MEDIA_KEY_RELEASED_CODE,
+      'This media key was released and cannot be uploaded again')
+  }
+  const row = owner.ok && Array.isArray(owner.value) && owner.value.length === 1
+    ? owner.value[0] : null
+  if (!row || String(row.user_id) !== String(userId)
+      || typeof row.deletion_marked !== 'boolean'
+      || typeof row.has_profile !== 'boolean'
+      || typeof row.has_auth_user !== 'boolean') {
+    throw unavailable()
+  }
+  if (row.deletion_marked) {
+    throw httpError(403, ACCOUNT_DELETION_CODE,
+      'This account is being deleted; uploads are refused')
+  }
+  // A fully deleted account has no marker (it cascades with the auth user),
+  // so the missing profile or auth user must refuse too.
+  if (!row.has_profile || !row.has_auth_user) {
+    throw httpError(403, 'profile_missing', 'This account has no profile; uploads are refused')
+  }
+}
+
+// JS twin of private.media_key_is_valid (20261126120000), checked against
+// the shared fixture (supabase/tests/fixtures/media_key_family_fixture.json,
+// field `valid`). `rawKey` is the decoded key before any trimming.
+const MEDIA_KEY_WS = '[ \\t\\n\\r\\f\\v\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]'
+const MEDIA_KEY_WS_AT_SEGMENT_START = new RegExp(`(^|/)${MEDIA_KEY_WS}`)
+const MEDIA_KEY_WS_AT_SEGMENT_END = new RegExp(`${MEDIA_KEY_WS}($|/)`)
+const MEDIA_KEY_VARIANT_PREFIXES = /^(thumb_|small_|medium_|cards_|preview_)+/
+const MEDIA_KEY_VARIANT_PREFIXES_CI = /^(thumb_|small_|medium_|cards_|preview_)+/i
+const MEDIA_KEY_VARIANT_PREFIXES_ONLY = /^(thumb_|small_|medium_|cards_|preview_)+$/
+
+export function mediaKeyIsValid(rawKey) {
+  if (rawKey === null || rawKey === undefined) return true
+  const raw = String(rawKey)
+  // btrim(btrim(p_key), '/'): spaces, then slashes.
+  const n = raw.replace(/^ +| +$/g, '').replace(/^\/+|\/+$/g, '')
+  if (!n) return true
+  const segments = n.split('/')
+  const file = segments[segments.length - 1]
+  if (segments.includes('.') || segments.includes('..')) return false
+  if (n.includes('%') || n.includes('\\')) return false
+  if (/[\u0001-\u001f\u007f-\u009f]/.test(n)) return false
+  if (n.includes('//')) return false
+  if (MEDIA_KEY_WS_AT_SEGMENT_START.test(raw) || MEDIA_KEY_WS_AT_SEGMENT_END.test(raw)) return false
+  if (!segments.includes('originals')) {
+    if (MEDIA_KEY_VARIANT_PREFIXES_ONLY.test(file)) return false
+    if (file.replace(MEDIA_KEY_VARIANT_PREFIXES_CI, '') !== file.replace(MEDIA_KEY_VARIANT_PREFIXES, '')) {
+      return false
+    }
+  }
+  return true
 }
 
 async function prepareMediaDeleteAccounting(env, userId, key, storageBytes, imageCount) {

@@ -393,7 +393,8 @@ function deletionClient({ deleteError = null, inventoryError = null, coverError 
         update(patch) { call.patch = patch; return this },
         select() { return this },
         eq(key, value) { call.filters.push([key, value]); return this },
-        is() { return this },
+        is(key, value) { call.filters.push([key, 'is', value]); return this },
+        not(...args) { call.filters.push(['not', ...args]); return this },
         order() { return this },
         limit() { return this },
         then(resolve, reject) { return Promise.resolve(result).then(resolve, reject) },
@@ -415,7 +416,9 @@ test('photo deletion keeps every query on its original observation and selects i
   const client = deletionClient({ remaining: [{ storage_path: 'owner/42/next.webp' }] })
   await deleteDetailImageRecord({ client, observationId: 42, imageId: 7 })
   assert.deepEqual(client.calls[0].filters, [['id', 7], ['observation_id', 42]])
-  assert.deepEqual(client.calls[1].filters, [['observation_id', 42]])
+  assert.deepEqual(client.calls[1].filters, [
+    ['observation_id', 42], ['deleted_at', 'is', null], ['not', 'storage_path', 'is', null],
+  ])
   assert.deepEqual(client.calls[2].filters, [['id', 42]])
   assert.deepEqual(client.calls[2].patch, {
     image_key: 'owner/42/next.webp', thumb_key: 'owner/42/thumb_next.webp',

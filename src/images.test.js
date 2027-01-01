@@ -301,6 +301,29 @@ test('two images for one observation both survive', async () => {
   })
 })
 
+test('an owner row without a picture is no card image, no first image and not counted', async () => {
+  await withSupabaseFromStub(makeTableStub(table => table === 'observation_images'
+    ? [
+        { id: 73, observation_id: 700, storage_path: null, sort_order: 0 },
+        { id: 74, observation_id: 700, storage_path: 'u/700/1_b.webp', sort_order: 1 },
+        { id: 75, observation_id: 701, storage_path: null, sort_order: 0 },
+      ]
+    // Non-owner rows never carry a storage key; they stay.
+    : [{ id: 76, observation_id: 702, storage_path: null, sort_order: 0, image_id: 76, media_version: 1, full_media_url: 'https://upload.sporely.no/m/76/full?v=1' }]
+  ), async () => {
+    assert.deepEqual((await fetchObservationImageRows([700, 701, 702])).map(row => row.id).sort(), [74, 76])
+    const cards = await fetchCardImages([700, 701, 702])
+    assert.equal(cards[700].count, 1)
+    assert.match(cards[700].first.primaryUrl, /1_b\.webp$/)
+    assert.equal(cards[700].second, null)
+    assert.equal(cards[701], undefined)
+    assert.ok(cards[702].first)
+    const firsts = await fetchFirstImages([700, 701])
+    assert.match(firsts[700].primaryUrl, /1_b\.webp$/)
+    assert.equal(firsts[701], undefined)
+  })
+})
+
 test('id is auto-included in the Supabase select even when callers omit it', async () => {
   const captureSelects = []
   await withSupabaseFromStub(makeTableStub(table => {

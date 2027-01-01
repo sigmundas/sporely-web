@@ -94,6 +94,10 @@ function installSupabaseMock() {
         is_banned: false,
       }])
     }
+    if (url.includes('/rest/v1/rpc/media_key_is_retired')) return json(false)
+    if (url.includes('/rest/v1/rpc/media_prefix_owner_status')) {
+      return json([{ user_id: 'user-123', has_profile: true, has_auth_user: true, deletion_marked: false, sweepable: false }])
+    }
     if (url.includes('/rest/v1/rpc/apply_profile_storage_delta')) return json(storage)
     if (url.includes('/rest/v1/rpc/prepare_media_object_deletion')) return json(null)
     if (url.includes('/rest/v1/rpc/finalize_media_object_deletion')) return json(storage)
@@ -182,6 +186,11 @@ test('guard: identifies shipped desktops by the python-requests User-Agent, case
   assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': 'Python-Requests/2.28.1' })), true)
   assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': PYTHON_UA, 'X-Sporely-Sync-Identity': '1' })), true)
   assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': PYTHON_UA, 'X-Sporely-Sync-Identity': '2' })), false)
+  assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': PYTHON_UA, 'X-Sporely-Sync-Identity': '3' })), false)
+  // Exact values only, as in the database brake's IN ('2', '3').
+  for (const identity of ['4', '23', '3.0', '02', 'three']) {
+    assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': PYTHON_UA, 'X-Sporely-Sync-Identity': identity })), true, identity)
+  }
   assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': BROWSER_UA })), false)
   assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': WEBVIEW_UA })), false)
   assert.equal(isObsoleteDesktopRequest(at({ 'User-Agent': 'Sporely/AI' })), false)
@@ -220,6 +229,7 @@ test('guard: returns null for requests that may proceed', () => {
   const allowed = [
     new Request(UPLOAD_URL, { method: 'PUT', headers: { 'User-Agent': BROWSER_UA } }),
     new Request(UPLOAD_URL, { method: 'PUT', headers: { 'User-Agent': PYTHON_UA, 'X-Sporely-Sync-Identity': '2' } }),
+    new Request(UPLOAD_URL, { method: 'PUT', headers: { 'User-Agent': PYTHON_UA, 'X-Sporely-Sync-Identity': '3' } }),
     new Request(UPLOAD_URL, { method: 'GET', headers: { 'User-Agent': PYTHON_UA } }),
     new Request('https://upload.sporely.no/artsorakel', { method: 'POST', headers: { 'User-Agent': PYTHON_UA } }),
   ]
@@ -300,24 +310,30 @@ test('worker: the same upload succeeds from a browser and from Android WebView',
   }
 })
 
-test('worker: the same upload succeeds with x-sporely-sync-identity: 2', async () => {
-  const bucket = trackedBucket()
-  const supabase = installSupabaseMock()
-  try {
-    const response = await worker.fetch(
-      desktopUpload(PYTHON_UA, { 'X-Sporely-Sync-Identity': '2' }),
-      workerEnv(bucket),
-      {},
-    )
-    assert.equal(response.status, 201)
-    assert.ok(bucket.events.some(event => event.op === 'put'), 'object written')
-  } finally {
-    supabase.restore()
-  }
-})
+for (const identity of ['2', '3']) {
+  test(`worker: the same upload succeeds with x-sporely-sync-identity: ${identity}`, async () => {
+    const bucket = trackedBucket()
+    const supabase = installSupabaseMock()
+    try {
+      const response = await worker.fetch(
+        desktopUpload(PYTHON_UA, { 'X-Sporely-Sync-Identity': identity }),
+        workerEnv(bucket),
+        {},
+      )
+      assert.equal(response.status, 201)
+      assert.ok(bucket.events.some(event => event.op === 'put'), 'object written')
+    } finally {
+      supabase.restore()
+    }
+  })
+}
 
-test('worker: the same delete succeeds from a browser and with x-sporely-sync-identity: 2', async () => {
-  for (const [userAgent, extra] of [[BROWSER_UA, {}], [PYTHON_UA, { 'X-Sporely-Sync-Identity': '2' }]]) {
+test('worker: the same delete succeeds from a browser and with x-sporely-sync-identity: 2 or 3', async () => {
+  for (const [userAgent, extra] of [
+    [BROWSER_UA, {}],
+    [PYTHON_UA, { 'X-Sporely-Sync-Identity': '2' }],
+    [PYTHON_UA, { 'X-Sporely-Sync-Identity': '3' }],
+  ]) {
     const bucket = trackedBucket({ 'user-123/obs-123/0_000000.webp': { size: 1000 } })
     const supabase = installSupabaseMock()
     try {
@@ -390,6 +406,6 @@ test('worker: /healthz reports obsoleteDesktopBrake: true, also to an old deskto
     const payload = await response.json()
     assert.equal(response.status, 200)
     assert.equal(payload.obsoleteDesktopBrake, true)
-    assert.equal(payload.workerVersion, 'sporely-r2-upload-worker@obsolete-desktop-brake-1')
+    assert.equal(payload.workerVersion, 'sporely-r2-upload-worker@media-key-retirement-1')
   }
 })

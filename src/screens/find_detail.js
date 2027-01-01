@@ -24,7 +24,8 @@ import {
   normalizeIdentifyService,
 } from '../ai-identification.js'
 import { fetchCommentAuthorMap, getCommentAuthor } from '../comments.js'
-import { deleteObservationMedia, verifyWorkerObjectExists, downloadObservationImageBlob, resolveMediaSources, updateObservationImageCrop, prepareImageVariants, uploadPreparedObservationImageVariants, reserveObservationImage, syncObservationMediaKeys, imageExtensionForBlob, buildObservationImageStoragePath, fetchObservationImageRows, getVariantPath } from '../images.js'
+import { deleteObservationMedia, removeImageRowWithoutPicture, verifyWorkerObjectExists, downloadObservationImageBlob, resolveMediaSources, updateObservationImageCrop, prepareImageVariants, uploadPreparedObservationImageVariants, reserveObservationImage, syncObservationMediaKeys, imageExtensionForBlob, buildObservationImageStoragePath, fetchObservationImageRows, getVariantPath } from '../images.js'
+import { IMAGE_TOO_LARGE_FOR_PLAN_USER_MESSAGE, isImageTooLargeForPlanError } from '../sync-queue.js'
 import { bindProtectedMedia, releaseProtectedMediaWithin } from '../protected-media.js'
 import { getMediaUploadBaseUrl } from '../images.js'
 import { classifyDraftAge, invalidateFindsCardImages, loadFinds, openFinds, restoreFindsAfterDetailReturn } from './finds.js'
@@ -2555,33 +2556,9 @@ function _appendDetailGalleryImage(row, source, aiSource, options = {}) {
     const delBtn = document.createElement('button')
     delBtn.className = 'detail-overlay-btn detail-overlay-delete'
     delBtn.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16"><path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5m2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5m3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0z"/><path d="M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1h3.5a1 1 0 0 1 1 1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4zM2.5 3h11V2h-11z"/></svg>'
-    delBtn.addEventListener('click', async (e) => {
+    delBtn.addEventListener('click', (e) => {
       e.stopPropagation()
-      if (!confirm(t('detail.confirmDeleteImage') || 'Delete this image?')) return
-
-      const observationId = currentObs.id
-      const generation = detailLoadGeneration
-      delBtn.disabled = true
-      try {
-        await deleteDetailImageRecord({ client: supabase, observationId, imageId: row.id })
-        invalidateFindsCardImages(observationId)
-        if (generation !== detailLoadGeneration || String(currentObs?.id) !== String(observationId)) return
-        const rowIndex = detailImageRows.findIndex(r => String(r.id) === String(row.id))
-        if (rowIndex >= 0) {
-          detailImageRows.splice(rowIndex, 1)
-          detailImageSources.splice(rowIndex, 1)
-          detailAiSources.splice(rowIndex, 1)
-        }
-
-        container.remove()
-        _refreshSporeStats(observationId, generation)
-        _refreshSporeMosaic(observationId, generation)
-        _markDetailAiStale()
-      } catch (err) {
-        console.error('Failed to delete image:', err)
-        showToast(err.message)
-        delBtn.disabled = false
-      }
+      return _deleteDetailImage(row, container, delBtn)
     })
     container.appendChild(delBtn)
   }
@@ -2600,6 +2577,224 @@ function _appendDetailGalleryImage(row, source, aiSource, options = {}) {
   return container
 }
 
+async function _deleteDetailImage(row, container, delBtn) {
+  const observationId = currentObs.id
+  const generation = detailLoadGeneration
+  const isCurrent = () => generation === detailLoadGeneration && String(currentObs?.id) === String(observationId)
+  delBtn.disabled = true
+  try {
+    const plan = await planDetailImageDeletion({ client: supabase, observationId, imageId: row.id })
+    if (!isCurrent()) return
+    if (!confirm(t(plan.keepMeasurements ? 'detail.confirmDeletePicture' : 'detail.confirmDeleteImage'))) {
+      delBtn.disabled = false
+      return
+    }
+    if (plan.keepMeasurements) {
+      await releaseDetailImagePicture({ client: supabase, observationId, imageId: row.id, plan })
+    } else {
+      await deleteDetailImageRecord({ client: supabase, observationId, imageId: row.id })
+    }
+    invalidateFindsCardImages(observationId)
+    if (!isCurrent()) return
+    _removeDetailImageTile(row, container)
+    _refreshSporeStats(observationId, generation)
+    _refreshSporeMosaic(observationId, generation)
+    _markDetailAiStale()
+  } catch (err) {
+    console.error('Failed to delete image:', err)
+    let message = err.message
+    if (err.kind === 'unfinished') invalidateFindsCardImages(observationId)
+    if ((err.kind === 'changed' || err.kind === 'gone')
+        && await _reloadDetailImageTile(row, container, observationId, isCurrent) === 'gone') {
+      message = t('detail.deleteImageGone')
+      invalidateFindsCardImages(observationId)
+    }
+    showToast(message)
+    delBtn.disabled = false
+  }
+}
+
+function _removeDetailImageTile(row, container) {
+  const rowIndex = detailImageRows.findIndex(r => String(r.id) === String(row.id))
+  if (rowIndex >= 0) {
+    detailImageRows.splice(rowIndex, 1)
+    detailImageSources.splice(rowIndex, 1)
+    detailAiSources.splice(rowIndex, 1)
+  }
+  container.remove()
+  return rowIndex
+}
+
+// The server refused because the row differs from the one just read. Shows the
+// row as it is now; a row that is deleted or has no picture loses its tile.
+async function _reloadDetailImageTile(row, container, observationId, isCurrent) {
+  const { data, error } = await supabase
+    .from('observation_images')
+    .select('storage_path')
+    .eq('id', row.id)
+    .eq('observation_id', observationId)
+    .is('deleted_at', null)
+    .maybeSingle()
+  if (error) return 'unknown'
+  if (!data?.storage_path) {
+    if (isCurrent()) _removeDetailImageTile(row, container)
+    return 'gone'
+  }
+  const fresh = (await _loadDetailObservationImages(observationId))
+    .find(candidate => String(candidate.id) === String(row.id))
+  if (!fresh || !isCurrent()) return 'live'
+  const [originalSource] = resolveMediaSources([fresh], { variant: 'original', allowAuthorizedUrl: true })
+  const [displaySource] = resolveMediaSources([fresh], { variant: 'medium', allowAuthorizedUrl: true })
+  const next = container.nextSibling
+  const index = _removeDetailImageTile(row, container)
+  const replacement = _appendDetailGalleryImage(fresh, displaySource, displaySource, { index, originalSource })
+  if (replacement && next) next.parentNode.insertBefore(replacement, next)
+  return 'live'
+}
+
+function _detailImageDeleteError(kind, messageKey, cause, params) {
+  return Object.assign(new Error(t(messageKey, params), { cause }), { kind })
+}
+
+// Same rule as the server's metadata_microscope_parent_is_public and the
+// desktop's public spore anchor: both dimensions and a public spore type
+// (public.is_public_microscopy_measurement_type).
+function _isPublicSporeMeasurement(measurement) {
+  const type = String(measurement.measurement_type ?? '').trim().toLowerCase()
+  return measurement.length_um != null && measurement.width_um != null
+    && ['', 'manual', 'spore', 'spores'].includes(type)
+}
+
+/**
+ * Decides from the database, at click time, what deleting a photo means. A
+ * microscope photo with measurements loses only its picture; every other
+ * photo is soft-deleted. Throws when any read fails, so a photo whose
+ * measurements are unknown is never deleted.
+ */
+export async function planDetailImageDeletion({ client = supabase, observationId, imageId }) {
+  const read = async query => {
+    const { data, error } = await query
+    if (error) throw _detailImageDeleteError('read', 'detail.deleteImageCheckFailed', error)
+    return data
+  }
+  const image = await read(client
+    .from('observation_images')
+    .select('id, user_id, image_type, storage_path, original_storage_path')
+    .eq('id', imageId)
+    .eq('observation_id', observationId)
+    .maybeSingle())
+  if (!image) throw _detailImageDeleteError('gone', 'detail.deleteImageGone')
+  if (image.image_type !== 'microscope') return { keepMeasurements: false }
+
+  const measurements = await read(client
+    .from('spore_measurements')
+    .select('measurement_type, length_um, width_um')
+    .eq('image_id', imageId)
+    .eq('user_id', image.user_id))
+  if (!measurements.length) return { keepMeasurements: false }
+
+  const observation = await read(client
+    .from('observations')
+    .select('spore_data_visibility')
+    .eq('id', observationId)
+    .maybeSingle())
+  if (!observation) throw _detailImageDeleteError('read', 'detail.deleteImageCheckFailed')
+  // NULL reads as public, as on the desktop. The purpose is intent only: the
+  // server checks the observation itself before it shows anything.
+  const isPublic = (observation.spore_data_visibility ?? 'public') === 'public'
+    && measurements.some(_isPublicSporeMeasurement)
+  return {
+    keepMeasurements: true,
+    storagePath: image.storage_path,
+    originalPath: image.original_storage_path,
+    purpose: isPublic ? 'public_microscopy' : 'owner_sync',
+  }
+}
+
+const DETAIL_DELETE_ATTEMPTS = 3
+const DETAIL_DELETE_RETRY_MS = 500
+
+async function _retryDetailDelete(run, wait) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await run()
+    } catch (error) {
+      if (attempt >= DETAIL_DELETE_ATTEMPTS) throw error
+      await wait(DETAIL_DELETE_RETRY_MS)
+    }
+  }
+}
+
+// Picture releases that are not finished, by image id, for this page session.
+// The same release id with the same expected keys makes the server repeat its
+// stored answer, so a lost reply or a failed file deletion can be finished.
+const pendingPictureReleases = new Map()
+
+/**
+ * Deletes only the picture of a measured photo: the row, its measurements and
+ * its mosaic spores stay (release_observation_image_bytes). Only the keys the
+ * server returns are deleted from storage.
+ */
+export async function releaseDetailImagePicture({
+  client = supabase,
+  observationId,
+  imageId,
+  plan,
+  deleteMedia = deleteObservationMedia,
+  wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
+}) {
+  const pendingKey = String(imageId)
+  const earlier = pendingPictureReleases.get(pendingKey)
+  // A picture (or original) uploaded since the earlier attempt needs a release of its own:
+  // the server would only repeat its answer about the old one.
+  const sameKeys = plan.storagePath === earlier?.storagePath && plan.originalPath === earlier?.originalPath
+  const pending = !plan.storagePath || sameKeys ? earlier : undefined
+  // An earlier release that landed has already emptied the row's keys.
+  const expected = !plan.storagePath && pending ? pending : plan
+  const release = {
+    id: pending?.id || crypto.randomUUID(),
+    storagePath: expected.storagePath,
+    originalPath: expected.originalPath,
+  }
+  pendingPictureReleases.set(pendingKey, release)
+
+  let answer
+  try {
+    answer = await _retryDetailDelete(async () => {
+      const { data, error } = await client.rpc('release_observation_image_bytes', {
+        p_release_id: release.id,
+        p_image_id: imageId,
+        p_expected_storage_path: release.storagePath,
+        p_expected_original: release.originalPath,
+        p_metadata_purpose: plan.purpose,
+      })
+      if (error) throw error
+      return data
+    }, wait)
+  } catch (error) {
+    throw _detailImageDeleteError('unconfirmed', 'detail.deleteImageUnconfirmed', error)
+  }
+
+  if (answer?.status !== 'released') {
+    // A refusal stores nothing on the server, so the id is not needed again.
+    pendingPictureReleases.delete(pendingKey)
+    const status = String(answer?.status || 'unknown')
+    if (status === 'row_changed') throw _detailImageDeleteError('changed', 'detail.deleteImageChanged')
+    if (status === 'not_found' || status === 'deleted') throw _detailImageDeleteError('gone', 'detail.deleteImageGone')
+    throw _detailImageDeleteError('refused', 'detail.deleteImageRefused', undefined, { reason: status })
+  }
+
+  // The picture is detached. A failing file deletion must not keep the
+  // observation without a cover, so both steps run before either is reported.
+  const [files, cover] = await Promise.allSettled([
+    _retryDetailDelete(() => deleteMedia([], { standalonePaths: answer.delete_keys }), wait),
+    _setDetailCoverToFirstPicture(client, observationId),
+  ])
+  const failed = [files, cover].find(result => result.status === 'rejected')
+  if (failed) throw _detailImageDeleteError('unfinished', 'detail.deleteImageUnfinished', failed.reason)
+  pendingPictureReleases.delete(pendingKey)
+}
+
 export async function deleteDetailImageRecord({ client = supabase, observationId, imageId }) {
   const { error: deleteError } = await client
     .from('observation_images')
@@ -2608,11 +2803,18 @@ export async function deleteDetailImageRecord({ client = supabase, observationId
     .eq('observation_id', observationId)
   if (deleteError) throw deleteError
 
+  await _setDetailCoverToFirstPicture(client, observationId)
+}
+
+// A live row can have no picture (its measurements are kept without it); such
+// a row is never the cover.
+async function _setDetailCoverToFirstPicture(client, observationId) {
   const { data: remaining, error: inventoryError } = await client
     .from('observation_images')
     .select('storage_path')
     .eq('observation_id', observationId)
     .is('deleted_at', null)
+    .not('storage_path', 'is', null)
     .order('sort_order', { ascending: true })
     .limit(1)
   if (inventoryError) throw inventoryError
@@ -4871,6 +5073,19 @@ export function __persistDetailLocationForTests(observationId, picked) {
   return _persistDetailLocation(observationId, picked)
 }
 
+export function __appendDetailImageForTests(row) {
+  const [source] = resolveMediaSources([row], { variant: 'medium' })
+  return _appendDetailGalleryImage(row, source, source)
+}
+
+export function __getDetailImageRowsForTests() {
+  return detailImageRows
+}
+
+export function __addPhotosForTests(files) {
+  return _addPhotosToObservation(files)
+}
+
 export function __saveDetailForTests() {
   return _save()
 }
@@ -5637,6 +5852,51 @@ async function _openPickerForDetail() {
   input.click()
 }
 
+// Where added photos go, from the live rows with the highest sort order first.
+// A row without a picture keeps its sort order but gives no cover.
+export function addedPhotoPlacement(existingImages) {
+  const rows = existingImages || []
+  return {
+    nextSortOrder: rows.length ? (rows[0].sort_order || 0) + 1 : 0,
+    needsCover: !rows.some(row => row.storage_path),
+  }
+}
+
+// Refusals that no later try of the same file can pass.
+const FINAL_UPLOAD_REFUSALS = new Set([400, 413, 415])
+
+// This page has no upload queue, so nothing will fill the reserved row later.
+// The row goes when the refusal is final or a file is confirmed missing. After
+// anything unclear it stays. Never throws: the upload error is what the user sees.
+export async function cleanUpFailedPhotoUpload({
+  imageId,
+  storagePath,
+  error,
+  removeRow = removeImageRowWithoutPicture,
+  deleteMedia = deleteObservationMedia,
+  verifyExists = verifyWorkerObjectExists,
+}) {
+  // 'thumb': the full picture was accepted before the thumbnail failed.
+  const fullUploaded = error?.variant === 'thumb'
+  try {
+    if (!FINAL_UPLOAD_REFUSALS.has(error?.status)) {
+      const failedPath = fullUploaded ? error.thumbPath || getVariantPath(storagePath, 'thumb') : storagePath
+      if (await verifyExists(failedPath)) return
+    }
+    // The row first: a live row must never lose its picture to this clean-up.
+    await removeRow(imageId)
+    if (fullUploaded) await deleteMedia([storagePath])
+  } catch (cleanUpError) {
+    console.warn('Could not clean up after a failed photo upload', imageId, cleanUpError)
+  }
+}
+
+export function photoUploadErrorText(error) {
+  // `payload_too_large` is the limit for every plan: upgrading does not help.
+  if (error?.code !== 'payload_too_large' && isImageTooLargeForPlanError(error)) return IMAGE_TOO_LARGE_FOR_PLAN_USER_MESSAGE
+  return String(error?.reason || error?.message || error || 'Unknown error')
+}
+
 // `ingestMethod` is one method for the whole selection, or an array aligned
 // with `files` when the photos came from different entry points.
 async function _addPhotosToObservation(files, ingestMethod = INGEST_METHOD.UNKNOWN) {
@@ -5660,16 +5920,12 @@ async function _addPhotosToObservation(files, ingestMethod = INGEST_METHOD.UNKNO
   try {
     const { data: existingImages } = await supabase
       .from('observation_images')
-      .select('sort_order')
+      .select('sort_order, storage_path')
       .eq('observation_id', obsId)
       .is('deleted_at', null)
       .order('sort_order', { ascending: false })
-      .limit(1)
 
-    let nextSortOrder = 0
-    if (existingImages?.length) {
-      nextSortOrder = (existingImages[0].sort_order || 0) + 1
-    }
+    const { nextSortOrder, needsCover } = addedPhotoPlacement(existingImages)
 
     const uploadPolicy = await fetchCloudPlanProfile(userId)
 
@@ -5705,78 +5961,11 @@ async function _addPhotosToObservation(files, ingestMethod = INGEST_METHOD.UNKNO
           imageId: reservedRow.id,
         })
       } catch (err) {
-        if (String(err?.message || '').includes('Worker upload failed (4')) {
-          // Definite server rejection (4xx) — clean up any bytes already written
-          // (full was written before thumb failed, or neither was written — both
-          // cases are safe because deleteObservationMedia is 404-tolerant) then
-          // remove the reserved row so the next add-photo attempt starts fresh.
-          await deleteObservationMedia([storagePath]).catch(() => {})
-          await supabase.from('observation_images').delete().eq('id', reservedRow.id).catch(() => {})
-        } else {
-          // Ambiguous failure (network error, 5xx): the worker may or may not have
-          // accepted the bytes. Verify via HEAD request so we can make a real decision.
-          //
-          // err.variant tells us which upload was in-flight:
-          //   'full'  — full was ambiguous; thumb never started.
-          //   'thumb' — full confirmed (err.completedVariants includes 'full'); thumb ambiguous.
-          //
-          // To declare "landed" ALL expected objects must be explicitly present (true).
-          // If any probe returns explicitly false (media_not_found) AND all others are
-          // confirmed present → treat as partial upload: clean up bytes + row.
-          // If any probe throws (unknown) → retain row conservatively.
-          const failedVariant = err.variant || 'full'
-          const thumbPath = err.thumbPath || getVariantPath(storagePath, 'thumb')
-
-          // Determine which paths need probing.
-          // completedVariants contains variants whose PUT got a 2xx before this error.
-          const completedVariants = Array.isArray(err.completedVariants) ? err.completedVariants : []
-          const pathsToProbe = []
-          // The ambiguous (failed) variant always needs probing.
-          const ambiguousPath = failedVariant === 'thumb' ? thumbPath : storagePath
-          pathsToProbe.push({ path: ambiguousPath, variant: failedVariant })
-          // For full ambiguous failure, thumb never started — only probe full.
-          // For thumb ambiguous failure, full completed (2xx) but we still re-verify it
-          // to make the "all present" determination conservative.
-          if (failedVariant === 'thumb' && completedVariants.includes('full')) {
-            pathsToProbe.push({ path: storagePath, variant: 'full' })
-          }
-
-          const probeResults = {}
-          let probeThrew = false
-          for (const { path, variant: probeVariant } of pathsToProbe) {
-            try {
-              probeResults[probeVariant] = await verifyWorkerObjectExists(path)
-            } catch (_verifyErr) {
-              probeThrew = true
-              probeResults[probeVariant] = null
-            }
-          }
-
-          // "All landed" = every probed path returned true.
-          const allLanded = !probeThrew && pathsToProbe.every(({ variant: v }) => probeResults[v] === true)
-          // "Definitively absent" = at least one probe returned false AND none threw.
-          const anyDefinitelyAbsent = !probeThrew && pathsToProbe.some(({ variant: v }) => probeResults[v] === false)
-
-          if (allLanded) {
-            // Upload succeeded despite the network error — retain the row.
-            // Fall through and re-throw so the caller still sees the error.
-          } else if (anyDefinitelyAbsent) {
-            // At least one object is definitively absent. Clean up any present bytes
-            // and remove the reserved row.
-            const pathsToDelete = pathsToProbe
-              .filter(({ variant: v }) => probeResults[v] === true)
-              .map(({ path }) => path)
-            if (pathsToDelete.length > 0) {
-              await deleteObservationMedia(pathsToDelete).catch(() => {})
-            }
-            await supabase.from('observation_images').delete().eq('id', reservedRow.id).catch(() => {})
-          }
-          // probeThrew or all probes null → retain row conservatively.
-        }
+        await cleanUpFailedPhotoUpload({ imageId: reservedRow.id, storagePath, error: err })
         throw err
       }
 
-      if (sortOrder === 0) {
+      if (sortOrder === 0 || (i === 0 && needsCover)) {
         await syncObservationMediaKeys(obsId, storagePath, { sortOrder: 0 })
       }
 
@@ -5792,7 +5981,7 @@ async function _addPhotosToObservation(files, ingestMethod = INGEST_METHOD.UNKNO
     _markDetailAiStale()
   } catch (err) {
     console.error('Failed to add photos to observation:', err)
-    showToast(t('profile.uploadFailed', { message: String(err?.message || err || 'Unknown error') }))
+    showToast(t('profile.uploadFailed', { message: photoUploadErrorText(err) }))
   } finally {
     _hideProgress()
     if (saveBtn) saveBtn.disabled = false

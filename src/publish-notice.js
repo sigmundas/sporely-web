@@ -208,7 +208,9 @@ export async function loadExistingObservationFacts({ client, observationId, user
       .eq('id', observationId).eq('user_id', userId).maybeSingle()),
     settle(() => client.from('observation_images')
       .select('storage_exif_safe')
-      .eq('observation_id', observationId).eq('user_id', userId).is('deleted_at', null)),
+      .eq('observation_id', observationId).eq('user_id', userId)
+      // A row without a picture has no file that could carry a position.
+      .not('storage_path', 'is', null).is('deleted_at', null)),
   ])
   if (!row?.error && row?.data) {
     facts.sporeDataVisibility = row.data.spore_data_visibility ?? 'public'

@@ -56,6 +56,10 @@ test('existing facts: spore data and photo safety; failures stay unknown', async
   })
   assert.equal(facts.sporeDataVisibility, 'private')
   assert.equal(facts.imagesExifSafe, true)
+  // Rows without a picture have no file, so they are not asked about.
+  const filters = []
+  await loadExistingObservationFacts({ client: fakeClient({ filters }), observationId: 1, userId: 'u' })
+  assert.deepEqual(filters, [['storage_path', 'is', null]])
   const failing = await loadExistingObservationFacts({ client: fakeClient({ rowError: true }), observationId: 1, userId: 'u' })
   assert.equal(failing.sporeDataVisibility, undefined)
 })
@@ -239,7 +243,7 @@ test('reference lookups are gone: no stopped-set read, no per-role lines', async
   }
 })
 
-function fakeClient({ row = null, images = [], rowError = false, uses = [], usesError = false, rpc = null }) {
+function fakeClient({ row = null, images = [], rowError = false, uses = [], usesError = false, rpc = null, filters = null }) {
   return {
     async rpc(name) {
       assert.equal(name, 'list_my_reference_sharing')
@@ -253,7 +257,7 @@ function fakeClient({ row = null, images = [], rowError = false, uses = [], uses
           ? (usesError ? { data: null, error: { message: 'x' } } : { data: uses, error: null })
           : (rowError ? { data: null, error: { message: 'x' } } : { data: row, error: null })
       const chain = {
-        select: () => chain, eq: () => chain, is: () => Promise.resolve(result),
+        select: () => chain, eq: () => chain, not: (...args) => { filters?.push(args); return chain }, is: () => Promise.resolve(result),
         maybeSingle: () => Promise.resolve(result),
       }
       return chain
